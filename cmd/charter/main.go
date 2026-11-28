@@ -182,6 +182,19 @@ func serve(ctx context.Context, cfg config.Config) error {
 // choose, instantiate or configure it. Synthetic retained serving refuses any
 // connector other than the in-memory deterministic implementation.
 func serveWithSharePoint(ctx context.Context, cfg config.Config, connector *sharepoint.Connector) error {
+	return serveWithComposition(ctx, cfg, connector, false, nil)
+}
+
+// serveWithC09Pilot is a trusted synthetic fixture seam. It deliberately
+// requires both the retained profile and the concrete in-memory connector.
+func serveWithC09Pilot(ctx context.Context, cfg config.Config, connector *sharepoint.Connector, observe func()) error {
+	if cfg.EvidenceBackend != config.EvidenceBackendRetentionS3 || connector == nil || !connector.Synthetic() {
+		return errors.New("C09 pilot requires retained synthetic profile and synthetic connector")
+	}
+	return serveWithComposition(ctx, cfg, connector, true, observe)
+}
+
+func serveWithComposition(ctx context.Context, cfg config.Config, connector *sharepoint.Connector, c09Pilot bool, observe func()) error {
 	if connector != nil && cfg.EvidenceBackend == config.EvidenceBackendRetentionS3 && !connector.Synthetic() {
 		return errors.New("retained synthetic profile does not admit external source transports")
 	}
@@ -245,12 +258,19 @@ func serveWithSharePoint(ctx context.Context, cfg config.Config, connector *shar
 	ledger := evidence.PG{DB: deps.Budget}
 	if deps.Budget != nil {
 		modelCfg := routing.DefaultConfig()
+		if c09Pilot {
+			modelCfg = routing.EnableC09SyntheticHosted(modelCfg)
+		}
 		modelCfg.Endpoint = cfg.LocalModelURL
 		retained := cfg.EvidenceBackend == config.EvidenceBackendRetentionS3
 		if retained && cfg.LocalModelURL != "" {
 			return errors.New("retained synthetic profile does not admit HTTP model endpoints")
 		}
-		rec.Governance = routing.Governance(modelCfg, ledger, retained, func() { log.Print("synthetic retention provider invoked") })
+		observeSynthetic := func() { log.Print("synthetic retention provider invoked") }
+		if c09Pilot {
+			observeSynthetic = observe
+		}
+		rec.Governance = routing.Governance(modelCfg, ledger, retained, observeSynthetic)
 		rec.Accounting = ledger.ReconcileBudget
 		depsReady = append(depsReady, deps.Budget)
 	}

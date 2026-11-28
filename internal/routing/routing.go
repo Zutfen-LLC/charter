@@ -61,6 +61,14 @@ type Config struct {
 	BearerToken                     string
 	Timeout                         time.Duration
 	MaxRequestBytes, MaxOutputBytes int64
+	c09SyntheticHosted              bool
+}
+
+// EnableC09SyntheticHosted is for trusted retained-fixture composition only.
+// It does not configure transport, credentials, environment, or client-facing APIs.
+func EnableC09SyntheticHosted(c Config) Config {
+	c.c09SyntheticHosted = true
+	return c
 }
 
 func DefaultConfig() Config {
@@ -105,6 +113,15 @@ func (c Config) Resolve(id string) (Model, error) {
 		if m.ID != id {
 			continue
 		}
+		c09Hosted := id == "hosted-test" && c.c09SyntheticHosted
+		if c09Hosted {
+			// The route is hosted-class for policy semantics, but invokes only the
+			// existing in-process deterministic-B adapter at a distinct identity.
+			m.Enabled = true
+			m.Kind = KindDeterministicB
+			m.RequestByteRate, m.OutputByteRate = 1, 1
+			m.Destination = evidence.Destination{Provider: "charter-synthetic", EndpointID: "in-process-c09-hosted", ModelID: "deterministic-b-hosted"}
+		}
 		if !m.Enabled { // local HTTP is enabled only by server configuration
 			if m.Kind != KindLocalHTTP || c.Endpoint == "" {
 				return Model{}, errors.New("routing: model disabled")
@@ -113,7 +130,7 @@ func (c Config) Resolve(id string) (Model, error) {
 		if c.Policy.LocalOnly && m.Class != ClassLocal {
 			return Model{}, errors.New("routing: non-local model denied")
 		}
-		if m.Class == ClassHosted {
+		if m.Class == ClassHosted && !c09Hosted {
 			return Model{}, errors.New("routing: hosted transport unsupported")
 		}
 		if m.Kind == KindLocalHTTP {
