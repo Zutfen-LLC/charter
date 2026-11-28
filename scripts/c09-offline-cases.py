@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Bounded disconnected C09 verifier smoke using predecessor C08 synthetic exports."""
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+ROOT = Path('/input')
+RESULT = Path('/result')
+PROFILE = 'charter-s3-compliance-v1'
+ANCHOR = (ROOT / 'anchor.txt').read_text().strip()
+TRANSPORT = json.loads((ROOT / 'transport.json').read_text())
+REPLACEMENT = json.loads((ROOT / 'replacement-transport.json').read_text()) if (ROOT / 'replacement-transport.json').exists() else None
+REPLACEMENT_ANCHOR = (ROOT / 'replacement-anchor.txt').read_text().strip() if REPLACEMENT else None
+HISTORICAL = json.loads((ROOT / 'historical-transport.json').read_text()) if (ROOT / 'historical-transport.json').exists() else None
+HISTORICAL_ANCHOR = (ROOT / 'historical-anchor.txt').read_text().strip() if HISTORICAL else None
+
+
+def digest(data):
+    return 'sha256:' + hashlib.sha256(data).hexdigest()
+
+
+def canonical(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()
+
+
+def unpack(transport, anchor, destination):
+    return subprocess.run(
+        ['/input/unpack', '-out', str(destination), '-profile', PROFILE, '-manifest-sha256', anchor],
+        input=json.dumps(transport, separators=(',', ':')).encode(), capture_output=True, env={}, timeout=30)
+
+
+def verify(name, directory, expected, trusted=ANCHOR):
+    proc = subprocess.run(
+        ['/input/verify', '-bundle', str(directory), '-profile', PROFILE, '-manifest-sha256', trusted],
+        capture_output=True, text=True, env={}, timeout=30)
+    try:
+        value = json.loads(proc.stdout)
+    except Exception:
+        value = {'stdout': proc.stdout, 'stderr': proc.stderr}
+    row = {'case': name, 'expected_exit': expected, 'actual_exit': proc.returncode, 'result': value}
+    (RESULT / (name + '.json')).write_text(json.dumps(row, sort_keys=True, indent=2) + '\n')
+    print(f'{name}: expected={expected} actual={proc.returncode}', flush=True)
+    if proc.returncode != expected or value.get('exit_code') != expected:
+        raise RuntimeError(f'{name}: expected {expected}, got {proc.returncode}: {value}')
+    return value
+
+
+def mutate_case(name, base, edit, expected=3, trusted=ANCHOR):
+    target = RESULT / (name + '-bundle')
+    shutil.copytree(base, target)
+    edit(target)
+    verify(name, target, expected, trusted)
+
+
+with tempfile.TemporaryDirectory(prefix='c09-offline-', dir='/tmp') as temporary:
+    WORK = Path(temporary)
+    if sorted(os.listdir('/sys/class/net')) != ['lo'] or len(Path('/proc/net/route').read_text().splitlines()) != 1:
+        raise RuntimeError('runner is not isolated to loopback with no IPv4 routes')
+    base = WORK / 'positive'
+    proc = unpack(TRANSPORT, ANCHOR, base)
+    if proc.returncode != 0:
+        raise RuntimeError(f'positive unpack expected 0, got {proc.returncode}: {proc.stderr.decode(errors="replace")}')
+    manifest_path = base / 'manifest.json'
+    original_manifest = json.loads(manifest_path.read_bytes())
+    if 'custody_audit' not in original_manifest:
+        raise RuntimeError('positive control fixture lacks custody_audit')
+    verify('V01-intact-positive-control', base, 0)
+
+    event_rel = Path(original_manifest['turns'][0]['event_path'])
+    object_rel = Path('objects') / original_manifest['objects'][0]['sha256'].removeprefix('sha256:')
+    mutate_case('V02-remove-object', base, lambda d: (d / object_rel).unlink())
+    mutate_case('V03-modify-object', base, lambda d: (d / object_rel).write_bytes(b'changed'))
+    mutate_case('V04-substitute-object', base, lambda d: (d / object_rel).write_bytes(b'substitute'))
+    mutate_case('V05-modify-event', base, lambda d: (d / event_rel).write_bytes(b'{}\n'))
+    mutate_case('V06-truncate-event-chain', base, lambda d: (d / event_rel).write_bytes(b''))
+
+    # Re-anchor scope substitution so the test reaches scope/event consistency validation.
+    def scope_change(d):
+        m = json.loads((d / 'manifest.json').read_bytes())
+        m['scope']['tenant_id'] = '235f8b70-2a1d-4c83-9c3c-000000000001'
+        raw = canonical(m)
+        (d / 'manifest.json').write_bytes(raw)
+        return digest(raw)
+    target = RESULT / 'V07-change-scope-bundle'
+    shutil.copytree(base, target)
+    changed_anchor = scope_change(target)
+    verify('V07-change-scope', target, 3, changed_anchor)
+    mutate_case('V08-change-manifest', base, lambda d: (d / 'manifest.json').write_bytes(b'{}'))
+
+    # A coherent malicious manifest with an independently recomputed test anchor reaches path validation.
+    def unsafe_path(d):
+        m = json.loads((d / 'manifest.json').read_bytes())
+        m['turns'][0]['event_path'] = '../unsafe.jsonl'
+        raw = canonical(m)
+        (d / 'manifest.json').write_bytes(raw)
+        return digest(raw)
+    target = RESULT / 'V09-unsafe-member-path-bundle'
+    shutil.copytree(base, target)
+    unsafe_anchor = unsafe_path(target)
+    verify('V09-unsafe-member-path', target, 3, unsafe_anchor)
+
+    def symlink_member(d):
+        p = d / event_rel
+        p.unlink()
+        p.symlink_to('/etc/passwd')
+    mutate_case('V10-symlink-member', base, symlink_member)
+
+    def hardlink_member(d):
+        p = d / event_rel
+        os.link(p, d / 'events' / 'unexpected-hardlink.jsonl')
+    mutate_case('V10-hardlink-member', base, hardlink_member)
+    verify('V11-wrong-anchor', base, 3, 'sha256:' + '0' * 64)
+
+    if REPLACEMENT is None or HISTORICAL is None:
+        (RESULT / 'V12-status.json').write_text(json.dumps({'case': 'V12-authentic-replacement', 'status': 'UNEXERCISED', 'reason': 'optional authentic pair not supplied'}) + '\n')
+        (RESULT / 'V13-status.json').write_text(json.dumps({'case': 'V13-authentic-historical-gap', 'status': 'UNEXERCISED', 'reason': 'optional authentic pair not supplied'}) + '\n')
+        (RESULT / 'qualification-status.txt').write_text('PARTIAL_SMOKE_ONLY; V12/V13 UNEXERCISED; NOT QUALIFICATION\n')
+        print('V01-V11 offline smoke completed; V12/V13 UNEXERCISED; NOT QUALIFICATION', flush=True)
+        raise SystemExit(0)
+    assert REPLACEMENT_ANCHOR is not None and HISTORICAL_ANCHOR is not None
+
+    replacement = WORK / 'replacement'
+    proc = unpack(REPLACEMENT, REPLACEMENT_ANCHOR, replacement)
+    if proc.returncode != 0:
+        raise RuntimeError(f'V12 replacement unpack expected 0, got {proc.returncode}: {proc.stderr.decode(errors="replace")}')
+    replacement_manifest = json.loads((replacement / 'manifest.json').read_bytes())
+    if 'custody_audit' not in replacement_manifest:
+        raise RuntimeError('V12 authentic replacement lacks custody_audit')
+    verify('V12-replacement-own-anchor', replacement, 0, REPLACEMENT_ANCHOR)
+    verify('V12-replacement-original-anchor-refusal', replacement, 3, ANCHOR)
+
+    historical = WORK / 'historical'
+    proc = unpack(HISTORICAL, HISTORICAL_ANCHOR, historical)
+    if proc.returncode != 2:
+        raise RuntimeError(f'V13 history unpack expected distinct incomplete exit 2, got {proc.returncode}: {proc.stderr.decode(errors="replace")}')
+    result = verify('V13-historical-gap', historical, 2, HISTORICAL_ANCHOR)
+    if result.get('result', {}).get('status') != 'declared_gap':
+        raise RuntimeError(f'V13 expected declared_gap status, got {result}')
+
+    # Modify a history event after the authenticated unpack. The retained anchor is still valid,
+    # so the negative has to reach event verification and fail as an integrity refusal.
+    history_tampered = RESULT / 'V13-historical-tampered-bundle'
+    shutil.copytree(historical, history_tampered)
+    history_event = next((history_tampered / 'events').iterdir())
+    history_event.write_bytes(history_event.read_bytes() + b'{}\n')
+    verify('V13-historical-tamper-reaches-verifier', history_tampered, 3, HISTORICAL_ANCHOR)
+
+    # Retain actual authenticated input bytes and unpacked positives in the evidence directory.
+    for name, source in [('positive', base), ('replacement', replacement), ('historical', historical)]:
+        shutil.copytree(source, RESULT / (name + '-bundle'))
+print('V01-V13 offline smoke completed; inputs are predecessor C08 synthetic fixtures, not final C09 evidence', flush=True)
+(RESULT / 'qualification-status.txt').write_text('DEVELOPMENT_SMOKE_ONLY; predecessor C08 synthetic fixtures; NOT FINAL C09 EVIDENCE\n')

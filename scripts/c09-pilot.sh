@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# C09 disposable native qualification, adapted from accepted C08 native driver.
+set -Eeuo pipefail
+umask 077
+repo=$(cd "$(dirname "$0")/.." && pwd)
+out=${CHARTER_C09_EVIDENCE:?set CHARTER_C09_EVIDENCE to a new durable evidence directory}
+go= weed= mode=full
+while (($#)); do case "$1" in
+ --probe-only) mode=probe; shift;;
+ --go) (($# >= 2)) || exit 64; go=$2; shift 2;;
+ --weed) (($# >= 2)) || exit 64; weed=$2; shift 2;;
+ *) echo 'usage: c09-pilot.sh [--probe-only] --go /pinned/go --weed /pinned/weed' >&2; exit 64;; esac; done
+[[ -x $go && -x $weed && -d $out && -z $(find "$out" -mindepth 1 -maxdepth 1 -print -quit) ]] || { echo 'require executable pinned tools and a new empty evidence directory' >&2; exit 1; }
+[[ $(sha256sum "$weed" | cut -d' ' -f1) == b0e48a0d0bd26d206cc4e96b3edcfebded8086b47d77f619b9a676f4f51abd36 ]] || { echo 'weed digest mismatch' >&2; exit 1; }
+[[ $($go version) == 'go version go1.24.7 linux/amd64' ]] || { echo 'Go version mismatch' >&2; exit 1; }
+exec 9>"$out/.c09-native.lock"; flock -n 9 || exit 1
+run=$(cat /proc/sys/kernel/random/uuid); suffix=${run//-/}; name="c09-pg-$suffix"; runner="c09-run-$suffix"
+scratch=${TMPDIR:-${XDG_CACHE_HOME:-$HOME/.cache}/tmp}; mkdir -p "$scratch"
+root=$(mktemp -d "$scratch/c09-$run.XXXXXX")
+pgimg=sha256:a3c40a6a77a9a545ed6d766860c45f82ab8bc254148266e56c4139f91beec635
+runnerimg=sha256:700238531223c52ae1d664d7568dd343614e8cc9752a11520123519c636f85a8
+cleanup(){ local saved=$?; docker rm -f "$runner" "$name" >/dev/null 2>&1 || true; for n in "$runner" "$name"; do if docker container inspect "$n" >/dev/null 2>&1; then printf 'PRESENT %s\n' "$n" >>"$out/teardown-$run.txt"; saved=1; else printf 'absent %s\n' "$n" >>"$out/teardown-$run.txt"; fi; done; rm -rf -- "$root"; if [[ -e $root ]]; then printf 'PRESENT scratch %s\n' "$root" >>"$out/teardown-$run.txt"; saved=1; else printf 'absent scratch %s\n' "$root" >>"$out/teardown-$run.txt"; fi; printf 'finished=%s exit=%s\n' "$(date -u +%FT%TZ)" "$saved" >>"$out/teardown-$run.txt"; exit "$saved"; }
+trap cleanup EXIT
+cd "$repo"; mkdir -p "$root/payload" "$root/results/run"
+for n in "$name" "$runner"; do ! docker container inspect "$n" >/dev/null 2>&1 || { echo "UUID resource collision: $n" >&2; exit 1; }; done
+p=$root/payload
+cp scripts/retention-lab/{native-probe.py,lab-qualification.py} scripts/provision-runtime-roles.sql "$p/"
+cp "$weed" "$p/weed"; cp scripts/c09-native-guest.sh "$p/run.sh"
+CGO_ENABLED=0 GOTOOLCHAIN=local "$go" build -o "$p/charter" ./cmd/charter
+if [[ $mode == full ]]; then CGO_ENABLED=0 GOTOOLCHAIN=local "$go" test -tags retention_drill -c -o "$p/c09-pilot.test" ./cmd/charter; fi
+repo_head=$(git rev-parse HEAD); repo_tree=$(git rev-parse HEAD^{tree})
+{ printf 'started=%s\nrun=%s\nmode=%s\nrepo_head=%s\nrepo_tree=%s\nrepo_status=' "$(date -u +%FT%TZ)" "$run" "$mode" "$repo_head" "$repo_tree"; git status --porcelain=v1; printf 'go=%s\nweed_sha256=%s\n' "$($go version)" "$(sha256sum "$weed" | cut -d' ' -f1)"; "$weed" version | head -1; printf 'pg_image=%s\nrunner_image=%s\n' "$pgimg" "$runnerimg"; } >"$out/inputs-$run.txt"
+(cd "$p" && sha256sum -- * >"$out/payload-$run.sha256")
+docker image inspect "$pgimg" "$runnerimg" >"$out/images-$run.json"
+export POSTGRES_PASSWORD=$(openssl rand -hex 24)
+docker run --pull=never -d --name "$name" --network none -e POSTGRES_PASSWORD --tmpfs /var/lib/postgresql/data "$pgimg" postgres -c listen_addresses=127.0.0.1 -p 55439 >"$out/events-$run.log"
+ready=0; for i in $(seq 1 45); do if docker exec "$name" pg_isready -h 127.0.0.1 -p 55439 >/dev/null 2>&1; then ready=1; break; fi; sleep 1; done
+[[ $ready == 1 ]] || { docker logs "$name" >"$out/postgres-$run.log" 2>&1 || true; echo 'PostgreSQL readiness failed; see redacted-safe postgres log' >&2; exit 1; }
+docker exec "$name" postgres --version >>"$out/events-$run.log"
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=charter-c09-lab -keyout "$root/server.key" -out "$root/server.crt" >"$root/tls-gen.log" 2>&1
+tar -C "$root" -cf - server.key server.crt | docker exec -i "$name" sh -c 'tar -C "$PGDATA" -xf -; chown postgres:postgres "$PGDATA/server.key" "$PGDATA/server.crt"; chmod 600 "$PGDATA/server.key"'
+docker exec -i "$name" psql -Xq -p 55439 -U postgres -v ON_ERROR_STOP=1 <<'SQL' >>"$out/events-$run.log"
+ALTER SYSTEM SET ssl='on';
+SELECT pg_reload_conf();
+SQL
+spki=$(openssl x509 -in "$root/server.crt" -pubkey -noout | openssl pkey -pubin -outform DER | sha256sum | cut -d' ' -f1); rm -f "$root/server.key"
+db="charter_c04_disposable_${suffix}"; foreign="${db}_foreign"; runshort=${suffix:0:16}; wspw=$(openssl rand -hex 24); evpw=$(openssl rand -hex 24); bpw=$(openssl rand -hex 24)
+docker exec "$name" psql -Xq -p 55439 -U postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE $db" >>"$out/events-$run.log"
+docker run --rm --pull=never --network "container:$name" -v "$p:/payload:ro" -e "CHARTER_MIGRATE_DATABASE_URL=postgres://postgres:$POSTGRES_PASSWORD@127.0.0.1:55439/$db?sslmode=require" "$runnerimg" /payload/charter migrate >>"$out/events-$run.log" 2>&1
+{ printf '\\set ws_user charter_ws\n\\set ws_password %s\n\\set ev_user charter_ev\n\\set ev_password %s\n\\set budget_user charter_budget\n\\set budget_password %s\n' "$wspw" "$evpw" "$bpw"; cat "$p/provision-runtime-roles.sql"; printf "ALTER DATABASE %s SET charter.evidence_binding TO 'charter-s3-compliance-v1:lab-%s';\n" "$db" "$runshort"; printf 'GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO charter_workspace_app, charter_evidence_app, charter_budget_app;\n'; } | docker exec -i "$name" psql -Xq -p 55439 -U postgres -d "$db" -v ON_ERROR_STOP=1 >>"$out/events-$run.log"
+docker exec "$name" psql -Xq -p 55439 -U postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE $foreign" >>"$out/events-$run.log"
+foreigncat=$(docker exec "$name" psql -XAt -p 55439 -U postgres -d "$foreign" -c "SELECT (SELECT system_identifier::text FROM pg_catalog.pg_control_system()) || ':' || (SELECT oid FROM pg_catalog.pg_database WHERE datname=pg_catalog.current_database())::text")
+cat=$(docker exec "$name" psql -XAt -p 55439 -U postgres -d "$db" -c "SELECT (SELECT system_identifier::text FROM pg_catalog.pg_control_system()) || ':' || (SELECT oid FROM pg_catalog.pg_database WHERE datname=pg_catalog.current_database())::text")
+coord="$cat:sha256:$spki"; fcoord="$foreigncat:sha256:$spki"; chmod 755 "$p" "$p/charter" "$p/run.sh"
+set +e
+docker run --name "$runner" --cap-add SYS_PTRACE --pull=never --network "container:$name" -v "$p:/mnt/rgw-payload:ro" -v "$root/results:/mnt/rgw-evidence" --tmpfs /run/c05-private:rw,mode=0700 \
+ -e C04_RUN="$runshort" -e C04_COORDINATION_DATABASE="$coord" -e C04_FOREIGN_COORDINATION_DATABASE="$fcoord" \
+ -e "CHARTER_DRILL_OWNER_DSN=postgres://postgres:$POSTGRES_PASSWORD@127.0.0.1:55439/$db?sslmode=require" \
+ -e "CHARTER_DATABASE_URL=postgres://charter_ws:$wspw@127.0.0.1:55439/$db?sslmode=require" \
+ -e "CHARTER_EVIDENCE_DATABASE_URL=postgres://charter_ev:$evpw@127.0.0.1:55439/$db?sslmode=require" \
+ -e "CHARTER_BUDGET_DATABASE_URL=postgres://charter_budget:$bpw@127.0.0.1:55439/$db?sslmode=require" \
+ -e "CHARTER_DRILL_FOREIGN_WORKSPACE_DSN=postgres://charter_ws:$wspw@127.0.0.1:55439/$foreign?sslmode=require" \
+ -e "CHARTER_DRILL_FOREIGN_EVIDENCE_DSN=postgres://charter_ev:$evpw@127.0.0.1:55439/$foreign?sslmode=require" \
+ -e C09_MODE="$mode" -e C09_REPO_HEAD="$repo_head" "$runnerimg" bash /mnt/rgw-payload/run.sh >"$out/guest-$run.log" 2>&1
+rc=$?; set -e
+python3 - "$out/guest-$run.log" "$POSTGRES_PASSWORD" "$wspw" "$evpw" "$bpw" <<'PY'
+import pathlib,sys
+p=pathlib.Path(sys.argv[1]); s=p.read_text(errors='replace')
+for x in sys.argv[2:]: s=s.replace(x,'[REDACTED]')
+p.write_text(s)
+PY
+for f in "$root/results/run"/native-*.json "$root/results/run"/qualification-*.json; do [[ -f $f ]] && cp "$f" "$out/"; done
+if [[ $rc != 0 ]]; then printf 'guest_exit=%s\nintegrated_test=NOT_PASS\noffline=NOT_RUN\nqualification=NOT_QUALIFIED\n' "$rc" >"$out/full-scope-status.txt"; exit "$rc"; fi
+if [[ $mode == probe ]]; then echo 'probe-only completed; integrated C09 test/offline matrix not claimed' >"$out/status.txt"; exit 0; fi
+transport="$root/results/run/c09-$runshort/c09-transport.json"; anchor="$root/results/run/c09-$runshort/c09-anchor.txt"
+[[ -s $transport && -s $anchor ]] || { echo 'C09 pilot test did not produce required transport and trusted anchor' >&2; exit 2; }
+cp "$transport" "$out/c09-transport.json"; cp "$anchor" "$out/c09-anchor.txt"
+cp "$root/results/run/c09-$runshort/c09-workflow.json" "$out/c09-workflow.json"
+set +e
+C09_GO="$go" "$repo/scripts/c09-offline.sh" "$transport" "$anchor" "$out/offline-output"
+offline_rc=$?
+set -e
+printf 'offline_exit=%s\nfull_matrix=INCOMPLETE\nqualification=NOT_QUALIFIED\n' "$offline_rc" >"$out/full-scope-status.txt"
+echo 'C09 frozen matrix is incomplete; subset execution is not a qualification pass' >&2
+exit 2
