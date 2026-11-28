@@ -1,13 +1,13 @@
 # C09 native pilot reproduction
 
-This is a bounded development recipe, not C09 completion or a qualification verdict. Start from the pinned candidate worktree and use a **new, empty, private evidence directory**. Supply both pinned executables explicitly; the driver verifies Go 1.24.7 and the SeaweedFS binary SHA-256 before building or starting containers.
+This is a bounded development recipe, not C09 completion or a qualification verdict. Start from the pinned candidate worktree and use a **new, empty, private evidence directory**. Supply the exact trusted commit as `CHARTER_C09_CANDIDATE` and both pinned executables explicitly; the driver verifies Go 1.24.7 and the SeaweedFS binary SHA-256 before building or starting containers.
 
 ```sh
-CHARTER_C09_EVIDENCE=/absolute/new/evidence/dir \
+CHARTER_C09_CANDIDATE=EXACT_40_CHAR_COMMIT CHARTER_C09_EVIDENCE=/absolute/new/evidence/dir \
   ./scripts/c09-pilot.sh --probe-only \
   --go /path/to/pinned/go/bin/go --weed /path/to/pinned/weed
 
-CHARTER_C09_EVIDENCE=/absolute/new/full-evidence/dir \
+CHARTER_C09_CANDIDATE=EXACT_40_CHAR_COMMIT CHARTER_C09_EVIDENCE=/absolute/new/full-evidence/dir \
   ./scripts/c09-pilot.sh \
   --go /path/to/pinned/go/bin/go --weed /path/to/pinned/weed
 ```

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Disconnected verifier controls over explicitly supplied synthetic exports."""
 import hashlib
+import stat
 import json
 import os
 import shutil
@@ -33,15 +34,32 @@ def unpack(transport, anchor, destination):
         input=json.dumps(transport, separators=(',', ':')).encode(), capture_output=True, env={}, timeout=30)
 
 
+def inventory(directory):
+    result = []
+    for path in sorted(directory.rglob('*')):
+        meta = path.lstat()
+        name = path.relative_to(directory).as_posix()
+        if stat.S_ISLNK(meta.st_mode):
+            result.append({'path': name, 'type': 'symlink', 'target_sha256': digest(os.readlink(path).encode())})
+        elif stat.S_ISREG(meta.st_mode):
+            result.append({'path': name, 'type': 'file', 'links': meta.st_nlink, 'bytes': meta.st_size, 'sha256': digest(path.read_bytes())})
+        elif not stat.S_ISDIR(meta.st_mode):
+            raise RuntimeError('unexpected special fixture member')
+    return result
+
+
 def verify(name, directory, expected, trusted=ANCHOR):
+    before = inventory(directory)
     proc = subprocess.run(
         ['/input/verify', '-bundle', str(directory), '-profile', PROFILE, '-manifest-sha256', trusted],
         capture_output=True, text=True, env={}, timeout=30)
+    if len(proc.stdout) + len(proc.stderr) > (1 << 20) or inventory(directory) != before:
+        raise RuntimeError(f'{name}: verifier changed input inventory or exceeded synthetic log bounds')
     try:
         value = json.loads(proc.stdout)
     except Exception:
-        value = {'stdout': proc.stdout, 'stderr': proc.stderr}
-    row = {'case': name, 'expected_exit': expected, 'actual_exit': proc.returncode, 'result': value, 'trusted_manifest_sha256': trusted, 'argv': ['/input/verify','-bundle',str(directory),'-profile',PROFILE,'-manifest-sha256',trusted]}
+        raise RuntimeError(f'{name}: verifier did not emit structured JSON') from None
+    row = {'case': name, 'expected_exit': expected, 'actual_exit': proc.returncode, 'result': value, 'verified_input_members': before, 'trusted_manifest_sha256': trusted, 'argv': ['/input/verify','-bundle',str(directory),'-profile',PROFILE,'-manifest-sha256',trusted]}
     (RESULT / (name + '.json')).write_text(json.dumps(row, sort_keys=True, indent=2) + '\n')
     print(f'{name}: expected={expected} actual={proc.returncode}', flush=True)
     if proc.returncode != expected or value.get('exit_code') != expected:
@@ -74,7 +92,8 @@ with tempfile.TemporaryDirectory(prefix='c09-offline-', dir='/tmp') as temporary
     object_rel = Path('objects') / original_manifest['objects'][0]['sha256'].removeprefix('sha256:')
     mutate_case('V02-remove-object', base, lambda d: (d / object_rel).unlink())
     mutate_case('V03-modify-object', base, lambda d: (d / object_rel).write_bytes(b'changed'))
-    mutate_case('V04-substitute-object', base, lambda d: (d / object_rel).write_bytes(b'substitute'))
+    donor_rel = next(Path('objects') / entry['sha256'].removeprefix('sha256:') for entry in original_manifest['objects'][1:] if entry['sha256'] != original_manifest['objects'][0]['sha256'])
+    mutate_case('V04-substitute-object', base, lambda d: (d / object_rel).write_bytes((base / donor_rel).read_bytes()))
     mutate_case('V05-modify-event', base, lambda d: (d / event_rel).write_bytes(b'{}\n'))
     mutate_case('V06-truncate-event-chain', base, lambda d: (d / event_rel).write_bytes(b''))
 
@@ -88,7 +107,8 @@ with tempfile.TemporaryDirectory(prefix='c09-offline-', dir='/tmp') as temporary
     target = RESULT / 'V07-change-scope-bundle'
     shutil.copytree(base, target)
     changed_anchor = scope_change(target)
-    verify('V07-change-scope', target, 3, changed_anchor)
+    verify('V07-changed-scope-original-anchor', target, 3)
+    verify('V07-changed-scope-semantic-control', target, 3, changed_anchor)
     mutate_case('V08-change-manifest', base, lambda d: (d / 'manifest.json').write_bytes(b'{}'))
 
     # A coherent malicious manifest with an independently recomputed test anchor reaches path validation.
@@ -101,7 +121,8 @@ with tempfile.TemporaryDirectory(prefix='c09-offline-', dir='/tmp') as temporary
     target = RESULT / 'V09-unsafe-member-path-bundle'
     shutil.copytree(base, target)
     unsafe_anchor = unsafe_path(target)
-    verify('V09-unsafe-member-path', target, 3, unsafe_anchor)
+    verify('V09-unsafe-path-original-anchor', target, 3)
+    verify('V09-unsafe-path-semantic-control', target, 3, unsafe_anchor)
 
     def symlink_member(d):
         p = d / event_rel

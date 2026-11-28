@@ -3,6 +3,8 @@
 set -Eeuo pipefail
 umask 077
 repo=$(cd "$(dirname "$0")/.." && pwd)
+source "$repo/scripts/c09-source-preflight.sh"
+c09_require_source "$repo"
 out=${CHARTER_C09_EVIDENCE:?set CHARTER_C09_EVIDENCE to a new durable evidence directory}
 go= weed= mode=full
 while (($#)); do case "$1" in
@@ -30,8 +32,9 @@ cp scripts/retention-lab/{native-probe.py,lab-qualification.py} scripts/provisio
 cp "$weed" "$p/weed"; cp scripts/c09-native-guest.sh "$p/run.sh"
 CGO_ENABLED=0 GOTOOLCHAIN=local "$go" build -o "$p/charter" ./cmd/charter
 if [[ $mode != probe ]]; then CGO_ENABLED=0 GOTOOLCHAIN=local "$go" test -tags retention_drill -c -o "$p/c09-pilot.test" ./cmd/charter; fi
+c09_require_source "$repo"
 repo_head=$(git rev-parse HEAD); repo_tree=$(git rev-parse HEAD^{tree})
-{ printf 'started=%s\nrun=%s\nmode=%s\nrepo_head=%s\nrepo_tree=%s\nrepo_status=' "$(date -u +%FT%TZ)" "$run" "$mode" "$repo_head" "$repo_tree"; git status --porcelain=v1; printf 'go=%s\nweed_sha256=%s\n' "$($go version)" "$(sha256sum "$weed" | cut -d' ' -f1)"; "$weed" version | head -1; printf 'pg_image=%s\nrunner_image=%s\n' "$pgimg" "$runnerimg"; } >"$out/inputs-$run.txt"
+{ printf 'started=%s\nrun=%s\nmode=%s\nrepo_head=%s\nrepo_tree=%s\nrepo_status=clean\n' "$(date -u +%FT%TZ)" "$run" "$mode" "$repo_head" "$repo_tree"; printf 'go=%s\nweed_sha256=%s\n' "$($go version)" "$(sha256sum "$weed" | cut -d' ' -f1)"; "$weed" version | head -1; printf 'pg_image=%s\nrunner_image=%s\n' "$pgimg" "$runnerimg"; } >"$out/inputs-$run.txt"
 (cd "$p" && sha256sum -- * >"$out/payload-$run.sha256")
 docker image inspect "$pgimg" "$runnerimg" >"$out/images-$run.json"
 export POSTGRES_PASSWORD=$(openssl rand -hex 24)

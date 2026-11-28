@@ -17,12 +17,14 @@ done
 if [[ -n $replacement ]]; then [[ -f $replacement && -f $replacement_anchor ]] || { echo 'invalid replacement fixture pair' >&2; exit 64; }; fi
 if [[ -n $historical ]]; then [[ -f $historical && -f $historical_anchor ]] || { echo 'invalid historical fixture pair' >&2; exit 64; }; fi
 repo=$(git -C "$(dirname "${BASH_SOURCE[0]}")/.." rev-parse --show-toplevel)
+source "$repo/scripts/c09-source-preflight.sh"
+c09_require_source "$repo"
 actual=$(git -C "$repo" rev-parse HEAD)
 branch=$(git -C "$repo" branch --show-current)
 script_sha=$(sha256sum "$(dirname "${BASH_SOURCE[0]}")/c09-offline.sh" | cut -d' ' -f1)
 cases_sha=$(sha256sum "$(dirname "${BASH_SOURCE[0]}")/c09-offline-cases.py" | cut -d' ' -f1)
 source_binding="head=$actual:tree=$(git -C "$repo" rev-parse HEAD^{tree}):branch=$branch:shell-sha256=$script_sha:cases-sha256=$cases_sha"
-if [[ -n $(git -C "$repo" status --porcelain=v1) ]]; then source_binding="development-dirty:$source_binding"; else source_binding="clean:$source_binding"; fi
+source_binding="clean:$source_binding"
 scratch=${TMPDIR:-${XDG_CACHE_HOME:-$HOME/.cache}/tmp}
 mkdir -p -m 700 "$scratch"
 stage=$(mktemp -d "$scratch/c09-offline.XXXXXXXX")
@@ -46,6 +48,7 @@ image=sha256:700238531223c52ae1d664d7568dd343614e8cc9752a11520123519c636f85a8
 printf 'candidate_head=%s\nbranch=%s\nimage=%s\n' "$actual" "$branch" "$image" > "$out/identity.txt"
 rc=0
 docker run --name "$name" --pull=never --network none --read-only --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,nosuid,nodev,noexec,size=128m,mode=1777 --mount "type=bind,src=$stage,dst=/input,readonly" --mount "type=bind,src=$out,dst=/result" "$image" /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 /input/cases.py > "$out/run.log" 2>&1 || rc=$?
+if ! (cd "$stage" && sha256sum -c --strict "$out/inputs.sha256") > "$out/input-readback.txt"; then rc=1; fi
 printf '%s\n' "$rc" > "$out/exit"
 if docker inspect "$name" >/dev/null 2>&1; then docker rm -f "$name" >/dev/null; fi
 if docker ps -a --format '{{.Names}}' | grep -Fxq "$name"; then echo "container cleanup failed: $name" > "$out/cleanup.txt"; exit 1; fi
