@@ -6,7 +6,7 @@ This is an execution contract, not a result. `c09-qualification-matrix-v1.tsv` f
 
 - I1, I2, I3: issue #9 acceptance criteria in issue order.
 - D0: pilot boundary that native storage protection must be demonstrated first. D1–D5: `docs/pilot.md` acceptance drill steps in order.
-- R1, R2, R3: ADR 0001 durable pre-disclosure intent, evidence acknowledgement before release, and preserved scope/lifecycle invariants. The workspace, source fixture, provider fixture, coordination DB, retained object versions and verifier all have separate trust boundaries.
+- R1–R4: ADR 0001 §8 write-ahead disclosure, release gate, single terminal event and policy first. PRES: ADR 0001 §§4–7 preserved scope, evidence schema, canonical hashing and hold/retention invariants. The workspace, source fixture, provider fixture, coordination DB, retained object versions and verifier all have separate trust boundaries.
 
 `NATIVE` requires isolated real PostgreSQL and the accepted pinned SeaweedFS 4.55 runtime profile; test-only substitutions may act only at an explicit fault boundary and cannot accrue native physical proof. `OFFLINE` requires a separate process environment with no network connectivity or Charter credentials. `REGRESSION` requires the actual backend of each named predecessor gate; `REVIEW` requires separate evidence in addition to implemented tests. N01 and N02 gate native preservation runs. No actual external inference, provider, Microsoft, or customer data may enter the test.
 
