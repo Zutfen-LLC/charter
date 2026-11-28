@@ -72,14 +72,24 @@ PY
 for f in "$root/results/run"/native-*.json "$root/results/run"/qualification-*.json; do [[ -f $f ]] && cp "$f" "$out/"; done
 if [[ $rc != 0 ]]; then printf 'guest_exit=%s\nintegrated_test=NOT_PASS\noffline=NOT_RUN\nqualification=NOT_QUALIFIED\n' "$rc" >"$out/full-scope-status.txt"; exit "$rc"; fi
 if [[ $mode == probe ]]; then echo 'probe-only completed; integrated C09 test/offline matrix not claimed' >"$out/status.txt"; exit 0; fi
-transport="$root/results/run/c09-$runshort/c09-transport.json"; anchor="$root/results/run/c09-$runshort/c09-anchor.txt"
-[[ -s $transport && -s $anchor ]] || { echo 'C09 pilot test did not produce required transport and trusted anchor' >&2; exit 2; }
-cp "$transport" "$out/c09-transport.json"; cp "$anchor" "$out/c09-anchor.txt"
-cp "$root/results/run/c09-$runshort/c09-workflow.json" "$out/c09-workflow.json"
+fixture_dir="$root/results/run/c09-$runshort"
+for f in c09-transport.json c09-anchor.txt c09-workflow.json c09-hold-release.json c09-replacement.json c09-replacement-anchor.txt c08-history-transport.json c08-history-export.json; do
+  [[ -s "$fixture_dir/$f" ]] || { printf 'missing required output: %s\n' "$f" >&2; exit 2; }
+  cp -- "$fixture_dir/$f" "$out/$f"
+done
+python3 - "$out/c08-history-export.json" "$out/c09-historical-anchor.txt" <<'PYTHON'
+import json,pathlib,re,sys
+anchor=json.loads(pathlib.Path(sys.argv[1]).read_text())["trusted_manifest_digest"]
+if not re.fullmatch(r"sha256:[0-9a-f]{64}", anchor): raise SystemExit("invalid historical anchor")
+pathlib.Path(sys.argv[2]).write_text(anchor+"\n")
+PYTHON
 set +e
-C09_GO="$go" "$repo/scripts/c09-offline.sh" "$transport" "$anchor" "$out/offline-output"
+C09_GO="$go" "$repo/scripts/c09-offline.sh" "$out/c09-transport.json" "$out/c09-anchor.txt" "$out/offline-output" \
+ --replacement "$out/c09-replacement.json" "$out/c09-replacement-anchor.txt" \
+ --historical "$out/c08-history-transport.json" "$out/c09-historical-anchor.txt"
 offline_rc=$?
 set -e
 printf 'offline_exit=%s\nfull_matrix=INCOMPLETE\nqualification=NOT_QUALIFIED\n' "$offline_rc" >"$out/full-scope-status.txt"
+if [[ "$offline_rc" != 0 ]]; then exit "$offline_rc"; fi
 echo 'C09 frozen matrix is incomplete; subset execution is not a qualification pass' >&2
 exit 2

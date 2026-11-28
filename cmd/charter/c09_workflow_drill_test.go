@@ -89,12 +89,12 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	tenant, err := st.CreateTenant(ctx, idp.Issuer, "synthetic-c09", "synthetic C09 qualification")
 	must(err)
 	users := map[string]string{}
-	for _, name := range []string{"custodian", "records", "reviewer", "other-reviewer", "admin", "operator", "member-b", "unauthorized"} {
+	for _, name := range []string{"custodian", "records", "records-disposal", "reviewer", "other-reviewer", "admin", "operator", "member-b", "unauthorized"} {
 		id, e := st.CreateUser(ctx, tenant, name, "synthetic "+name)
 		must(e)
 		users[name] = id
 	}
-	for name, roles := range map[string][]string{"records": {store.RoleRecordsOfficer, store.RoleExportReviewer}, "reviewer": {store.RoleExportReviewer}, "other-reviewer": {store.RoleExportReviewer}, "admin": {store.RoleTenantAdmin}, "operator": {store.RoleOperator}} {
+	for name, roles := range map[string][]string{"records": {store.RoleRecordsOfficer, store.RoleExportReviewer}, "records-disposal": {store.RoleRecordsOfficer}, "reviewer": {store.RoleExportReviewer}, "other-reviewer": {store.RoleExportReviewer}, "admin": {store.RoleTenantAdmin}, "operator": {store.RoleOperator}} {
 		for _, role := range roles {
 			must(st.SeedRole(ctx, tenant, users[name], role))
 		}
@@ -305,9 +305,11 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	if len(refs) == 0 || len(objects) == 0 {
 		t.Fatal("native retained versions missing")
 	}
+	var allHeldRefs []evidence.VersionRef
 	for _, heldTurn := range []string{turn, hosted["turn_id"].(string)} {
 		physical, e := backend.TurnVersionRefs(ctx, tenant, heldTurn)
 		must(e)
+		allHeldRefs = append(allHeldRefs, physical...)
 		exact, e := backend.LoadExportReadback(ctx, tenant, projectA, heldTurn, physical)
 		must(e)
 		if !bytes.Equal(files["events/"+heldTurn+".jsonl"], append(bytes.Join(exact.CanonicalEvents, []byte{'\n'}), '\n')) {
@@ -336,6 +338,27 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	if !foundSource {
 		t.Fatal("captured original source bytes did not survive source edit/delete")
 	}
+	freshPackage := func() string {
+		b := parse(do("POST", "/v1/exports", "records", "c09-export-after-one-release", exportReq, 200))
+		base := "/v1/exports/" + b["export_id"].(string)
+		do("POST", base+"/approve", "reviewer", "", map[string]any{"snapshot_digest": b["snapshot_digest"]}, 200)
+		r := parse(do("POST", base+"/generate", "records", "", nil, 200))
+		digest, ok := r["manifest_digest"].(string)
+		if !ok || digest == anchor {
+			t.Fatal("fresh export must have an independent manifest identity")
+		}
+		pkg := do("GET", base+"/package", "reviewer", "", nil, 200)
+		must(os.WriteFile(filepath.Join(root, "c09-replacement.json"), pkg.Body, 0600))
+		must(os.WriteFile(filepath.Join(root, "c09-replacement-anchor.txt"), []byte(digest+"\n"), 0600))
+		return base + "/package"
+	}
+	purge := func() c09HTTPResult {
+		return do("POST", "/v1/retention/items/"+turn+"/purge", "records-disposal", "", nil, 200)
+	}
+	c09HoldAfterExport(t, ctx, root, native, do, parse,
+		[2]string{hold["id"].(string), hold2["id"].(string)}, allHeldRefs,
+		func() { do("POST", "/v1/retention/sweep", "records", "", nil, 200) },
+		purge, purge, path+"/package", freshPackage)
 	// Durable audit source and bounded lifecycle receipt.
 	var auditRows []map[string]any
 	rows, e := owner.Query(ctx, `SELECT action,COALESCE(actor_id::text,''),detail FROM audit_log WHERE tenant_id=$1 ORDER BY id`, tenant)

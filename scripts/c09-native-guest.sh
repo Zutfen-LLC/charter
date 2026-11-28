@@ -42,3 +42,7 @@ source "$PRIVATE/serving.env"
 export CHARTER_EVIDENCE_BACKEND=s3-object-lock CHARTER_ADDR=127.0.0.1:25434 CHARTER_DRILL_BINARY="$P/charter"
 export CHARTER_DRILL_OUTPUT="$E/run/c09-$C04_RUN"
 ./c09-pilot.test -test.v -test.run '^TestC09IntegratedGovernancePilot$' -test.timeout 30m
+
+# Generate an authentic historical-gap control on the same pinned candidate
+# in a separate synthetic fixture. This cannot qualify ordinary C09 expiry.
+./c09-pilot.test -test.v -test.run '^TestC08NativeHistoryDrill$' -test.timeout 5m
