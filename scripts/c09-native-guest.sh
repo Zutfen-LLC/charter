@@ -40,6 +40,12 @@ python3 ./lab-qualification.py
 [[ -x ./c09-pilot.test ]] || { echo 'missing compiled retention_drill C09 test binary' >&2; exit 1; }
 source "$PRIVATE/serving.env"
 export CHARTER_EVIDENCE_BACKEND=s3-object-lock CHARTER_ADDR=127.0.0.1:25434 CHARTER_DRILL_BINARY="$P/charter"
+if [[ $C09_MODE == c08 ]]; then
+  export CHARTER_DRILL_OUTPUT="$E/run/c08-$C04_RUN"
+  ./c09-pilot.test -test.v -test.run '^TestC08NativeExportDrill$' -test.timeout 5m
+  ./c09-pilot.test -test.v -test.run '^TestC08Native(History|SharedDisposition|RecoveryMatrix|Concurrency)Drill$' -test.timeout 15m
+  exit 0
+fi
 export CHARTER_DRILL_OUTPUT="$E/run/c09-$C04_RUN"
 ./c09-pilot.test -test.v -test.run '^TestC09IntegratedGovernancePilot$' -test.timeout 30m
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded disconnected C09 verifier smoke using predecessor C08 synthetic exports."""
+"""Disconnected verifier controls over explicitly supplied synthetic exports."""
 import hashlib
 import json
 import os
@@ -41,7 +41,7 @@ def verify(name, directory, expected, trusted=ANCHOR):
         value = json.loads(proc.stdout)
     except Exception:
         value = {'stdout': proc.stdout, 'stderr': proc.stderr}
-    row = {'case': name, 'expected_exit': expected, 'actual_exit': proc.returncode, 'result': value}
+    row = {'case': name, 'expected_exit': expected, 'actual_exit': proc.returncode, 'result': value, 'trusted_manifest_sha256': trusted, 'argv': ['/input/verify','-bundle',str(directory),'-profile',PROFILE,'-manifest-sha256',trusted]}
     (RESULT / (name + '.json')).write_text(json.dumps(row, sort_keys=True, indent=2) + '\n')
     print(f'{name}: expected={expected} actual={proc.returncode}', flush=True)
     if proc.returncode != expected or value.get('exit_code') != expected:
@@ -106,7 +106,7 @@ with tempfile.TemporaryDirectory(prefix='c09-offline-', dir='/tmp') as temporary
     def symlink_member(d):
         p = d / event_rel
         p.unlink()
-        p.symlink_to('/etc/passwd')
+        p.symlink_to('synthetic-link-target.jsonl')
     mutate_case('V10-symlink-member', base, symlink_member)
 
     def hardlink_member(d):
@@ -152,5 +152,5 @@ with tempfile.TemporaryDirectory(prefix='c09-offline-', dir='/tmp') as temporary
     # Retain actual authenticated input bytes and unpacked positives in the evidence directory.
     for name, source in [('positive', base), ('replacement', replacement), ('historical', historical)]:
         shutil.copytree(source, RESULT / (name + '-bundle'))
-print('V01-V13 offline smoke completed; inputs are predecessor C08 synthetic fixtures, not final C09 evidence', flush=True)
-(RESULT / 'qualification-status.txt').write_text('DEVELOPMENT_SMOKE_ONLY; predecessor C08 synthetic fixtures; NOT FINAL C09 EVIDENCE\n')
+print('V01–V13 complete on supplied fixtures; consult source and input bindings for provenance', flush=True)
+(RESULT / 'qualification-status.txt').write_text('OFFLINE_CHECKS_COMPLETE; does not imply C09 qualification\n')
