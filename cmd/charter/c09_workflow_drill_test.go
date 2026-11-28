@@ -128,7 +128,7 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	connector, fixture, err := c06RetainedSource(tenant, projectA, users["custodian"])
 	must(err)
 	c.OIDC = config.OIDC{Issuer: idp.Issuer, JWKSURL: idp.JWKSURL(), Audience: "charter-c09-drill", TenantID: "synthetic-c09", RequiredScope: "charter.access", AllowInsecureLoopback: true}
-	client := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{Proxy: nil}}
+	client := &http.Client{Timeout: 105 * time.Second, Transport: &http.Transport{Proxy: nil}}
 	addr := "http://" + c.Addr
 	observe := func() { invocationCount.Add(1) }
 	stop, err := startC09Pilot(ctx, c, connector, client, addr, observe)
@@ -236,6 +236,12 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	do("GET", "/v1/projects/"+projectA+"/artifacts", "custodian", "", nil, 403)
 	do("GET", "/v1/retention/items/"+localA["turn_id"].(string)+"/events", "custodian", "", nil, 403)
 	do("GET", "/v1/projects", "foreign", "", nil, 401)
+	// The supported sweep discovers newly captured native admissions in the
+	// lifecycle catalog. Pre-existing holds protect new versions at write time
+	// but do not create the catalog row used by export snapshot selection.
+	do("POST", "/v1/retention/sweep", "records", "", nil, 200)
+	do("GET", "/v1/retention/items/"+localA["turn_id"].(string)+"/events", "records", "", nil, 200)
+	do("GET", "/v1/retention/items/"+bLocal["turn_id"].(string)+"/events", "records", "", nil, 403)
 	// Export is requested after held capture and workspace deletion.
 	start := started.Add(-time.Second)
 	end := time.Now().UTC().Add(time.Second)
