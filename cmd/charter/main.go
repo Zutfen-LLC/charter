@@ -185,15 +185,6 @@ func serveWithSharePoint(ctx context.Context, cfg config.Config, connector *shar
 	return serveWithComposition(ctx, cfg, connector, false, nil)
 }
 
-// serveWithC09Pilot is a trusted synthetic fixture seam. It deliberately
-// requires both the retained profile and the concrete in-memory connector.
-func serveWithC09Pilot(ctx context.Context, cfg config.Config, connector *sharepoint.Connector, observe func()) error {
-	if cfg.EvidenceBackend != config.EvidenceBackendRetentionS3 || connector == nil || !connector.Synthetic() {
-		return errors.New("C09 pilot requires retained synthetic profile and synthetic connector")
-	}
-	return serveWithComposition(ctx, cfg, connector, true, observe)
-}
-
 func serveWithComposition(ctx context.Context, cfg config.Config, connector *sharepoint.Connector, c09Pilot bool, observe func()) error {
 	if connector != nil && cfg.EvidenceBackend == config.EvidenceBackendRetentionS3 && !connector.Synthetic() {
 		return errors.New("retained synthetic profile does not admit external source transports")

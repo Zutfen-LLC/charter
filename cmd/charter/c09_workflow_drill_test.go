@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -386,6 +387,15 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	b, e := json.MarshalIndent(output, "", "  ")
 	must(e)
 	must(os.WriteFile(filepath.Join(root, "c09-workflow.json"), append(b, '\n'), 0600))
+}
+
+// serveWithC09Pilot is a trusted synthetic fixture seam. It deliberately
+// requires both the retained profile and the concrete in-memory connector.
+func serveWithC09Pilot(ctx context.Context, cfg config.Config, connector *sharepoint.Connector, observe func()) error {
+	if cfg.EvidenceBackend != config.EvidenceBackendRetentionS3 || connector == nil || !connector.Synthetic() {
+		return errors.New("C09 pilot requires retained synthetic profile and synthetic connector")
+	}
+	return serveWithComposition(ctx, cfg, connector, true, observe)
 }
 
 func startC09Pilot(ctx context.Context, c config.Config, connector *sharepoint.Connector, client *http.Client, addr string, observe func()) (func() error, error) {
