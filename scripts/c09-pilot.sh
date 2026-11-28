@@ -34,6 +34,7 @@ CGO_ENABLED=0 GOTOOLCHAIN=local "$go" build -o "$p/charter" ./cmd/charter
 if [[ $mode != probe ]]; then CGO_ENABLED=0 GOTOOLCHAIN=local "$go" test -tags retention_drill -c -o "$p/c09-pilot.test" ./cmd/charter; fi
 c09_require_source "$repo"
 repo_head=$(git rev-parse HEAD); repo_tree=$(git rev-parse HEAD^{tree})
+printf '%s\n' "$repo_head" > "$p/charter.head" # consumed by the unchanged C08 recovery drill
 { printf 'started=%s\nrun=%s\nmode=%s\nrepo_head=%s\nrepo_tree=%s\nrepo_status=clean\n' "$(date -u +%FT%TZ)" "$run" "$mode" "$repo_head" "$repo_tree"; printf 'go=%s\nweed_sha256=%s\n' "$($go version)" "$(sha256sum "$weed" | cut -d' ' -f1)"; "$weed" version | head -1; printf 'pg_image=%s\nrunner_image=%s\n' "$pgimg" "$runnerimg"; } >"$out/inputs-$run.txt"
 (cd "$p" && sha256sum -- * >"$out/payload-$run.sha256")
 docker image inspect "$pgimg" "$runnerimg" >"$out/images-$run.json"
