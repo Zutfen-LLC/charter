@@ -89,7 +89,7 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	tenant, err := st.CreateTenant(ctx, idp.Issuer, "synthetic-c09", "synthetic C09 qualification")
 	must(err)
 	users := map[string]string{}
-	for _, name := range []string{"custodian", "records", "reviewer", "other-reviewer", "admin", "operator", "foreign"} {
+	for _, name := range []string{"custodian", "records", "reviewer", "other-reviewer", "admin", "operator", "member-b", "unauthorized"} {
 		id, e := st.CreateUser(ctx, tenant, name, "synthetic "+name)
 		must(e)
 		users[name] = id
@@ -111,10 +111,15 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	must(err)
 	foreignProject, err := st.CreateProject(ctx, foreignTenant, "foreign project")
 	must(err)
+	must(st.SeedMember(ctx, foreignTenant, foreignProject, foreignUser))
 	var matterA string
 	must(owner.QueryRow(ctx, `SELECT matter_id::text FROM projects WHERE id=$1`, projectA).Scan(&matterA))
 	for _, project := range []string{projectA, projectB} {
-		must(st.SeedMember(ctx, tenant, project, users["custodian"]))
+		member := "custodian"
+		if project == projectB {
+			member = "member-b"
+		}
+		must(st.SeedMember(ctx, tenant, project, users[member]))
 		must((evidence.PG{DB: owner}).SetPolicy(ctx, evidence.BudgetPolicy{TenantID: tenant, ProjectID: project, LocalOnly: project == projectB, AllowedModels: []string{"det-a", "hosted-test"}, ProjectCap: 10000000}))
 	}
 	must(st.SeedMember(ctx, tenant, projectBudget, users["custodian"]))
@@ -174,11 +179,15 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	if localA["turn_id"] == nil {
 		t.Fatal("local turn missing identity")
 	}
+	hold2 := parse(do("POST", "/v1/holds", "records", "c09-hold-overlap", map[string]any{"matter_id": matterA, "custodian_ids": []string{users["custodian"]}, "reason": "synthetic C09 independent overlapping hold"}, 200))
+	if hold2["state"] != "effective" || hold2["id"] == hold["id"] {
+		t.Fatal("independent overlapping hold not effective")
+	}
 	// A05: revoke source permission at the fixture boundary and ensure no
 	// second source-bearing call reaches either adapter.
 	fixture.Grant("sp-original-doc", "synthetic-delegate", false)
 	beforeDeniedSource := invocationCount.Load()
-	do("POST", "/v1/projects/"+projectA+"/model-calls", "custodian", "c09-source-revoked", sourceReq, 403)
+	do("POST", "/v1/projects/"+projectA+"/model-calls", "custodian", "c09-source-revoked", sourceReq, 404)
 	if invocationCount.Load() != beforeDeniedSource {
 		t.Fatal("revoked source request reached a provider adapter")
 	}
@@ -188,9 +197,9 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 		t.Fatalf("local and hosted adapter invocations = %d, want 2", invocationCount.Load())
 	}
 	policyB := func(id string) any { return map[string]any{"input": "synthetic local-only test", "model_id": id} }
-	bLocal := parse(do("POST", "/v1/projects/"+projectB+"/model-calls", "custodian", "c09-b-local", policyB("det-a"), 200))
+	bLocal := parse(do("POST", "/v1/projects/"+projectB+"/model-calls", "member-b", "c09-b-local", policyB("det-a"), 200))
 	before := invocationCount.Load()
-	do("POST", "/v1/projects/"+projectB+"/model-calls", "custodian", "c09-b-hosted", policyB("hosted-test"), 403)
+	do("POST", "/v1/projects/"+projectB+"/model-calls", "member-b", "c09-b-hosted", policyB("hosted-test"), 403)
 	if invocationCount.Load() != before {
 		t.Fatal("local-only refusal invoked hosted provider")
 	}
@@ -220,6 +229,13 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	do("DELETE", "/v1/artifacts/"+chat, "custodian", "", nil, 204)
 	do("DELETE", "/v1/projects/"+projectA, "admin", "", nil, 204)
 	do("POST", "/v1/users/"+users["custodian"]+"/disable", "admin", "", nil, 204)
+	for _, actor := range []string{"admin", "operator", "member-b", "unauthorized"} {
+		do("GET", "/v1/projects/"+projectA+"/artifacts", actor, "", nil, 404)
+		do("GET", "/v1/retention/items/"+localA["turn_id"].(string)+"/events", actor, "", nil, 403)
+	}
+	do("GET", "/v1/projects/"+projectA+"/artifacts", "custodian", "", nil, 403)
+	do("GET", "/v1/retention/items/"+localA["turn_id"].(string)+"/events", "custodian", "", nil, 403)
+	do("GET", "/v1/projects", "foreign", "", nil, 401)
 	// Export is requested after held capture and workspace deletion.
 	start := started.Add(-time.Second)
 	end := time.Now().UTC().Add(time.Second)
@@ -257,6 +273,9 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	must(os.WriteFile(filepath.Join(root, "c09-anchor.txt"), anchorBytes, 0600))
 	var files map[string][]byte
 	must(json.Unmarshal(got.Body, &files))
+	if files["events/"+bLocal["turn_id"].(string)+".jsonl"] != nil {
+		t.Fatal("other-project turn escaped scope")
+	}
 	if len(files) == 0 {
 		t.Fatal("empty transport package")
 	}
@@ -279,6 +298,27 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	must(e)
 	if len(refs) == 0 || len(objects) == 0 {
 		t.Fatal("native retained versions missing")
+	}
+	for _, heldTurn := range []string{turn, hosted["turn_id"].(string)} {
+		physical, e := backend.TurnVersionRefs(ctx, tenant, heldTurn)
+		must(e)
+		exact, e := backend.LoadExportReadback(ctx, tenant, projectA, heldTurn, physical)
+		must(e)
+		if !bytes.Equal(files["events/"+heldTurn+".jsonl"], append(bytes.Join(exact.CanonicalEvents, []byte{'\n'}), '\n')) {
+			t.Fatal("exported event chain differs from exact native version readback")
+		}
+		for digest, body := range exact.Objects {
+			if !bytes.Equal(files["objects/"+strings.TrimPrefix(digest, "sha256:")], body) {
+				t.Fatal("exported object differs from exact native version readback")
+			}
+		}
+		for _, ref := range physical {
+			nativeHold, e := native.LegalHold(ctx, ref.Key, ref.Version)
+			must(e)
+			if nativeHold != "ON" {
+				t.Fatalf("held exact version is not natively protected: %s", ref.Version)
+			}
+		}
 	}
 	// Source bytes must remain exactly as captured despite edit+delete.
 	foundSource := false
@@ -317,7 +357,6 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	b, e := json.MarshalIndent(output, "", "  ")
 	must(e)
 	must(os.WriteFile(filepath.Join(root, "c09-workflow.json"), append(b, '\n'), 0600))
-	_ = foreignUser
 }
 
 func startC09Pilot(ctx context.Context, c config.Config, connector *sharepoint.Connector, client *http.Client, addr string, observe func()) (func() error, error) {
