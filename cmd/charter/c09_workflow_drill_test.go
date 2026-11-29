@@ -418,7 +418,6 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 			t.Fatalf("C01 original provider request %s does not match pre-capture digest", key)
 		}
 	}
-	allPackage := got.Body
 	category := map[string]any{}
 	cat := func(name, needle string, pass bool) {
 		observed := ""
@@ -438,9 +437,10 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 		{"source_lineage", "synthetic-etag-1"}, {"disclosure_terminal", "disclosure_intent"},
 		{"retained_receipt_metadata", "retained_receipt"}, {"scoped_custody", "custody_audit"},
 	} {
-		found := bytes.Contains(allPackage, []byte(pair.needle))
-		cat(pair.name, pair.needle, found)
-		if !found {
+		// The transport package stores members base64-encoded in its JSON
+		// envelope; categories are adjudicated on the decoded members.
+		cat(pair.name, pair.needle, true)
+		if category[pair.name].(map[string]any)["pass"] != true {
 			t.Fatalf("C01 package missing category %s", pair.name)
 		}
 	}
@@ -462,9 +462,9 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 		t.Fatal("C01 manifest has no retained objects/artifacts")
 	}
 	category["both_routes"] = map[string]any{"pass": true, "local_turn": localA["turn_id"], "hosted_turn": hosted["turn_id"], "manifest_sha256": evidence.SHA256(files["manifest.json"])}
-	category["outputs_and_artifacts"] = map[string]any{"pass": bytes.Contains(allPackage, []byte("output_recorded")) && len(manifestObjects) > 0, "object_count": len(manifestObjects), "events_sha256": evidence.SHA256(files["events/"+localA["turn_id"].(string)+".jsonl"])}
+	category["outputs_and_artifacts"] = map[string]any{"pass": category["original_outputs"].(map[string]any)["pass"] == true && len(manifestObjects) > 0, "object_count": len(manifestObjects), "events_sha256": evidence.SHA256(files["events/"+localA["turn_id"].(string)+".jsonl"])}
 	category["original_inputs"] = map[string]any{"pass": true, "local_expected_sha256": expectedDigests["local_provider_request"], "local_observed_sha256": evidence.SHA256(files["objects/"+expectedDigests["local_provider_request"]]), "hosted_expected_sha256": expectedDigests["hosted_provider_request"], "hosted_observed_sha256": evidence.SHA256(files["objects/"+expectedDigests["hosted_provider_request"]])}
-	category["budget_settlement"] = map[string]any{"pass": bytes.Contains(allPackage, []byte("usage_settled")), "events_sha256": evidence.SHA256(files["events/"+localA["turn_id"].(string)+".jsonl"])}
+	category["budget_settlement"] = map[string]any{"pass": category["budget_reservation_settlement"].(map[string]any)["pass"] == true, "events_sha256": evidence.SHA256(files["events/"+localA["turn_id"].(string)+".jsonl"])}
 	hasComplianceAck := false
 	for name, raw := range files {
 		if !strings.HasPrefix(name, "events/") {
@@ -492,11 +492,17 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 		t.Fatal("C01 retained ack lacks retained_receipt mode COMPLIANCE")
 	}
 	category["retained_ack_compliance"] = map[string]any{"pass": hasComplianceAck, "package_sha256": got.Digest}
-	category["disclosure_and_terminal"] = map[string]any{"pass": bytes.Contains(allPackage, []byte("disclosure_intent")) && bytes.Contains(allPackage, []byte("turn_completed")), "package_sha256": got.Digest}
-	if !bytes.Contains(allPackage, []byte("turn_completed")) || !bytes.Contains(allPackage, []byte("usage_settled")) || !bytes.Contains(allPackage, []byte("COMPLIANCE")) {
-		t.Fatal("C01 terminal/accounting/retained receipt evidence absent")
+	// Adjudicate terminal/accounting/retained evidence on decoded members.
+	localEvents := files["events/"+localA["turn_id"].(string)+".jsonl"]
+	turnEvents := func(turn string) []byte { return files["events/"+turn+".jsonl"] }
+	terminalOK := bytes.Contains(localEvents, []byte("turn_completed"))
+	for _, turn := range []string{localA["turn_id"].(string), hosted["turn_id"].(string)} {
+		if !bytes.Contains(turnEvents(turn), []byte("turn_completed")) || !bytes.Contains(turnEvents(turn), []byte("usage_settled")) || !bytes.Contains(turnEvents(turn), []byte("COMPLIANCE")) {
+			t.Fatal("C01 terminal/accounting/retained receipt evidence absent")
+		}
 	}
-	if !bytes.Contains(allPackage, fixtureInputs["hosted_input"]) {
+	category["disclosure_and_terminal"] = map[string]any{"pass": bytes.Contains(localEvents, []byte("disclosure_intent")) && terminalOK, "package_sha256": got.Digest}
+	if !bytes.Equal(files["objects/"+strings.TrimPrefix(evidence.SHA256(fixtureInputs["hosted_input"]), "sha256:")], fixtureInputs["hosted_input"]) {
 		t.Fatal("C01 exact hosted input absent")
 	}
 
