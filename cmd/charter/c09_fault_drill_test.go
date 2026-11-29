@@ -1201,13 +1201,16 @@ CREATE TRIGGER c09_reservation_fault BEFORE INSERT ON evidence_budget_reservatio
 		appendReceipt(s.id, operations[s.id], expected[s.id], status, actual)
 	}
 	// Nothing the drill reserved may remain outstanding once every row is done.
+	// The closing invariant is a file-level field, not a scenario row: the
+	// matrix maps the fault lane's scenario rows exactly (G01-G08, P06-P08;
+	// G09-G11 belong to the restart lane), and the drill still fails the run
+	// if any reservation remains outstanding.
 	outstanding, err := ledger.Outstanding(ctx)
 	must(err)
-	appendReceipt("G09-budget-outstanding", "Budget reconciliation", map[string]string{"durable": "No reservation left outstanding", "disclosure": "n/a"}, map[bool]string{true: "PASS", false: "FAIL"}[len(outstanding) == 0], map[string]any{"outstanding": len(outstanding), "summary": budgetSummary()})
 	if len(outstanding) != 0 {
 		t.Errorf("C09 fault drill left %d budget reservations outstanding", len(outstanding))
 	}
-	data, err := json.MarshalIndent(map[string]any{"candidate": os.Getenv("C09_REPO_HEAD"), "started_at": started.UTC().Format(time.RFC3339Nano), "scenarios": receipts}, "", "  ")
+	data, err := json.MarshalIndent(map[string]any{"candidate": os.Getenv("C09_REPO_HEAD"), "started_at": started.UTC().Format(time.RFC3339Nano), "scenarios": receipts, "budget_outstanding": map[string]any{"outstanding": len(outstanding), "summary": budgetSummary()}}, "", "  ")
 	must(err)
 	must(os.WriteFile(filepath.Join(root, "c09-faults.json"), append(data, '\n'), 0600))
 }

@@ -128,7 +128,7 @@ if [[ $mode == lane:* ]]; then
   exit 0
 fi
 fixture_dir="$root/results/run/c09-$runshort"
-for f in c09-transport.json c09-anchor.txt c09-workflow.json c09-hold-release.json c09-replacement.json c09-replacement-anchor.txt c08-history-transport.json c08-history-export.json c09-faults.json c09-restart.json c09-races.json c09-disposal.json; do
+for f in c09-transport.json c09-anchor.txt c09-unsafe-manifest.json c09-unsafe-anchor.txt c09-workflow.json c09-hold-release.json c09-replacement.json c09-replacement-anchor.txt c08-history-transport.json c08-history-export.json c09-faults.json c09-restart.json c09-races.json c09-disposal.json; do
   [[ -s "$fixture_dir/$f" ]] || { printf 'missing required output: %s\n' "$f" >&2; exit 2; }
   cp -- "$fixture_dir/$f" "$out/$f"
 done
@@ -140,6 +140,7 @@ pathlib.Path(sys.argv[2]).write_text(anchor+"\n")
 PYTHON
 set +e
 C09_GO="$go" "$repo/scripts/c09-offline.sh" "$out/c09-transport.json" "$out/c09-anchor.txt" "$out/offline-output" \
+ --unsafe-path "$out/c09-unsafe-manifest.json" "$out/c09-unsafe-anchor.txt" \
  --replacement "$out/c09-replacement.json" "$out/c09-replacement-anchor.txt" \
  --historical "$out/c08-history-transport.json" "$out/c09-historical-anchor.txt"
 offline_rc=$?

@@ -535,6 +535,26 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	if len(files) == 0 {
 		t.Fatal("empty transport package")
 	}
+	// The V09 unsafe-path control fixture: this run's own export manifest with
+	// one member path rewritten to a traversal. The drill (the native side)
+	// supplies and anchors the pair; the offline verifier harness only
+	// consumes it and never derives its own anchor.
+	var unsafeManifest map[string]any
+	must(json.Unmarshal(files["manifest.json"], &unsafeManifest))
+	unsafeTurns, ok := unsafeManifest["turns"].([]any)
+	if !ok || len(unsafeTurns) == 0 {
+		t.Fatal("transport manifest has no turns to make the unsafe-path fixture")
+	}
+	unsafeTurn0, ok := unsafeTurns[0].(map[string]any)
+	if !ok {
+		t.Fatal("transport manifest turn is not an object")
+	}
+	unsafeTurn0["event_path"] = "../unsafe.jsonl"
+	unsafeBytes, err := json.Marshal(unsafeManifest)
+	must(err)
+	unsafeSum := sha256.Sum256(unsafeBytes)
+	must(os.WriteFile(filepath.Join(root, "c09-unsafe-manifest.json"), unsafeBytes, 0600))
+	must(os.WriteFile(filepath.Join(root, "c09-unsafe-anchor.txt"), []byte("sha256:"+hex.EncodeToString(unsafeSum[:])+"\n"), 0600))
 	for _, key := range []string{"local_provider_request", "hosted_provider_request"} {
 		want := expectedDigests[key]
 		if !bytes.Equal(files["objects/"+want], map[string][]byte{"local_provider_request": localRequestBytes, "hosted_provider_request": hostedRequestBytes}[key]) {
