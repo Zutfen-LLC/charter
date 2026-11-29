@@ -262,6 +262,7 @@ func runC08NativeHistory(t *testing.T, ctx context.Context, c config.Config, own
 		binding, err := c09ReceiptBinding(root)
 		must(err)
 		report["binding"] = binding
+		report["transport_sha256"] = evidence.SHA256(p.DirectoryJSON)
 	}
 	receipt, err := json.Marshal(report)
 	must(err)

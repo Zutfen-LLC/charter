@@ -32,7 +32,27 @@ stage=$(mktemp -d "$scratch/c09-offline.XXXXXXXX")
 name="charter-c09-offline-$(basename "$stage" | cut -d. -f2)"
 mkdir -m 700 "$out"
 srcdir=''
-cleanup(){ docker rm -f "$name" >/dev/null 2>&1 || true; rm -rf -- "$stage"; if [[ -n $srcdir ]]; then rm -rf -- "$srcdir"; fi; return 0; }
+cleanup(){
+  local saved=$? listing path
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  if ! listing=$(docker container ls -a --format '{{.Names}}' 2>>"$out/cleanup.txt"); then
+    printf 'UNKNOWN container %s: Docker inventory failed\n' "$name" >> "$out/cleanup.txt"; saved=1
+  elif grep -Fxq "$name" <<< "$listing"; then
+    printf 'PRESENT container %s\n' "$name" >> "$out/cleanup.txt"; saved=1
+  else
+    printf 'container absent: %s\n' "$name" >> "$out/cleanup.txt"
+  fi
+  for path in "$stage" "$srcdir"; do
+    [[ -n $path ]] || continue
+    if rm -rf -- "$path" && [[ ! -e $path && ! -L $path ]]; then
+      printf 'absent scratch %s\n' "$path" >> "$out/cleanup.txt"
+    else
+      printf 'PRESENT scratch %s\n' "$path" >> "$out/cleanup.txt"; saved=1
+    fi
+  done
+  printf '%s\n' "$saved" > "$out/exit"
+  exit "$saved"
+}
 trap cleanup EXIT
 go_bin=${C09_GO:-go}
 export GOTOOLCHAIN=local CGO_ENABLED=0 GOPROXY=off GOSUMDB=off
@@ -63,9 +83,9 @@ PYGEN
 (cd "$stage"; find . -maxdepth 1 -type f -print0 | sort -z | xargs -0 sha256sum) > "$out/inputs.sha256"
 source_snapshot_sha256=$(git -C "$repo" archive "$actual" | sha256sum | cut -d' ' -f1)
 manifest_sha256=$(sha256sum "$out/inputs.sha256" | cut -d' ' -f1)
-python3 - "$repo" "$actual" "$source_snapshot_sha256" "$manifest_sha256" "$stage" "$out" <<'PYBIND'
+python3 - "$repo" "$actual" "$source_snapshot_sha256" "$manifest_sha256" "$stage" "$out" "${C09_NATIVE_RUN_UUID:-}" <<'PYBIND'
 import hashlib,json,pathlib,subprocess,sys
-repo,head,snapshot,manifest,stage,out=sys.argv[1:]
+repo,head,snapshot,manifest,stage,out,native_run=sys.argv[1:]
 stage=pathlib.Path(stage); out=pathlib.Path(out)
 def sha(path):
  h=hashlib.sha256()
@@ -74,6 +94,8 @@ def sha(path):
  return h.hexdigest()
 tree=subprocess.check_output(['git','-C',repo,'rev-parse',head+'^{tree}'],text=True).strip()
 binding={'repo_head':head,'source_tree':tree,'payload_source':'git-archive:'+head,'source_snapshot_sha256':snapshot,'manifest_sha256':manifest,'unpack_sha256':sha(stage/'unpack'),'verify_sha256':sha(stage/'verify'),'cases_sha256':sha(stage/'cases.py')}
+if native_run:
+ binding['native_run_uuid']=native_run
 encoded=json.dumps(binding,indent=2,sort_keys=True)+'\n'
 (out/'candidate-binding.json').write_text(encoded)
 (stage/'candidate-binding.json').write_text(encoded)
@@ -87,8 +109,4 @@ rc=0
 docker run --name "$name" --pull=never --network none --read-only --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,nosuid,nodev,noexec,size=128m,mode=1777 --mount "type=bind,src=$stage,dst=/input,readonly" --mount "type=bind,src=$out,dst=/result" "$image" /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 /input/cases.py > "$out/run.log" 2>&1 || rc=$?
 if ! (cd "$stage" && sha256sum -c --strict "$out/inputs.sha256") > "$out/input-readback.txt"; then rc=1; fi
 if ! (cd "$stage" && sha256sum -c --strict "$out/binding.sha256") >> "$out/input-readback.txt"; then rc=1; fi
-printf '%s\n' "$rc" > "$out/exit"
-if docker inspect "$name" >/dev/null 2>&1; then docker rm -f "$name" >/dev/null; fi
-if docker ps -a --format '{{.Names}}' | grep -Fxq "$name"; then echo "container cleanup failed: $name" > "$out/cleanup.txt"; exit 1; fi
-printf 'container absent: %s\n' "$name" > "$out/cleanup.txt"
 exit "$rc"

@@ -99,16 +99,26 @@ class C09ReceiptTests(unittest.TestCase):
                 doc.update(scenarios=rows, candidate_head=self.head, source_tree=self.tree,
                            payload_manifest_sha256=m, binary_sha256=self.identity['binary_sha256'])
             self.put(name, doc)
-        self.put('c08-history-export.json', {'binding': self.identity})
-        self.put('c08-history-transport.json', {})
-        self.text('c09-historical-anchor.txt', 'unused synthetic anchor\n')
+        self.fixtures = {'c09-transport.json': 'transport.json', 'c09-anchor.txt': 'anchor.txt',
+                         'c09-unsafe-manifest.json': 'unsafe-manifest.json', 'c09-unsafe-anchor.txt': 'unsafe-anchor.txt',
+                         'c09-replacement.json': 'replacement-transport.json', 'c09-replacement-anchor.txt': 'replacement-anchor.txt',
+                         'c08-history-transport.json': 'historical-transport.json', 'c09-historical-anchor.txt': 'historical-anchor.txt'}
+        for host, offline in self.fixtures.items():
+            data = json.dumps({'fixture': host}) if host.endswith('.json') else 'sha256:' + sha(host.encode()) + '\n'
+            self.text(host, data)
+            self.text('offline-output/'+offline, data)
+        self.put('c08-history-export.json', {'binding': self.identity,
+                 'trusted_manifest_digest': (self.run_dir/'c09-historical-anchor.txt').read_text().strip(),
+                 'transport_sha256': 'sha256:' + sha((self.run_dir/'c08-history-transport.json').read_bytes())})
         checks = ('configure_compliance_default', 'default_applied_by_storage', 'protected_initial_readback',
                   'legal_hold_set_and_readback', 'legal_hold_blocks_delete', 'legal_hold_release_allows_delete')
         self.put(f'native-{SHORT}.json', dict(run=SHORT, identity=dict(repo_head=self.head, probe_sha256=self.digests['native-probe.py']),
                  checks=[dict(name=n, passed=True) for n in checks]))
-        self.text('offline-output/inputs.sha256', 'offline inputs\n')
+        offline_manifest = ''.join(f'{sha((self.off/name).read_bytes())}  ./{name}\n'
+                                   for name in sorted(self.fixtures.values()))
+        self.text('offline-output/inputs.sha256', offline_manifest)
         self.ob = dict(repo_head=self.head, source_tree=self.tree, payload_source='git-archive:'+self.head,
-                       manifest_sha256=sha(b'offline inputs\n'), source_snapshot_sha256=self.snapshot)
+                       manifest_sha256=sha(offline_manifest.encode()), source_snapshot_sha256=self.snapshot, native_run_uuid=UUID)
         self.put('offline-output/candidate-binding.json', self.ob)
         self.text('offline-output/binding.sha256', sha((self.off/'candidate-binding.json').read_bytes())+'  candidate-binding.json\n')
         for case, (rc, status) in CASES.items():
@@ -229,6 +239,38 @@ class C09ReceiptTests(unittest.TestCase):
     def test_manifest_covered_source_binds_run_and_guest(self):
         self.text(f'source-{UUID}.txt', 'unbound source\n')
         self.refusal('payload source record')
+
+    def test_metadata_name_cannot_hide_a_duplicate_receipt(self):
+        self.put('offline-output/run.log', self.get(self.filename('V01-intact-positive-control')))
+        self.refusal('offline receipt under metadata filename')
+
+    def test_legacy_candidate_claims_cannot_conflict_with_binding(self):
+        name = 'c09-races.json'
+        self.put(name, dict(self.get(name), candidate_head='0'*40))
+        self.refusal('candidate_head conflicts')
+
+    def test_coherent_offline_run_relabel_is_not_current_run(self):
+        self.rebind_offline(dict(self.ob, native_run_uuid='aabbccdd-eeff-4411-8811-123456789abd'))
+        self.refusal('offline candidate binding native run UUID')
+
+    def test_offline_copied_inputs_must_match_primary_native_bytes(self):
+        source = 'transport.json'
+        self.put('offline-output/'+source, {'fixture': 'from other run'})
+        manifest = ''.join(f'{sha((self.off/name).read_bytes())}  ./{name}\n' for name in sorted(self.fixtures.values()))
+        self.text('offline-output/inputs.sha256', manifest)
+        self.rebind_offline(dict(self.ob, manifest_sha256=sha(manifest.encode())))
+        self.refusal('offline input transport.json differs from current native fixture')
+
+    def test_native_history_binding_covers_anchor_and_transport(self):
+        self.put('c08-history-export.json', dict(self.get('c08-history-export.json'), transport_sha256='sha256:'+'0'*64))
+        self.refusal('V13 native history transport digest')
+
+    def rebind_offline(self, binding):
+        self.put('offline-output/candidate-binding.json', binding)
+        self.text('offline-output/binding.sha256', sha((self.off/'candidate-binding.json').read_bytes())+'  candidate-binding.json\n')
+        for case in CASES:
+            name = self.filename(case)
+            self.put(name, dict(self.get(name), candidate_identity=binding))
 
     def test_unbound_legacy_race_shape_cannot_pass(self):
         self.assertFalse(self.call(legacy=True)['complete'])

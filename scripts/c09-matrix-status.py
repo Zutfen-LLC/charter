@@ -57,6 +57,12 @@ OFFLINE_CASES = {
     'V13-historical-gap': (2, 'declared_gap'),
     'V13-historical-tamper-reaches-verifier': (3, None),
 }
+OFFLINE_NATIVE_FIXTURES = {
+    'transport.json': 'c09-transport.json', 'anchor.txt': 'c09-anchor.txt',
+    'unsafe-manifest.json': 'c09-unsafe-manifest.json', 'unsafe-anchor.txt': 'c09-unsafe-anchor.txt',
+    'replacement-transport.json': 'c09-replacement.json', 'replacement-anchor.txt': 'c09-replacement-anchor.txt',
+    'historical-transport.json': 'c08-history-transport.json', 'historical-anchor.txt': 'c09-historical-anchor.txt',
+}
 OFFLINE_INPUT_JSON = {'candidate-binding.json', 'transport.json', 'replacement-transport.json',
                       'historical-transport.json', 'unsafe-manifest.json'}
 OFFLINE_METADATA = {'anchor.txt', 'binding.sha256', 'cleanup.txt', 'exit', 'historical-anchor.txt',
@@ -110,6 +116,11 @@ def offline_receipts(directory, binding, offline_required, problems):
         # Only known metadata and bundle directories are exempt from the
         # receipt census; a copy renamed outside the V*.json pattern fails.
         if path.name in OFFLINE_METADATA:
+            if not path.is_file() or path.is_symlink():
+                problems.append(f'{path.name}: expected regular offline metadata')
+            elif path.read_bytes().lstrip().startswith(b'{'):
+                if 'case' in object_json(path, problems):
+                    problems.append(f'{path.name}: offline receipt under metadata filename')
             continue
         if path.is_dir() and not path.is_symlink() and path.name.endswith('-bundle'):
             continue
@@ -150,6 +161,21 @@ def offline_receipts(directory, binding, offline_required, problems):
     rows = {rid: [passed[case] for case in sorted(cases)] for rid, cases in sorted(by_row.items())
             if cases and cases.issubset(passed)}
     return rows, passed
+
+
+def check_offline_inputs(directory, manifest, run_dir, problems):
+    members = {}
+    for line in manifest.read_text().splitlines():
+        m = re.fullmatch(r'([0-9a-f]{64})  \./([a-zA-Z0-9_.-]+)', line)
+        if not m or m[2] in members:
+            problems.append('malformed or duplicate offline input manifest member')
+        else:
+            members[m[2]] = m[1]
+    for staged, native in OFFLINE_NATIVE_FIXTURES.items():
+        paths = (directory / staged, run_dir / native)
+        if (staged not in members or any(not path.is_file() or path.is_symlink() or
+                manifest_sha256(path) != members[staged] for path in paths)):
+            problems.append(f'offline input {staged} differs from current native fixture {native} or staged manifest')
 
 
 def payload_identity(run_dir, kv, binding, problems):
@@ -349,6 +375,16 @@ def main(run_dir, matrix_path):
     lane_docs[history_name] = object_json(run_dir / history_name, problems)
     for fname, doc in lane_docs.items():
         check_lane_binding(fname, doc, identity, problems)
+        for field in ('candidate', 'candidate_head'):
+            if field in doc and doc[field] != head:
+                problems.append(f'{fname}: {field} conflicts with recorded candidate')
+    history = lane_docs[history_name]
+    hist_anchor = run_dir / 'c09-historical-anchor.txt'
+    hist_transport = run_dir / 'c08-history-transport.json'
+    if not hist_anchor.is_file() or hist_anchor.read_text().strip() != history.get('trusted_manifest_digest'):
+        problems.append('V13 native history anchor differs from the bound receipt')
+    if not hist_transport.is_file() or 'sha256:' + manifest_sha256(hist_transport) != history.get('transport_sha256'):
+        problems.append('V13 native history transport digest differs from the bound receipt')
     # N rows: the native probe receipt, one named check set per row.
     probes = sorted(run_dir.glob('native-*.json'))
     if len(probes) != 1:
@@ -407,6 +443,8 @@ def main(run_dir, matrix_path):
             ob = object_json(ob_path, problems)
             if ob.get('repo_head') != head or ob.get('payload_source') != f'git-archive:{head}':
                 problems.append('offline candidate binding does not name the recorded candidate')
+            if not kv.get('run') or ob.get('native_run_uuid') != kv['run']:
+                problems.append('offline candidate binding native run UUID differs from the recorded run')
             if kv.get('repo_tree') and ob.get('source_tree') != kv['repo_tree']:
                 problems.append('offline candidate binding source tree differs from the recorded tree')
             # The offline binding's manifest names the offline stage's own
@@ -418,6 +456,8 @@ def main(run_dir, matrix_path):
             offline_inputs = offline_dir / 'inputs.sha256'
             if not offline_inputs.is_file() or manifest_sha256(offline_inputs) != ob.get('manifest_sha256'):
                 problems.append('offline candidate binding manifest differs from the recorded manifest')
+            else:
+                check_offline_inputs(offline_dir, offline_inputs, run_dir, problems)
             binding_sha = offline_dir / 'binding.sha256'
             if not binding_sha.is_file():
                 problems.append('offline-output lacks the candidate binding digest record')

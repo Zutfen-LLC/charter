@@ -24,7 +24,37 @@ scratch=${TMPDIR:-${XDG_CACHE_HOME:-$HOME/.cache}/tmp}; mkdir -p "$scratch"
 root=$(mktemp -d "$scratch/c09-$run.XXXXXX")
 pgimg=sha256:a3c40a6a77a9a545ed6d766860c45f82ab8bc254148266e56c4139f91beec635
 runnerimg=sha256:700238531223c52ae1d664d7568dd343614e8cc9752a11520123519c636f85a8
-cleanup(){ local saved=$?; docker rm -f "$runner" "$name" >/dev/null 2>&1 || true; for n in "$runner" "$name"; do if docker container inspect "$n" >/dev/null 2>&1; then printf 'PRESENT %s\n' "$n" >>"$out/teardown-$run.txt"; saved=1; else printf 'absent %s\n' "$n" >>"$out/teardown-$run.txt"; fi; done; rm -rf -- "$root"; if [[ -e $root ]]; then printf 'PRESENT scratch %s\n' "$root" >>"$out/teardown-$run.txt"; saved=1; else printf 'absent scratch %s\n' "$root" >>"$out/teardown-$run.txt"; fi; printf 'finished=%s exit=%s\n' "$(date -u +%FT%TZ)" "$saved" >>"$out/teardown-$run.txt"; exit "$saved"; }
+integrated_ready=0
+cleanup(){
+  local saved=$? listing n status="$out/full-scope-status.txt"
+  docker rm -f "$runner" "$name" >/dev/null 2>&1 || true
+  if ! listing=$(docker container ls -a --format '{{.Names}}' 2>>"$out/teardown-$run.txt"); then
+    printf 'UNKNOWN containers: Docker inventory failed\n' >> "$out/teardown-$run.txt"; saved=1
+  else
+    for n in "$runner" "$name"; do
+      if grep -Fxq "$n" <<< "$listing"; then
+        printf 'PRESENT %s\n' "$n" >> "$out/teardown-$run.txt"; saved=1
+      else
+        printf 'absent %s\n' "$n" >> "$out/teardown-$run.txt"
+      fi
+    done
+  fi
+  if rm -rf -- "$root" && [[ ! -e $root && ! -L $root ]]; then
+    printf 'absent scratch %s\n' "$root" >> "$out/teardown-$run.txt"
+  else
+    printf 'PRESENT scratch %s\n' "$root" >> "$out/teardown-$run.txt"; saved=1
+  fi
+  if [[ $mode == full ]]; then
+    if [[ $saved == 0 && $integrated_ready == 1 ]]; then
+      printf 'offline_exit=0\nmatrix_exit=0\nintegrated_execution=COMPLETE\n' > "$status"
+    else
+      printf 'integrated_execution=INCOMPLETE\n' >> "$status"
+    fi
+    printf 'qualification=NOT_EVALUATED\n' >> "$status"
+  fi
+  printf 'finished=%s exit=%s\n' "$(date -u +%FT%TZ)" "$saved" >> "$out/teardown-$run.txt"
+  exit "$saved"
+}
 trap cleanup EXIT
 export GOPROXY=off GOSUMDB=off
 cd "$repo"; mkdir -p "$root/payload" "$root/results/run" "$root/src"
@@ -112,7 +142,7 @@ if [[ $rc != 0 ]]; then
   if [[ -n $(find "$root/results/run" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) ]]; then
     cp -a -- "$root/results/run" "$out/failed-guest-receipts"
   fi
-  printf 'guest_exit=%s\nintegrated_test=NOT_PASS\noffline=NOT_RUN\nqualification=NOT_QUALIFIED\n' "$rc" >"$out/full-scope-status.txt"; exit "$rc"
+  printf 'guest_exit=%s\nintegrated_test=NOT_PASS\noffline=NOT_RUN\n' "$rc" >"$out/full-scope-status.txt"; exit "$rc"
 fi
 if [[ $mode == probe ]]; then echo 'probe-only completed; integrated C09 test/offline matrix not claimed' >"$out/status.txt"; exit 0; fi
 if [[ $mode == disposal ]]; then
@@ -145,7 +175,7 @@ if not re.fullmatch(r"sha256:[0-9a-f]{64}", anchor): raise SystemExit("invalid h
 pathlib.Path(sys.argv[2]).write_text(anchor+"\n")
 PYTHON
 set +e
-C09_GO="$go" "$repo/scripts/c09-offline.sh" "$out/c09-transport.json" "$out/c09-anchor.txt" "$out/offline-output" \
+C09_GO="$go" C09_NATIVE_RUN_UUID="$run" "$repo/scripts/c09-offline.sh" "$out/c09-transport.json" "$out/c09-anchor.txt" "$out/offline-output" \
  --unsafe-path "$out/c09-unsafe-manifest.json" "$out/c09-unsafe-anchor.txt" \
  --replacement "$out/c09-replacement.json" "$out/c09-replacement-anchor.txt" \
  --historical "$out/c08-history-transport.json" "$out/c09-historical-anchor.txt"
@@ -154,10 +184,10 @@ matrix_rc=0
 python3 "$repo/scripts/c09-matrix-status.py" "$out" "$repo/docs/c09-qualification-matrix-v1.tsv" >"$out/matrix-status.txt" 2>"$out/matrix-status.err" || matrix_rc=$?
 set -e
 if [[ "$offline_rc" != 0 || "$matrix_rc" != 0 ]]; then
-  printf 'offline_exit=%s\nmatrix_exit=%s\nfull_matrix=INCOMPLETE\nqualification=NOT_QUALIFIED\n' "$offline_rc" "$matrix_rc" >"$out/full-scope-status.txt"
+  printf 'offline_exit=%s\nmatrix_exit=%s\nfull_matrix=INCOMPLETE\n' "$offline_rc" "$matrix_rc" >"$out/full-scope-status.txt"
   [[ "$offline_rc" != 0 ]] && exit "$offline_rc"
   exit 2
 fi
-printf 'offline_exit=0\nmatrix_exit=0\nfull_matrix=COMPLETE\nqualification=QUALIFIED\n' >"$out/full-scope-status.txt"
+integrated_ready=1
 echo 'C09 integrated matrix receipts complete for this run; independent reproduction, review and publication records remain separate acceptance gates.' >&2
 exit 0
