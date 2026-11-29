@@ -168,6 +168,9 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 	recorder := &evidence.Recorder{Backend: b, Fence: fence, Lifecycle: rs, Policy: func(context.Context, evidence.Request) (evidence.Decision, error) {
 		return evidence.Decision{Allow: true, PolicyVersion: "c09-race", Destination: evidence.Destination{Provider: "synthetic", EndpointID: "concurrency", ModelID: "det-a"}}, nil
 	}}
+	// The race harness pauses turns inside production barriers; the write
+	// window must outlast the deliberate interleave, not the 5s default.
+	recorder.EvidenceTimeout = 30 * time.Second
 	h := &c09RaceHarness{ctx: ctx, owner: owner, auth: auth, rs: rs, ex: &server.RetainedExports{Records: rs, Backend: b}, requester: requester, disposer: disposer, reviewer: reviewer, custodian: custodian, started: started}
 	h.capture = func(label, input string, scope ...string) c09RaceFixture {
 		var f c09RaceFixture
@@ -1039,7 +1042,14 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		f := fresh("p03")
 		hold := place(f, "p03-hold")
 		entered, release := make(chan struct{}), make(chan struct{})
-		rs.Hooks.BeforeNativeProtect = func() { close(entered); <-release }
+		rs.Hooks.BeforeNativeProtect = func() {
+			// Single-shot: only the first protection pass is paused; a
+			// claims-changed retry or a later release-gate pass must not
+			// re-enter the barrier.
+			rs.Hooks.BeforeNativeProtect = nil
+			close(entered)
+			<-release
+		}
 		defer func() { rs.Hooks.BeforeNativeProtect = nil }()
 		type captureOutcome struct {
 			result evidence.Result
