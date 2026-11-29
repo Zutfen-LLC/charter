@@ -1838,10 +1838,13 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 			t.Fatalf("E08: production cleanup refused: %v", e)
 		}
 		state5, token5, manifest3, pkgLen3 := exportState(t, r2.ID)
-		if state5 != records.ExportExpired || token5 != nil || manifest3 != manifest2 || pkgLen3 != pkgLen2 {
+		// Production cleanup expires the package and NULLs package_bytes; the
+		// manifest digest stays on the row as the audit identity of what was
+		// purged. Nothing retrievable survives the lifecycle gate plus cleanup.
+		if state5 != records.ExportExpired || token5 != nil || manifest3 != manifest2 || pkgLen3 != 0 {
 			t.Fatalf("E08: expired lifecycle state=%s token=%v manifest=%s bytes=%d (was %s/%d)", state5, token5, manifest3, pkgLen3, manifest2, pkgLen2)
 		}
-		record("E08", map[string]any{"cancelled_retrieval": fmt.Sprintf("refused via production CancelExport (handler status %d)", cancelledStatus), "expired_retrieval": fmt.Sprintf("refused after the documented expires_at control (handler status %d)", expiredStatus), "delivery_audit_rows": 0, "reject_receipts": map[string]int{"cancelled": 1, "expired": 1}, "lifecycle_states": map[string]string{"cancelled": records.ExportCancelled, "expired_after_cleanup": records.ExportExpired}, "no_additional_claim": map[string]any{"manifest_digest": manifest2, "octet_length_before": pkgLen2, "octet_length_after": pkgLen3}})
+		record("E08", map[string]any{"cancelled_retrieval": fmt.Sprintf("refused via production CancelExport (handler status %d)", cancelledStatus), "expired_retrieval": fmt.Sprintf("refused after the documented expires_at control (handler status %d)", expiredStatus), "delivery_audit_rows": 0, "reject_receipts": map[string]int{"cancelled": 1, "expired": 1}, "lifecycle_states": map[string]string{"cancelled": records.ExportCancelled, "expired_after_cleanup": records.ExportExpired}, "post_expiry_cleanup": map[string]any{"manifest_digest_retained": manifest2, "octet_length_before": pkgLen2, "octet_length_after": pkgLen3, "package_bytes_purged": pkgLen3 == 0}})
 	})
 	// Receipt rows for the matrix operations covered by the ported CONC
 	// machinery above (each PASS is gated by that case's assertions).
