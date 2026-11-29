@@ -1193,23 +1193,20 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		place(f, "e03-hold")
 		r := request(f, "e03-export")
 		approved(r)
-		// Drive the real publication boundary with a staged synthetic package.
-		// PublishExport invokes verify before opening the authorization
-		// transaction; pause there, revoke the persisted grant, and let its
-		// production role gate decide the result.
-		_, check := rs.ExportSnapshotCallbacks(tenant, requester.UserID)
-		s, token, e := rs.Store.BeginExport(ctx, requester, tenant, r.ID, time.Minute, check)
-		if e != nil {
-			t.Fatal(e)
-		}
+		// Pause the package assembled by the production export path immediately
+		// before PublishExport, then revoke the persisted grant.
 		entered, resume := make(chan struct{}), make(chan struct{})
+		h.ex.BeforePublish = func(packageBytes []byte) {
+			if len(packageBytes) == 0 {
+				panic("production export assembled an empty package")
+			}
+			close(entered)
+			<-resume
+		}
+		defer func() { h.ex.BeforePublish = nil }()
 		publishDone := make(chan error, 1)
 		go func() {
-			_, e := rs.Store.PublishExport(ctx, requester, tenant, r.ID, token, s.SnapshotDigest, strings.Repeat("c", 64), []byte("staged synthetic export"), func([]byte, string, string) error {
-				close(entered)
-				<-resume
-				return nil
-			}, check)
+			_, e := h.ex.Generate(ctx, requester, r.ID)
 			publishDone <- e
 		}()
 		<-entered
@@ -1388,35 +1385,40 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		if _, e := rs.Store.CleanupExports(ctx, tenant); e != nil {
 			t.Fatal(e)
 		}
-		second, currentToken, e := rs.Store.BeginExport(ctx, requester, tenant, r.ID, time.Minute, check)
-		if e != nil {
-			t.Fatalf("E07 second generation lease: %v", e)
-		}
 		entered, resume := make(chan struct{}), make(chan struct{})
+		h.ex.BeforePublish = func(packageBytes []byte) {
+			if len(packageBytes) == 0 {
+				panic("production export assembled an empty current package")
+			}
+			close(entered)
+			<-resume
+		}
+		defer func() { h.ex.BeforePublish = nil }()
 		secondDone := make(chan error, 1)
 		go func() {
-			_, e := rs.Store.PublishExport(ctx, requester, tenant, r.ID, currentToken, second.SnapshotDigest, strings.Repeat("b", 64), []byte("complete current generation"), func([]byte, string, string) error {
-				close(entered)
-				<-resume
-				return nil
-			}, check)
+			_, e := h.ex.Generate(ctx, requester, r.ID)
 			secondDone <- e
 		}()
 		<-entered
 		// The old worker reaches the same publication boundary while the new
 		// worker is paused after staging. Its stale token must lose to the
 		// current generation.
-		_, staleErr := rs.Store.PublishExport(ctx, requester, tenant, r.ID, staleToken, first.SnapshotDigest, strings.Repeat("a", 64), []byte("stale generation"), func([]byte, string, string) error { return nil }, check)
-		if !errors.Is(staleErr, records.ErrExportConflict) {
-			close(resume)
-			t.Fatalf("E07 stale attempt error=%v", staleErr)
-		}
 		var state string
 		var currentDBToken *string
 		var pkg []byte
 		if e := ws.QueryRow(ctx, `SELECT state, attempt_token, package_bytes FROM scoped_exports WHERE tenant_id=$1 AND id=$2`, tenant, r.ID).Scan(&state, &currentDBToken, &pkg); e != nil {
 			close(resume)
 			t.Fatal(e)
+		}
+		if currentDBToken == nil {
+			close(resume)
+			t.Fatal("E07 current generation did not acquire an attempt token")
+		}
+		currentToken := *currentDBToken
+		_, staleErr := rs.Store.PublishExport(ctx, requester, tenant, r.ID, staleToken, first.SnapshotDigest, strings.Repeat("a", 64), []byte("stale generation"), func([]byte, string, string) error { return nil }, check)
+		if !errors.Is(staleErr, records.ErrExportConflict) {
+			close(resume)
+			t.Fatalf("E07 stale attempt error=%v", staleErr)
 		}
 		if state != records.ExportGenerating || currentDBToken == nil || *currentDBToken != currentToken || len(pkg) != 0 {
 			close(resume)
@@ -1436,8 +1438,8 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		if e := ws.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE tenant_id=$1 AND action='export.ready' AND detail->>'export_id'=$2`, tenant, r.ID).Scan(&readyAudits); e != nil || readyAudits != 1 {
 			t.Fatalf("E07 ready audit rows=%d err=%v", readyAudits, e)
 		}
-		if p, e := h.ex.Retrieve(ctx, reviewer, r.ID); e != nil || string(p.DirectoryJSON) != "complete current generation" {
-			t.Fatalf("E07 only current package retrievable: bytes=%q err=%v", string(p.DirectoryJSON), e)
+		if p, e := h.ex.Retrieve(ctx, reviewer, r.ID); e != nil || len(p.DirectoryJSON) == 0 || string(p.DirectoryJSON) != string(pkg) {
+			t.Fatalf("E07 only current production package retrievable: bytes=%d durable=%d err=%v", len(p.DirectoryJSON), len(pkg), e)
 		}
 		cancelExport(r.ID)
 		record("E07", map[string]any{"expired_first_lease_reconciled": true, "first_token": staleToken, "second_current_token": currentToken, "stale_attempt": "ErrExportConflict", "attempt_token_state_readbacks": "generating/current then ready/cleared", "ready_audit_rows": readyAudits, "retrievable_package": "second complete generation only"})

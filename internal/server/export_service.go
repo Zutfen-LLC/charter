@@ -21,6 +21,10 @@ import (
 type RetainedExports struct {
 	Records *records.Service
 	Backend *evidence.RetentionBackend
+
+	// BeforePublish is an optional test seam after production package assembly.
+	// Production leaves it nil; it does not alter export behavior.
+	BeforePublish func([]byte)
 }
 
 func (x *RetainedExports) AuditDenial(ctx context.Context, p store.Principal, operation, id string, status int) error {
@@ -72,6 +76,9 @@ func (x *RetainedExports) Generate(ctx context.Context, p store.Principal, id st
 		return records.ExportSummary{}, errors.New("export: package limit exceeded")
 	}
 	stage = "publish"
+	if x.BeforePublish != nil {
+		x.BeforePublish(packageBytes)
+	}
 	verify := func(b []byte, snapshot, manifest string) error {
 		if snapshot != s.SnapshotDigest || manifest != strings.TrimPrefix(digest, "sha256:") || !bytes.Equal(b, packageBytes) {
 			stage = "verification"
