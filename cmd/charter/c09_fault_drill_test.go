@@ -228,7 +228,6 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 	admin := mkPrincipal("admin", "tenant_admin")
 	project, err := auth.CreateProject(ctx, tenant, "synthetic C09 fault project")
 	must(err)
-	must(auth.SeedMember(ctx, tenant, project, custodian.UserID))
 	var matter string
 	must(owner.QueryRow(ctx, `SELECT matter_id::text FROM projects WHERE id=$1`, project).Scan(&matter))
 	fault := errors.New("c09 synthetic injected boundary failure")
