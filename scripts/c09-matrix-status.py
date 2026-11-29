@@ -168,6 +168,13 @@ def main(run_dir, matrix_path):
             problems.append('binary binding lacks executable digests')
     if candidate != head:
         problems.append(f'workflow candidate_head {candidate!r} differs from recorded head {head!r}')
+    # Lane receipts that carry a candidate identity must name the recorded head.
+    for fname in ('c09-faults.json', 'c09-restart.json'):
+        lane_path = run_dir / fname
+        if lane_path.is_file():
+            lane_doc = json.loads(lane_path.read_text())
+            if lane_doc.get('candidate') != head:
+                problems.append(f'{fname}: receipt candidate {lane_doc.get("candidate")!r} differs from recorded head {head!r}')
     problems.extend(f'{where} names {value!r}, not the recorded head' for where, value in sorted(claimed.items()) if value != head)
     # Workflow receipt binding against the independently recorded inputs and binary.
     if workflow_doc is not None:
@@ -193,13 +200,21 @@ def main(run_dir, matrix_path):
             if name in checks:
                 problems.append(f'native probe has duplicate check name {name!r}')
             checks[name] = c
-        # The probe receipt must name the recorded candidate, and the probe
-        # script digest must match the payload binding the guest recorded.
+        # The probe receipt must name the recorded candidate, be bound to this
+        # run (the run identifier recorded in inputs-*.txt), and carry the
+        # probe script digest recorded in the payload binding; a receipt from
+        # another run or head, or a missing binding digest, must not satisfy
+        # the N rows.
         probe_ident = probe_doc.get('identity') or {}
         if probe_ident.get('repo_head') != head:
             problems.append('native probe receipt does not name the recorded candidate')
-        if binding.get('native_probe_sha256') and probe_ident.get('probe_sha256') != binding['native_probe_sha256']:
+        if not binding.get('native_probe_sha256'):
+            problems.append('binary binding lacks the native probe script digest')
+        elif probe_ident.get('probe_sha256') != binding['native_probe_sha256']:
             problems.append('native probe script digest differs from the payload binding')
+        run_short = (kv.get('run') or '').replace('-', '')[:16]
+        if not run_short or probe_doc.get('run') != run_short or probes[0].stem != f'native-{run_short}':
+            problems.append('native probe receipt is not from this run')
         for rid, names in PROBE_ROWS.items():
             ok = True
             for name in names:
@@ -237,6 +252,13 @@ def main(run_dir, matrix_path):
             offline_inputs = offline_dir / 'inputs.sha256'
             if not offline_inputs.is_file() or manifest_sha256(offline_inputs) != ob.get('manifest_sha256'):
                 problems.append('offline candidate binding manifest differs from the recorded manifest')
+            binding_sha = offline_dir / 'binding.sha256'
+            if not binding_sha.is_file():
+                problems.append('offline-output lacks the candidate binding digest record')
+            else:
+                want = binding_sha.read_text().split()[0]
+                if manifest_sha256(offline_dir / 'candidate-binding.json') != want:
+                    problems.append('offline candidate binding digest differs from the recorded binding digest')
         offline_pass = set()
         for path in sorted(offline_dir.glob('V*.json')):
             try:

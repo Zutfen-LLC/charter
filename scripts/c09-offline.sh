@@ -78,10 +78,15 @@ encoded=json.dumps(binding,indent=2,sort_keys=True)+'\n'
 (out/'candidate-binding.json').write_text(encoded)
 (stage/'candidate-binding.json').write_text(encoded)
 PYBIND
+# The candidate binding is written after inputs.sha256 is recorded (it digests
+# that manifest), so it gets its own digest record; the readback phase then
+# verifies the staged binding the cases actually consumed matches it.
+printf '%s  %s\n' "$(sha256sum "$stage/candidate-binding.json" | cut -d' ' -f1)" "candidate-binding.json" >"$out/binding.sha256"
 printf 'candidate_head=%s\nbranch=%s\nimage=%s\n' "$actual" "$branch" "$image" > "$out/identity.txt"
 rc=0
 docker run --name "$name" --pull=never --network none --read-only --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,nosuid,nodev,noexec,size=128m,mode=1777 --mount "type=bind,src=$stage,dst=/input,readonly" --mount "type=bind,src=$out,dst=/result" "$image" /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 /input/cases.py > "$out/run.log" 2>&1 || rc=$?
 if ! (cd "$stage" && sha256sum -c --strict "$out/inputs.sha256") > "$out/input-readback.txt"; then rc=1; fi
+if ! (cd "$stage" && sha256sum -c --strict "$out/binding.sha256") >> "$out/input-readback.txt"; then rc=1; fi
 printf '%s\n' "$rc" > "$out/exit"
 if docker inspect "$name" >/dev/null 2>&1; then docker rm -f "$name" >/dev/null; fi
 if docker ps -a --format '{{.Names}}' | grep -Fxq "$name"; then echo "container cleanup failed: $name" > "$out/cleanup.txt"; exit 1; fi
