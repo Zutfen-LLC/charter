@@ -49,6 +49,13 @@ fi
 export CHARTER_DRILL_OUTPUT="$E/run/c09-$C04_RUN"
 ./c09-pilot.test -test.v -test.run '^TestC09IntegratedGovernancePilot$' -test.timeout 30m
 
+# Integrated governance fault, concurrency-race and disposal lanes run on the
+# same pinned candidate and disposable native stack; each writes its own
+# scenario receipts under the same run root. A failure aborts the guest run.
+./c09-pilot.test -test.v -test.run '^TestC09NativeGovernanceFaultDrill$' -test.timeout 15m
+./c09-pilot.test -test.v -test.run '^TestC09NativeConcurrencyDrill$' -test.timeout 15m
+./c09-pilot.test -test.v -test.run '^TestC09NativeDisposalDrill$' -test.timeout 10m
+
 # Generate an authentic historical-gap control on the same pinned candidate
 # in a separate synthetic fixture. This cannot qualify ordinary C09 expiry.
 ./c09-pilot.test -test.v -test.run '^TestC08NativeHistoryDrill$' -test.timeout 5m

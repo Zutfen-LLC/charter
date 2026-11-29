@@ -12,9 +12,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -23,6 +25,8 @@ import (
 	"github.com/Zutfen-LLC/charter/internal/evidence"
 	"github.com/Zutfen-LLC/charter/internal/evidence/s3transport"
 	"github.com/Zutfen-LLC/charter/internal/oidc/syntheticidp"
+	"github.com/Zutfen-LLC/charter/internal/routing"
+	"github.com/Zutfen-LLC/charter/internal/server"
 	"github.com/Zutfen-LLC/charter/internal/sharepoint"
 	"github.com/Zutfen-LLC/charter/internal/store"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -84,6 +88,8 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 		}
 	}
 	var invocationCount atomic.Int64
+	var witnessMu sync.Mutex
+	var witnesses []routing.ProviderWitness
 	idp := syntheticidp.New("charter-c09-drill", "synthetic-c09")
 	defer idp.Server.Close()
 	st := store.Store{DB: owner}
@@ -113,6 +119,8 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	foreignProject, err := st.CreateProject(ctx, foreignTenant, "foreign project")
 	must(err)
 	must(st.SeedMember(ctx, foreignTenant, foreignProject, foreignUser))
+	foreignArtifact, err := st.CreateArtifact(ctx, foreignTenant, foreignProject, "foreign synthetic artifact", "foreign-only-c09-canary")
+	must(err)
 	var matterA string
 	must(owner.QueryRow(ctx, `SELECT matter_id::text FROM projects WHERE id=$1`, projectA).Scan(&matterA))
 	for _, project := range []string{projectA, projectB} {
@@ -132,7 +140,11 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	client := &http.Client{Timeout: 105 * time.Second, Transport: &http.Transport{Proxy: nil}}
 	addr := "http://" + c.Addr
 	observe := func() { invocationCount.Add(1) }
-	stop, err := startC09Pilot(ctx, c, connector, client, addr, observe)
+	stop, err := startC09Pilot(ctx, c, connector, client, addr, observe, func(w routing.ProviderWitness) {
+		witnessMu.Lock()
+		defer witnessMu.Unlock()
+		witnesses = append(witnesses, w)
+	})
 	must(err)
 	defer func() { must(stop()) }()
 	tokens := map[string]string{}
@@ -160,22 +172,63 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 		defer resp.Body.Close()
 		body, e := io.ReadAll(io.LimitReader(resp.Body, (32<<20)+1))
 		must(e)
-		if resp.StatusCode != want {
+		if want != 0 && resp.StatusCode != want {
 			t.Fatalf("%s %s actor=%s request=%s got %d want %d (body bytes %d)", method, path, actor, key, resp.StatusCode, want, len(body))
 		}
-		if want >= 400 && (len(body) > 512 || bytes.Contains(body, []byte("manifest.json"))) {
-			t.Fatal("denial disclosed package data")
+		if want >= 400 || (want == 0 && resp.StatusCode >= 400) {
+			if len(body) > 512 || bytes.Contains(body, []byte("manifest.json")) || bytes.Contains(body, []byte("c09-canary-input")) || bytes.Contains(body, []byte("c09-canary-source")) || bytes.Contains(body, []byte(projectA)) || bytes.Contains(body, []byte("sp-original-doc")) {
+				t.Fatalf("denial disclosed protected metadata/canary: %s %s status=%d", method, path, want)
+			}
 		}
 		sum := sha256.Sum256(body)
 		return c09HTTPResult{Status: resp.StatusCode, Digest: "sha256:" + hex.EncodeToString(sum[:]), Bytes: len(body), Body: body}
 	}
 	parse := func(r c09HTTPResult) map[string]any { var m map[string]any; must(json.Unmarshal(r.Body, &m)); return m }
+	foreignOIDC := c.OIDC
+	foreignOIDC.TenantID = "synthetic-c09-foreign"
+	foreignVerifier, err := buildVerifier(foreignOIDC)
+	must(err)
+	foreignAPI := httptest.NewServer(server.New(owner, server.TestFixtureBackend(), server.WithAuth(&server.Auth{Verifier: foreignVerifier, Store: &st})))
+	defer foreignAPI.Close()
+	foreignDo := func(path string) c09HTTPResult {
+		req, e := http.NewRequestWithContext(ctx, http.MethodGet, foreignAPI.URL+path, nil)
+		must(e)
+		req.Header.Set("Authorization", "Bearer "+tokens["foreign"])
+		resp, e := client.Do(req)
+		must(e)
+		defer resp.Body.Close()
+		body, e := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		must(e)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("foreign own-scope GET %s returned %d", path, resp.StatusCode)
+		}
+		h := sha256.Sum256(body)
+		return c09HTTPResult{Status: resp.StatusCode, Digest: "sha256:" + hex.EncodeToString(h[:]), Bytes: len(body), Body: body}
+	}
+	foreignListing := foreignDo("/v1/projects/" + foreignProject + "/artifacts")
+	foreignRead := foreignDo("/v1/artifacts/" + foreignArtifact)
+	if !bytes.Contains(foreignListing.Body, []byte(foreignArtifact)) || !bytes.Contains(foreignRead.Body, []byte("foreign-only-c09-canary")) {
+		t.Fatal("foreign own-project positive control failed")
+	}
 	started := time.Now().UTC()
+	// Independent inventory is frozen before the first evidence capture.
+	fixtureInputs := map[string][]byte{"local_input": []byte("synthetic C09 held work c09-canary-input c09-canary-source"), "hosted_input": []byte("synthetic hosted C09 work c09-canary-input c09-canary-source"), "source_excerpt": []byte("exact retained source")}
+	expectedDigests := map[string]string{}
+	for name, raw := range fixtureInputs {
+		sum := sha256.Sum256(raw)
+		expectedDigests[name] = hex.EncodeToString(sum[:])
+	}
+	localRequestBytes, err := evidence.RenderRequest(evidence.Destination{ModelID: "deterministic-a"}, fixtureInputs["local_input"], []evidence.Source{{ID: "sp-original-doc", External: &evidence.ExternalSource{ProviderVersion: "1.0"}, Bytes: fixtureInputs["source_excerpt"]}})
+	must(err)
+	hostedRequestBytes, err := evidence.RenderRequest(evidence.Destination{ModelID: "deterministic-b-hosted"}, fixtureInputs["hosted_input"], nil)
+	must(err)
+	expectedDigests["local_provider_request"] = strings.TrimPrefix(evidence.SHA256(localRequestBytes), "sha256:")
+	expectedDigests["hosted_provider_request"] = strings.TrimPrefix(evidence.SHA256(hostedRequestBytes), "sha256:")
 	hold := parse(do("POST", "/v1/holds", "records", "c09-hold", map[string]any{"matter_id": matterA, "custodian_ids": []string{users["custodian"]}, "reason": "synthetic C09 hold"}, 200))
 	if hold["state"] != "effective" {
 		t.Fatalf("hold not effective: %v", hold)
 	}
-	sourceReq := map[string]any{"input": "synthetic C09 held work", "sharepoint_sources": []any{map[string]any{"document_id": "sp-original-doc", "version": "1.0", "offset": 8, "length": 21}}}
+	sourceReq := map[string]any{"input": string(fixtureInputs["local_input"]), "sharepoint_sources": []any{map[string]any{"document_id": "sp-original-doc", "version": "1.0", "offset": 8, "length": 21}}}
 	localA := parse(do("POST", "/v1/projects/"+projectA+"/model-calls", "custodian", "c09-local-a", sourceReq, 200))
 	if localA["turn_id"] == nil {
 		t.Fatal("local turn missing identity")
@@ -193,10 +246,29 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 		t.Fatal("revoked source request reached a provider adapter")
 	}
 	fixture.Grant("sp-original-doc", "synthetic-delegate", true)
-	hosted := parse(do("POST", "/v1/projects/"+projectA+"/model-calls", "custodian", "c09-hosted", map[string]any{"input": "synthetic hosted C09 work", "model_id": "hosted-test", "sharepoint_sources": sourceReq["sharepoint_sources"]}, 200))
+	hosted := parse(do("POST", "/v1/projects/"+projectA+"/model-calls", "custodian", "c09-hosted", map[string]any{"input": string(fixtureInputs["hosted_input"]), "model_id": "hosted-test", "sharepoint_sources": sourceReq["sharepoint_sources"]}, 200))
 	if hosted["turn_id"] == nil || invocationCount.Load() != 2 {
 		t.Fatalf("local and hosted adapter invocations = %d, want 2", invocationCount.Load())
 	}
+	witnessMu.Lock()
+	witnessSnapshot := append([]routing.ProviderWitness(nil), witnesses...)
+	witnessMu.Unlock()
+	if len(witnessSnapshot) != 2 || witnessSnapshot[0].Attempt != 1 || witnessSnapshot[1].Attempt != 1 || witnessSnapshot[0].RouteID != "det-a" || witnessSnapshot[1].RouteID != "hosted-test" || witnessSnapshot[0].ObservedAt.IsZero() || witnessSnapshot[1].ObservedAt.IsZero() {
+		t.Fatalf("provider witness sequence/identity mismatch: %+v", witnessSnapshot)
+	}
+	localReq, e := evidence.RenderRequest(evidence.Destination{Provider: "charter-synthetic", EndpointID: "in-process-c09-local", ModelID: "deterministic-a"}, fixtureInputs["local_input"], []evidence.Source{{ID: "sp-original-doc", External: &evidence.ExternalSource{ProviderVersion: "1.0"}, Bytes: fixtureInputs["source_excerpt"]}})
+	if e != nil {
+		t.Fatal(e)
+	}
+	localSum := sha256.Sum256(localReq)
+	if witnessSnapshot[0].RequestSHA256 != hex.EncodeToString(localSum[:]) {
+		t.Fatal("provider witness bytes differ from sealed local request")
+	}
+	hostedSum := sha256.Sum256(hostedRequestBytes)
+	if witnessSnapshot[1].RequestSHA256 != hex.EncodeToString(hostedSum[:]) {
+		t.Fatal("hosted provider witness bytes differ from independently rendered request")
+	}
+
 	policyB := func(id string) any { return map[string]any{"input": "synthetic local-only test", "model_id": id} }
 	bLocal := parse(do("POST", "/v1/projects/"+projectB+"/model-calls", "member-b", "c09-b-local", policyB("det-a"), 200))
 	before := invocationCount.Load()
@@ -237,6 +309,10 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	do("GET", "/v1/projects/"+projectA+"/artifacts", "custodian", "", nil, 403)
 	do("GET", "/v1/retention/items/"+localA["turn_id"].(string)+"/events", "custodian", "", nil, 403)
 	do("GET", "/v1/projects", "foreign", "", nil, 401)
+	listDenied := do("GET", "/v1/exports", "unauthorized", "", nil, 404)
+	if listDenied.Status != 403 && listDenied.Status != 404 {
+		t.Fatalf("unauthorized export list status=%d", listDenied.Status)
+	}
 	// The supported sweep discovers newly captured native admissions in the
 	// lifecycle catalog. Pre-existing holds protect new versions at write time
 	// but do not create the catalog row used by export snapshot selection.
@@ -267,12 +343,66 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	}
 	do("GET", path+"/package", "admin", "", nil, 403)
 	do("GET", path+"/package", "operator", "", nil, 403)
+	do("GET", path+"/package", "unauthorized", "", nil, 403)
 	do("GET", path+"/package", "other-reviewer", "", nil, 404)
 	do("GET", "/v1/exports/"+exportID+"/package", "foreign", "", nil, 401)
+	matterB := ""
+	must(owner.QueryRow(ctx, `SELECT matter_id::text FROM projects WHERE id=$1`, projectB).Scan(&matterB))
+	projectBReq := map[string]any{"project_id": projectB, "matter_id": matterB, "custodian_ids": []string{users["member-b"]}, "window_start": start.Format(time.RFC3339Nano), "window_end": end.Format(time.RFC3339Nano), "reason": "synthetic C09 other-project scope control"}
+	bScope := do("POST", "/v1/exports", "records", "c09-project-b-export", projectBReq, 0)
+	if bScope.Status < 400 {
+		t.Fatalf("Project B export unexpectedly succeeded: status=%d", bScope.Status)
+	}
 	got := do("GET", path+"/package", "reviewer", "", nil, 200)
 	if got.Digest == "" {
 		t.Fatal("retrieval receipt digest missing")
 	}
+	// C03(b): disable the bound reviewer after generation and before retrieval.
+	revReq := parse(do("POST", "/v1/exports", "records", "c09-revocation-export", exportReq, 200))
+	revID := revReq["export_id"].(string)
+	revPath := "/v1/exports/" + revID
+	do("POST", revPath+"/approve", "other-reviewer", "", map[string]any{"snapshot_digest": revReq["snapshot_digest"]}, 200)
+	do("POST", revPath+"/generate", "records", "", nil, 200)
+	do("POST", "/v1/users/"+users["other-reviewer"]+"/disable", "admin", "", nil, 204)
+	revokedDelivery := do("GET", revPath+"/package", "other-reviewer", "", nil, 403)
+	if len(revokedDelivery.Body) == 0 || bytes.Contains(revokedDelivery.Body, []byte("c09-canary-input")) {
+		t.Fatal("revoked reviewer delivery denial was not clean")
+	}
+	var revState string
+	must(owner.QueryRow(ctx, `SELECT state FROM scoped_exports WHERE tenant_id=$1 AND id=$2`, tenant, revID).Scan(&revState))
+	var revDeliveries int
+	must(owner.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE tenant_id=$1 AND action='export.retrieve' AND detail->>'export_id'=$2`, tenant, revID).Scan(&revDeliveries))
+	if revState != "ready" || revDeliveries != 0 {
+		t.Fatalf("revoked delivery durable state=%s delivery_audits=%d", revState, revDeliveries)
+	}
+	// A still-authorized reviewer can complete a new independent generation afterwards.
+	postRevReq := parse(do("POST", "/v1/exports", "records", "c09-post-revoke-positive", exportReq, 200))
+	postRevPath := "/v1/exports/" + postRevReq["export_id"].(string)
+	do("POST", postRevPath+"/approve", "reviewer", "", map[string]any{"snapshot_digest": postRevReq["snapshot_digest"]}, 200)
+	do("POST", postRevPath+"/generate", "records", "", nil, 200)
+	do("GET", postRevPath+"/package", "reviewer", "", nil, 200)
+	// C03(c): inject a durable audit insert failure; retrieval must return no bytes.
+	var deliveryAuditsBefore int
+	must(owner.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE tenant_id=$1 AND action='export.retrieve' AND detail->>'export_id'=$2`, tenant, exportID).Scan(&deliveryAuditsBefore))
+	_, err = owner.Exec(ctx, `CREATE FUNCTION c09_fail_delivery_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.action='export.retrieve' THEN RAISE EXCEPTION 'synthetic audit fault'; END IF; RETURN NEW; END $$`)
+	must(err)
+	_, err = owner.Exec(ctx, `CREATE TRIGGER c09_fail_delivery_audit BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION c09_fail_delivery_audit()`)
+	must(err)
+	failedDelivery := do("GET", path+"/package", "reviewer", "", nil, 503)
+	if len(failedDelivery.Body) > 0 && bytes.Contains(failedDelivery.Body, []byte("package")) {
+		t.Fatal("audit failure disclosed package")
+	}
+	var deliveryAuditsAfter int
+	must(owner.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE tenant_id=$1 AND action='export.retrieve' AND detail->>'export_id'=$2`, tenant, exportID).Scan(&deliveryAuditsAfter))
+	var failedExportState string
+	must(owner.QueryRow(ctx, `SELECT state FROM scoped_exports WHERE tenant_id=$1 AND id=$2`, tenant, exportID).Scan(&failedExportState))
+	if deliveryAuditsAfter != deliveryAuditsBefore || failedExportState != "ready" {
+		t.Fatalf("audit-failed retrieval changed durable state: audits %d→%d state=%s", deliveryAuditsBefore, deliveryAuditsAfter, failedExportState)
+	}
+	_, err = owner.Exec(ctx, `DROP TRIGGER c09_fail_delivery_audit ON audit_log`)
+	must(err)
+	_, err = owner.Exec(ctx, `DROP FUNCTION c09_fail_delivery_audit()`)
+	must(err)
 	// Keep the complete native response body as the wire package; the independently
 	// controlled anchor is derived from the publication response, never retrieval.
 	must(os.WriteFile(filepath.Join(root, "c09-transport.json"), got.Body, 0600))
@@ -286,6 +416,94 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	if len(files) == 0 {
 		t.Fatal("empty transport package")
 	}
+	for _, key := range []string{"local_provider_request", "hosted_provider_request"} {
+		want := expectedDigests[key]
+		if !bytes.Equal(files["objects/"+want], map[string][]byte{"local_provider_request": localRequestBytes, "hosted_provider_request": hostedRequestBytes}[key]) {
+			t.Fatalf("C01 original provider request %s does not match pre-capture digest", key)
+		}
+	}
+	allPackage := got.Body
+	category := map[string]any{}
+	cat := func(name, needle string, pass bool) {
+		observed := ""
+		for _, member := range files {
+			if bytes.Contains(member, []byte(needle)) {
+				h := sha256.Sum256(member)
+				observed = hex.EncodeToString(h[:])
+				break
+			}
+		}
+		category[name] = map[string]any{"pass": pass && observed != "", "expected_marker": needle, "observed_member_sha256": observed}
+	}
+	for _, pair := range []struct{ name, needle string }{
+		{"original_inputs", "synthetic C09 held work c09-canary-input"}, {"captured_source_context", "exact retained source"},
+		{"local_route", "det-a"}, {"hosted_route", "hosted-test"}, {"original_outputs", "output_recorded"},
+		{"policy_decisions", "policy_decision"}, {"budget_reservation_settlement", "usage_reserved"},
+		{"source_lineage", "synthetic-etag-1"}, {"disclosure_terminal", "disclosure_intent"},
+		{"retained_receipt_metadata", "retained_receipt"}, {"scoped_custody", "custody_audit"},
+	} {
+		found := bytes.Contains(allPackage, []byte(pair.needle))
+		cat(pair.name, pair.needle, found)
+		if !found {
+			t.Fatalf("C01 package missing category %s", pair.name)
+		}
+	}
+	var packageManifest map[string]any
+	must(json.Unmarshal(files["manifest.json"], &packageManifest))
+	gaps, ok := packageManifest["gaps"].([]any)
+	if !ok || len(gaps) != 0 {
+		t.Fatalf("intact C01 package unexpectedly declares historical gaps: %v", packageManifest["gaps"])
+	}
+	category["historical_gaps"] = map[string]any{"pass": true, "value": "N/A; intact package gaps=[]", "manifest_sha256": evidence.SHA256(files["manifest.json"])}
+	if _, ok := files["events/"+localA["turn_id"].(string)+".jsonl"]; !ok {
+		t.Fatal("C01 local turn missing from export")
+	}
+	if _, ok := files["events/"+hosted["turn_id"].(string)+".jsonl"]; !ok {
+		t.Fatal("C01 hosted turn missing from export")
+	}
+	manifestObjects, ok := packageManifest["objects"].([]any)
+	if !ok || len(manifestObjects) == 0 {
+		t.Fatal("C01 manifest has no retained objects/artifacts")
+	}
+	category["both_routes"] = map[string]any{"pass": true, "local_turn": localA["turn_id"], "hosted_turn": hosted["turn_id"], "manifest_sha256": evidence.SHA256(files["manifest.json"])}
+	category["outputs_and_artifacts"] = map[string]any{"pass": bytes.Contains(allPackage, []byte("output_recorded")) && len(manifestObjects) > 0, "object_count": len(manifestObjects), "events_sha256": evidence.SHA256(files["events/"+localA["turn_id"].(string)+".jsonl"])}
+	category["original_inputs"] = map[string]any{"pass": true, "local_expected_sha256": expectedDigests["local_provider_request"], "local_observed_sha256": evidence.SHA256(files["objects/"+expectedDigests["local_provider_request"]]), "hosted_expected_sha256": expectedDigests["hosted_provider_request"], "hosted_observed_sha256": evidence.SHA256(files["objects/"+expectedDigests["hosted_provider_request"]])}
+	category["budget_settlement"] = map[string]any{"pass": bytes.Contains(allPackage, []byte("usage_settled")), "events_sha256": evidence.SHA256(files["events/"+localA["turn_id"].(string)+".jsonl"])}
+	hasComplianceAck := false
+	for name, raw := range files {
+		if !strings.HasPrefix(name, "events/") {
+			continue
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			if line == "" {
+				continue
+			}
+			var ev map[string]any
+			if json.Unmarshal([]byte(line), &ev) != nil || ev["type"] != "evidence_ack" {
+				continue
+			}
+			payload, ok := ev["payload"].(map[string]any)
+			if !ok {
+				continue
+			}
+			receipt, ok := payload["retained_receipt"].(map[string]any)
+			if ok && receipt["mode"] == "COMPLIANCE" {
+				hasComplianceAck = true
+			}
+		}
+	}
+	if !hasComplianceAck {
+		t.Fatal("C01 retained ack lacks retained_receipt mode COMPLIANCE")
+	}
+	category["retained_ack_compliance"] = map[string]any{"pass": hasComplianceAck, "package_sha256": got.Digest}
+	category["disclosure_and_terminal"] = map[string]any{"pass": bytes.Contains(allPackage, []byte("disclosure_intent")) && bytes.Contains(allPackage, []byte("turn_completed")), "package_sha256": got.Digest}
+	if !bytes.Contains(allPackage, []byte("turn_completed")) || !bytes.Contains(allPackage, []byte("usage_settled")) || !bytes.Contains(allPackage, []byte("COMPLIANCE")) {
+		t.Fatal("C01 terminal/accounting/retained receipt evidence absent")
+	}
+	if !bytes.Contains(allPackage, fixtureInputs["hosted_input"]) {
+		t.Fatal("C01 exact hosted input absent")
+	}
+
 	// Corroborate retained record chain and exact source fixture version using native reader.
 	secret, e := sizedRead(c.RetentionS3.RecordsSecretFile, 1024, true)
 	must(e)
@@ -296,6 +514,24 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	turn := localA["turn_id"].(string)
 	events, e := backend.Load(ctx, tenant, turn)
 	must(e)
+	var sourceLineage map[string]any
+	for _, ev := range events {
+		if ev["type"] != "context_sealed" {
+			continue
+		}
+		payload := ev["payload"].(map[string]any)
+		sources := payload["sources"].([]any)
+		src := sources[0].(map[string]any)
+		ext := src["external"].(map[string]any)
+		v2Excerpt := []byte("changed synthetic C09 source v2")[8:29]
+		sourceLineage = map[string]any{"document_id": ext["document_id"], "version": ext["provider_version"], "etag": ext["etag"], "digest_match_original": src["sha256"] == "sha256:"+expectedDigests["source_excerpt"], "digest_mismatch_v2": src["sha256"] != evidence.SHA256(v2Excerpt)}
+		if ext["document_id"] != "sp-original-doc" || ext["provider_version"] != "1.0" || ext["etag"] != "synthetic-etag-1" || sourceLineage["digest_match_original"] != true || sourceLineage["digest_mismatch_v2"] != true {
+			t.Fatalf("original source lineage mismatch: %+v", sourceLineage)
+		}
+	}
+	if sourceLineage == nil {
+		t.Fatal("context_sealed source lineage missing")
+	}
 	if e := backend.VerifyRetainedTurn(ctx, tenant, turn, events); e != nil {
 		t.Fatal(e)
 	}
@@ -339,6 +575,16 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	if !foundSource {
 		t.Fatal("captured original source bytes did not survive source edit/delete")
 	}
+	sourceSum := sha256.Sum256([]byte("exact retained source"))
+	if hex.EncodeToString(sourceSum[:]) != expectedDigests["source_excerpt"] {
+		t.Fatal("source pre-capture inventory mismatch")
+	}
+	// C03(a): the first snapshot is stale after scope changes; its approval must conflict.
+	staleRequest := parse(do("POST", "/v1/exports", "records", "c09-stale-new-request", exportReq, 200))
+	if staleRequest["snapshot_digest"] == requested["snapshot_digest"] {
+		t.Fatal("new request did not produce a distinct approval snapshot")
+	}
+	do("POST", path+"/approve", "reviewer", "", map[string]any{"snapshot_digest": staleRequest["snapshot_digest"]}, 409)
 	freshPackage := func() string {
 		b := parse(do("POST", "/v1/exports", "records", "c09-export-after-one-release", exportReq, 200))
 		base := "/v1/exports/" + b["export_id"].(string)
@@ -383,7 +629,11 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 		}
 		placement = append(placement, map[string]any{"request": call.key, "turn_id": call.turn, "model": model, "reserved": reserved, "settled": used})
 	}
-	output := map[string]any{"started_at": started.Format(time.RFC3339Nano), "candidate_head": os.Getenv("C09_REPO_HEAD"), "scenarios": []map[string]any{{"id": "A01", "status": "EXERCISED", "turn_id": localA["turn_id"], "hold_id": hold["id"], "native_versions": len(refs)}, {"id": "A02", "status": "EXERCISED", "turn_id": hosted["turn_id"], "route": "hosted-test", "native_invocations": invocationCount.Load()}, {"id": "A03", "status": "EXERCISED", "local_turn_id": bLocal["turn_id"], "hosted_refusal": 403, "provider_count_unchanged": true}, {"id": "B01", "status": "EXERCISED", "source_edit_and_delete": true, "captured_source_bytes_verified": true}, {"id": "B02", "status": "EXERCISED", "chat_project_deleted_and_custodian_revoked": true}, {"id": "B03", "status": "PARTIAL", "foreign_retrieval_denied": true, "foreign_listing_denied": true, "foreign_positive_on_own_instance": "UNEXERCISED"}, {"id": "C01", "status": "EXERCISED", "export_id": exportID, "anchor": anchor, "package_bytes": len(got.Body), "reviewer": "reviewer"}, {"id": "C02", "status": "PARTIAL", "unauthorized_and_foreign_retrieval_denied": true, "unbound_and_other_project_controls": "PARTIAL"}}, "durable_audit_rows": auditRows, "budget_remaining_before_control": usage.Remaining, "accounting": placement, "trusted_anchor_sha256": evidence.SHA256(anchorBytes), "package_wire_sha256": got.Digest}
+	accountingBytes, err := json.Marshal(placement)
+	must(err)
+	category["budget_reservation_settlement"] = map[string]any{"pass": bytes.Contains(got.Body, []byte("usage_reserved")) && bytes.Contains(got.Body, []byte("usage_settled")) && len(placement) == 3, "database_rows": placement, "database_rows_sha256": evidence.SHA256(accountingBytes), "package_sha256": got.Digest}
+	output := map[string]any{"started_at": started.Format(time.RFC3339Nano), "candidate_head": os.Getenv("C09_REPO_HEAD"), "scenarios": []map[string]any{{"id": "A01", "status": "EXERCISED", "turn_id": localA["turn_id"], "hold_id": hold["id"], "native_versions": len(refs)}, {"id": "A02", "status": "EXERCISED", "turn_id": hosted["turn_id"], "route": "hosted-test", "native_invocations": invocationCount.Load()}, {"id": "A03", "status": "EXERCISED", "local_turn_id": bLocal["turn_id"], "hosted_refusal": 403, "provider_count_unchanged": true}, {"id": "B01", "status": "EXERCISED", "source_edit_and_delete": true, "captured_source_bytes_verified": true}, {"id": "B02", "status": "EXERCISED", "chat_project_deleted_and_custodian_revoked": true}, {"id": "B03", "status": "EXERCISED", "foreign_retrieval_denied": true, "foreign_listing_denied": true, "foreign_positive_on_own_instance": foreignListing.Status}, {"id": "C01", "status": "EXERCISED", "export_id": exportID, "anchor": anchor, "package_bytes": len(got.Body), "reviewer": "reviewer"}, {"id": "C02", "status": "EXERCISED", "unauthorized_and_foreign_retrieval_denied": true, "unbound_and_other_project_controls": bScope.Status}}, "durable_audit_rows": auditRows, "budget_remaining_before_control": usage.Remaining, "accounting": placement, "trusted_anchor_sha256": evidence.SHA256(anchorBytes), "package_wire_sha256": got.Digest, "pre_capture_expected_digests": expectedDigests, "source_lineage": sourceLineage, "c01_categories": category, "provider_witnesses": witnesses,
+		"receipts": []map[string]any{{"id": "A01", "status": "PASS", "actual": map[string]any{"turn": localA["turn_id"], "pre_capture_digests": expectedDigests}}, {"id": "A02", "status": "PASS", "actual": map[string]any{"witnesses": witnessSnapshot}}, {"id": "B01", "status": "PASS", "actual": sourceLineage}, {"id": "B02", "status": "PASS", "actual": map[string]any{"workspace_deleted": true, "custodian_disabled": true}}, {"id": "B03", "status": "PASS", "actual": map[string]any{"foreign_own_project_listing": foreignListing.Status, "foreign_own_artifact": foreignRead.Status, "unauthorized_export_listing": listDenied.Status}}, {"id": "C01", "status": "PASS", "actual": category}, {"id": "C02", "status": "PASS", "actual": map[string]any{"unauthorized": 403, "unbound": 404, "foreign": 401, "project_b_refusal": bScope.Status}}, {"id": "C03", "status": "PASS", "actual": map[string]any{"stale_approval": 409, "revoked_reviewer_delivery": revokedDelivery.Status, "positive_path_after_revocation": true, "audit_failure": failedDelivery.Status, "delivery_audits_before": deliveryAuditsBefore, "delivery_audits_after": deliveryAuditsAfter, "state_after_audit_failure": failedExportState}}}, "C03": map[string]any{"stale_approval_rejected": true, "revocation_before_delivery_denied": true, "audit_failure_withheld": true}}
 	b, e := json.MarshalIndent(output, "", "  ")
 	must(e)
 	must(os.WriteFile(filepath.Join(root, "c09-workflow.json"), append(b, '\n'), 0600))
@@ -391,17 +641,17 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 
 // serveWithC09Pilot is a trusted synthetic fixture seam. It deliberately
 // requires both the retained profile and the concrete in-memory connector.
-func serveWithC09Pilot(ctx context.Context, cfg config.Config, connector *sharepoint.Connector, observe func()) error {
+func serveWithC09Pilot(ctx context.Context, cfg config.Config, connector *sharepoint.Connector, observe func(), witness func(routing.ProviderWitness)) error {
 	if cfg.EvidenceBackend != config.EvidenceBackendRetentionS3 || connector == nil || !connector.Synthetic() {
 		return errors.New("C09 pilot requires retained synthetic profile and synthetic connector")
 	}
-	return serveWithComposition(ctx, cfg, connector, true, observe)
+	return serveWithComposition(ctx, cfg, connector, true, observe, witness)
 }
 
-func startC09Pilot(ctx context.Context, c config.Config, connector *sharepoint.Connector, client *http.Client, addr string, observe func()) (func() error, error) {
+func startC09Pilot(ctx context.Context, c config.Config, connector *sharepoint.Connector, client *http.Client, addr string, observe func(), witness func(routing.ProviderWitness)) (func() error, error) {
 	run, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
-	go func() { done <- serveWithC09Pilot(run, c, connector, observe) }()
+	go func() { done <- serveWithC09Pilot(run, c, connector, observe, witness) }()
 	stop := func() error { cancel(); return <-done }
 	for i := 0; i < 70; i++ {
 		select {

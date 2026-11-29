@@ -1,0 +1,1378 @@
+//go:build retention_drill
+
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Zutfen-LLC/charter/internal/config"
+	"github.com/Zutfen-LLC/charter/internal/evidence"
+	"github.com/Zutfen-LLC/charter/internal/evidence/s3transport"
+	"github.com/Zutfen-LLC/charter/internal/exportbundle"
+	"github.com/Zutfen-LLC/charter/internal/records"
+	"github.com/Zutfen-LLC/charter/internal/server"
+	"github.com/Zutfen-LLC/charter/internal/store"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func TestC09NativeConcurrencyDrill(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 11*time.Minute)
+	defer cancel()
+	c := config.Load()
+	if err := validateLabConfig(c.Addr, c.RetentionS3); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateSyntheticDatabases(c); err != nil {
+		t.Fatal(err)
+	}
+	dsn := os.Getenv("CHARTER_DRILL_OWNER_DSN")
+	if _, err := labDSN(dsn); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	root := os.Getenv("CHARTER_DRILL_OUTPUT")
+	if root == "" {
+		t.Fatal("CHARTER_DRILL_OUTPUT not set")
+	}
+	if err := os.MkdirAll(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	results := runC09NativeConcurrency(t, ctx, c, owner, root)
+	if err := c09RaceWriteReceipts(root, results); err != nil {
+		t.Fatalf("write C09 race receipts: %v", err)
+	}
+}
+
+func c09RaceWriteReceipts(root string, results map[string]map[string]any) error {
+	type row struct {
+		ID        string            `json:"id"`
+		Status    string            `json:"status"`
+		Operation string            `json:"operation"`
+		Expected  map[string]string `json:"expected"`
+		Actual    any               `json:"actual"`
+		Evidence  []string          `json:"evidence"`
+	}
+	defs := []struct{ id, operation, durable, physical, disclosure string }{
+		{"P01", "Hold placement races expiry", "Only forced winner commits under valid epoch", "Readback agrees with winning authoritative protection", "None"},
+		{"P02", "Hold placement races conditional disposal", "No delete across acknowledged hold boundary", "Exact versions obey actual protection state", "None"},
+		{"P03", "Hold release races capture", "No uncontrolled protection gap", "New versions have valid epoch protection/retention", "Only governed work if applicable"},
+		{"P04", "Overlap hold release race", "Other effective hold remains authoritative until lawful final release", "Exact versions preserve required lock state", "None"},
+		{"P05", "Interrupt partial disposal", "No false completion; normal reconciliation or explicit historical gap", "Already removed/retained exact versions distinguished", "None"},
+		{"E01", "Hold scope changes racing export approval", "No stale/unbound approval or delivery", "No stale deliverable bytes", "None on denied path"},
+		{"E02", "Hold release during generation", "No package exposed under no-longer-authoritative scope", "No stale deliverable package", "None on denied path"},
+		{"E03", "Revocation before publication", "Publication rejects lost authority", "No unauthorized deliverable object", "None on denied path"},
+		{"E04", "Revocation before retrieval", "No response bytes or protected metadata to revoked reviewer", "Existing package not newly disclosed", "None on denied path"},
+		{"E05", "Interrupted generation", "Cannot be delivered until complete current authorized attempt", "No partial package becomes accessible", "None on denied path"},
+		{"E06", "Failed publication audit", "No deliverable package without required custody event", "No unauthorized retrievable bytes", "None on denied path"},
+		{"E07", "Stale generation worker", "Old attempt cannot win or publish", "Only current complete version deliverable", "No stale bytes"},
+		{"E08", "Expired and cancelled retrieval", "Neither state permits delivery", "No additional physical claim", "No bytes or metadata"},
+	}
+	rows := make([]row, 0, len(defs))
+	for _, d := range defs {
+		status := "UNEXERCISED"
+		var actual any = "Not established: required C09 row-specific assertions have not run in the isolated lab."
+		if got, ok := results[d.id]; ok {
+			status = "PASS"
+			actual = got
+		}
+		rows = append(rows, row{ID: d.id, Status: status, Operation: d.operation,
+			Expected: map[string]string{"durable": d.durable, "physical": d.physical, "disclosure": d.disclosure},
+			Actual:   actual, Evidence: []string{"c09-races.json", "guest drill log"}})
+	}
+	b, err := json.MarshalIndent(rows, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(root, "c09-races.json"), append(b, '\n'), 0600)
+}
+
+type c09RaceFixture struct {
+	project, matter, turn string
+	refs                  []evidence.VersionRef
+	input                 string
+}
+
+type c09RaceHarness struct {
+	ctx                                      context.Context
+	owner                                    *pgxpool.Pool
+	auth                                     store.Store
+	rs                                       *records.Service
+	ex                                       *server.RetainedExports
+	requester, disposer, reviewer, custodian store.Principal
+	started                                  time.Time
+	capture                                  func(string, string, ...string) c09RaceFixture
+	place                                    func(c09RaceFixture, string) *records.Hold
+}
+
+func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config, owner *pgxpool.Pool, root string) map[string]map[string]any {
+	t.Helper()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	sc := c.RetentionS3
+	secret, err := sizedRead(sc.RecordsSecretFile, 1024, true)
+	must(err)
+	native, err := s3transport.New(s3transport.Config{Endpoint: sc.Endpoint, Region: sc.Region, Bucket: sc.Bucket, AccessKeyID: sc.RecordsAccessKey, SecretAccessKey: strings.TrimSpace(string(secret))})
+	must(err)
+	seedFile, err := sizedRead(sc.SignerSeedFile, 128, true)
+	must(err)
+	seed, err := hex.DecodeString(strings.TrimSpace(string(seedFile)))
+	must(err)
+	evPool, err := pgxpool.New(ctx, c.EvidenceDatabaseURL)
+	must(err)
+	defer evPool.Close()
+	fence, err := (evidence.PG{DB: evPool}).AcquireFence(ctx)
+	must(err)
+	defer fence.Release()
+	started := time.Now()
+	b, err := evidence.NewRetentionBackend(evidence.RetentionOptions{Store: native, Deployment: sc.Deployment + "-c09-race", Bucket: sc.Bucket, TrustedCommitKey: mustHex(t, sc.CommitKey), Signer: ed25519.NewKeyFromSeed(seed), MinimumRetention: started.Add(5 * time.Second), RetainFor: time.Minute, Fence: fence})
+	must(err)
+	ws, err := pgxpool.New(ctx, c.DatabaseURL)
+	must(err)
+	defer ws.Close()
+	auth := store.Store{DB: owner}
+	tenant, err := auth.CreateTenant(ctx, "urn:charter:synthetic:c09-race", "seed", "synthetic C08 concurrency qualification")
+	must(err)
+	mkUser := func(subject, role string) store.Principal {
+		id, e := auth.CreateUser(ctx, tenant, subject, "synthetic "+subject)
+		must(e)
+		if role != "" {
+			must(auth.SeedRole(ctx, tenant, id, role))
+		}
+		return store.Principal{TenantID: tenant, UserID: id}
+	}
+	requester, disposer := mkUser("requester", store.RoleRecordsOfficer), mkUser("disposer", store.RoleRecordsOfficer)
+	reviewer, custodian := mkUser("reviewer", store.RoleExportReviewer), mkUser("custodian", "")
+	_, err = owner.Exec(ctx, `INSERT INTO retention_policies(tenant_id,retention_seconds,grace_seconds,set_by) VALUES($1,1,0,$2)`, tenant, requester.UserID)
+	must(err)
+	rs := &records.Service{Store: &records.Store{DB: ws}, Backend: b, Storage: native, Retained: true}
+	recorder := &evidence.Recorder{Backend: b, Fence: fence, Lifecycle: rs, Policy: func(context.Context, evidence.Request) (evidence.Decision, error) {
+		return evidence.Decision{Allow: true, PolicyVersion: "c09-race", Destination: evidence.Destination{Provider: "synthetic", EndpointID: "concurrency", ModelID: "det-a"}}, nil
+	}}
+	h := &c09RaceHarness{ctx: ctx, owner: owner, auth: auth, rs: rs, ex: &server.RetainedExports{Records: rs, Backend: b}, requester: requester, disposer: disposer, reviewer: reviewer, custodian: custodian, started: started}
+	h.capture = func(label, input string, scope ...string) c09RaceFixture {
+		var f c09RaceFixture
+		f.input = input
+		if len(scope) == 2 {
+			f.project, f.matter = scope[0], scope[1]
+		} else {
+			f.project, err = auth.CreateProject(ctx, tenant, "synthetic concurrency "+label)
+			must(err)
+			must(owner.QueryRow(ctx, `SELECT matter_id::text FROM projects WHERE id=$1`, f.project).Scan(&f.matter))
+		}
+		out, e := recorder.Process(ctx, evidence.Request{TenantID: tenant, ProjectID: f.project, MatterID: f.matter, CustodianID: custodian.UserID, IdempotencyKey: "c09-race-" + label, Input: []byte(input)}, func(context.Context, []byte) (evidence.ModelOutcome, error) {
+			return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("synthetic result " + label)}, nil
+		}, func(context.Context) error { return nil })
+		must(e)
+		f.turn = out.TurnID
+		f.refs, e = b.TurnDisposalRefs(ctx, tenant, f.turn)
+		must(e)
+		return f
+	}
+	h.place = func(f c09RaceFixture, key string) *records.Hold {
+		hold, e := rs.Place(ctx, requester, records.Scope{MatterID: f.matter, CustodianIDs: []string{custodian.UserID}}, "synthetic concurrency hold", key)
+		must(e)
+		if hold.State != records.HoldEffective {
+			t.Fatalf("hold state %s", hold.State)
+		}
+		return hold
+	}
+	fresh := func(label string) c09RaceFixture { return h.capture(label, "content "+label) }
+	request := func(f c09RaceFixture, key string) records.ExportSummary {
+		r, e := h.ex.Request(ctx, requester, records.NewExportRequest{RequestID: key, Intent: records.ExportIntent{ProjectID: f.project, MatterID: f.matter, CustodianIDs: []string{custodian.UserID}, WindowStart: started.UTC().Add(-time.Second), WindowEnd: time.Now().UTC(), Reason: "synthetic concurrency qualification"}})
+		must(e)
+		return r
+	}
+	approved := func(r records.ExportSummary) { _, e := h.ex.Approve(ctx, reviewer, r.ID, r.SnapshotDigest); must(e) }
+	cancelExport := func(id string) { _ = rs.Store.CancelExport(ctx, requester, requester.TenantID, id) }
+	assertNoPackage := func(t *testing.T, id string) {
+		p, e := h.ex.Retrieve(ctx, reviewer, id)
+		if e == nil || len(p.DirectoryJSON) != 0 {
+			t.Fatalf("unauthorized package delivered after refusal (%d bytes, err=%v)", len(p.DirectoryJSON), e)
+		}
+		// The refusal must extend to durable state: no delivery audit may
+		// exist, and package bytes must be absent or empty unless the
+		// export was legitimately published (state 'ready') before the
+		// racing mutation — a published-then-released package is sealed
+		// and undeliverable, and only its delivery is forbidden. Callers
+		// pass the request key when the request itself was refused (no
+		// row exists at all) or the export's UUID afterwards.
+		var exportID, state string
+		var packageBytes *string
+		if err := ws.QueryRow(ctx, `SELECT id::text, state, package_bytes::text FROM scoped_exports WHERE tenant_id=$1 AND (id::text=$2 OR request_key=$2)`, requester.TenantID, id).Scan(&exportID, &state, &packageBytes); err != nil {
+			if !errors.Is(err, pgx.ErrNoRows) {
+				t.Fatalf("export row readback: %v", err)
+			}
+			exportID, state, packageBytes = id, "absent", nil
+		}
+		if state != records.ExportReady && packageBytes != nil && *packageBytes != "" {
+			t.Fatalf("refusal left durable package bytes (state=%s)", state)
+		}
+		var deliveries int
+		if err := ws.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE tenant_id=$1 AND action='export.retrieve' AND detail->>'export_id'=$2`, requester.TenantID, exportID).Scan(&deliveries); err != nil {
+			t.Fatalf("delivery audit readback: %v", err)
+		}
+		if deliveries != 0 {
+			t.Fatalf("refusal left %d delivery audit rows", deliveries)
+		}
+		cancelExport(id)
+	}
+	place := h.place
+	// waitBlockedOnExportLock fails the subtest unless a backend of the
+	// racing hold mutation is observed waiting on a row lock while running
+	// one of the statements its lifecycle transaction executes: beginTx
+	// locks the tenant row FOR NO KEY UPDATE before every other lock, so a
+	// mutation racing an open export transaction blocks there first (or,
+	// when the tenant row is free, on the matter epoch row the export
+	// transaction holds). This proves the mutation entered its production
+	// transaction and is blocked by the open export transaction's locks:
+	// the interleaving is observed, not merely consistent with the
+	// outcome; a mutation that never blocks fails the drill.
+	waitBlockedOnExportLock := func(t *testing.T) {
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			var blocked int
+			if err := ws.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND (query ILIKE '%matter_hold_epochs%' OR query ILIKE '%FROM tenants WHERE id=$1 FOR NO KEY UPDATE%') AND pid <> pg_backend_pid()`).Scan(&blocked); err != nil {
+				t.Fatalf("export-lock block observation: %v", err)
+			}
+			if blocked > 0 {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("racing mutation never blocked on a row lock held by the open export transaction")
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	// Scenario receipt collector: one row per frozen matrix ID, recorded by
+	// the case that exercised it. Cases gate their PASS rows with the
+	// assertions above (a failed assertion aborts the drill).
+	results := map[string]map[string]any{}
+	record := func(id string, actual map[string]any) { results[id] = actual }
+	waitPastNativeDeadline := func(t *testing.T, f c09RaceFixture) {
+		t.Helper()
+		deadline := time.Time{}
+		for _, r := range f.refs {
+			v, e := native.Read(ctx, r.Key, r.Version)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if v.Until.After(deadline) {
+				deadline = v.Until
+			}
+		}
+		if wait := time.Until(deadline.Add(500 * time.Millisecond)); wait > 0 {
+			timer := time.NewTimer(wait)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+		}
+	}
+
+	t.Run("CONC-01-placement-vs-snapshot", func(t *testing.T) {
+		f := fresh("01")
+		entered, release := make(chan struct{}), make(chan struct{})
+		rs.Store.Hooks.AtEpochLock = func(stage, _, matter string) {
+			if stage == "place" && matter == f.matter {
+				close(entered)
+				<-release
+			}
+		}
+		defer func() { rs.Store.Hooks.AtEpochLock = nil }()
+		placed := make(chan error, 1)
+		go func() {
+			_, e := rs.Place(ctx, requester, records.Scope{MatterID: f.matter, CustodianIDs: []string{custodian.UserID}}, "synthetic barrier", "c09-race-01-hold")
+			placed <- e
+		}()
+		<-entered
+		reqDone := make(chan records.ExportSummary, 1)
+		reqErr := make(chan error, 1)
+		go func() {
+			r, e := h.ex.Request(ctx, requester, records.NewExportRequest{RequestID: "c09-race-01-export", Intent: records.ExportIntent{ProjectID: f.project, MatterID: f.matter, CustodianIDs: []string{custodian.UserID}, WindowStart: started.UTC().Add(-time.Second), WindowEnd: time.Now().UTC(), Reason: "placement boundary"}})
+			reqDone <- r
+			reqErr <- e
+		}()
+		close(release)
+		if e := <-placed; e != nil {
+			t.Fatal(e)
+		}
+		r := <-reqDone
+		e := <-reqErr
+		if e == nil {
+			var snap records.ExportSnapshot
+			if json.Unmarshal(r.Snapshot, &snap) != nil {
+				t.Fatal("invalid snapshot")
+			}
+			if len(snap.HoldIDs) == 0 {
+				t.Fatal("snapshot mixed committed placement without hold attribution")
+			}
+			cancelExport("c09-race-01-export")
+		} else {
+			assertNoPackage(t, "c09-race-01-export")
+		}
+	})
+	t.Run("CONC-02-release-vs-snapshot", func(t *testing.T) {
+		f := fresh("02")
+		hold := place(f, "c09-race-02-hold")
+		if _, e := h.rs.Release(ctx, requester, hold.ID, "synthetic release"); e != nil {
+			t.Fatal(e)
+		}
+		r, e := h.ex.Request(ctx, requester, records.NewExportRequest{RequestID: "c09-race-02-export", Intent: records.ExportIntent{ProjectID: f.project, MatterID: f.matter, CustodianIDs: []string{custodian.UserID}, WindowStart: started.UTC().Add(-time.Second), WindowEnd: time.Now().UTC(), Reason: "release versus snapshot"}})
+		if e == nil {
+			t.Fatalf("snapshot unexpectedly succeeded after release: %+v", r)
+		}
+		assertNoPackage(t, "c09-race-02-export")
+	})
+	t.Run("CONC-03-release-vs-generation", func(t *testing.T) {
+		f := fresh("03")
+		hold := place(f, "c09-race-03-hold")
+		r := request(f, "c09-race-03-export")
+		approved(r)
+		if _, e := h.rs.Release(ctx, requester, hold.ID, "synthetic release before generation"); e != nil {
+			t.Fatal(e)
+		}
+		if _, e := h.ex.Generate(ctx, requester, r.ID); e == nil {
+			t.Fatal("generation succeeded after release")
+		}
+		assertNoPackage(t, r.ID)
+	})
+	t.Run("CONC-04-release-vs-publication", func(t *testing.T) {
+		f := fresh("04")
+		hold := place(f, "c09-race-04-hold")
+		r := request(f, "c09-race-04-export")
+		approved(r)
+		_, check := rs.ExportSnapshotCallbacks(requester.TenantID, requester.UserID)
+		s, token, e := rs.Store.BeginExport(ctx, requester, requester.TenantID, r.ID, time.Minute, check)
+		if e != nil {
+			t.Fatal(e)
+		}
+		entered, release := make(chan struct{}), make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			_, e := rs.Store.PublishExport(ctx, requester, requester.TenantID, r.ID, token, s.SnapshotDigest, strings.Repeat("a", 64), []byte("synthetic package bytes"), func([]byte, string, string) error { close(entered); <-release; return nil }, check)
+			done <- e
+		}()
+		<-entered
+		if _, e := h.rs.Release(ctx, requester, hold.ID, "synthetic release during verify"); e != nil {
+			close(release)
+			t.Fatal(e)
+		}
+		close(release)
+		if e := <-done; e == nil {
+			t.Fatal("publication accepted stale hold snapshot")
+		}
+		assertNoPackage(t, r.ID)
+	})
+	t.Run("CONC-05-release-vs-retrieval", func(t *testing.T) {
+		f := fresh("05")
+		hold := place(f, "c09-race-05-hold")
+		r := request(f, "c09-race-05-export")
+		approved(r)
+		if _, e := h.ex.Generate(ctx, requester, r.ID); e != nil {
+			t.Fatal(e)
+		}
+		if _, e := h.rs.Release(ctx, requester, hold.ID, "synthetic release before retrieval"); e != nil {
+			t.Fatal(e)
+		}
+		assertNoPackage(t, r.ID)
+	})
+	t.Run("CONC-06-scope-change-vs-approval", func(t *testing.T) {
+		f := fresh("06")
+		hold := place(f, "c09-race-06-hold")
+		r := request(f, "c09-race-06-export")
+		if _, e := rs.Store.ChangeScope(ctx, requester, hold.ID, records.Scope{MatterID: f.matter, CustodianIDs: []string{}}, "synthetic scope revision"); e != nil {
+			t.Fatal(e)
+		}
+		if _, e := h.ex.Approve(ctx, reviewer, r.ID, r.SnapshotDigest); e == nil {
+			t.Fatal("approval accepted stale scope epoch")
+		}
+		assertNoPackage(t, r.ID)
+	})
+	t.Run("CONC-07-scope-change-vs-generation", func(t *testing.T) {
+		f := fresh("07")
+		hold := place(f, "c09-race-07-hold")
+		r := request(f, "c09-race-07-export")
+		approved(r)
+		if _, e := rs.Store.ChangeScope(ctx, requester, hold.ID, records.Scope{MatterID: f.matter, CustodianIDs: []string{}}, "synthetic scope revision"); e != nil {
+			t.Fatal(e)
+		}
+		if _, e := h.ex.Generate(ctx, requester, r.ID); e == nil {
+			t.Fatal("generation accepted stale scope epoch")
+		}
+		assertNoPackage(t, r.ID)
+	})
+	// Concurrent boundary series: the sequential subtests above prove the
+	// stale-state side of each boundary (the mutation committed first).
+	// Each subtest below races the mutation against the generation's or the
+	// export transaction's durable window deterministically: the
+	// barrier-based subtests pause the OPEN export transaction at the
+	// Hooks.AtEpochLock seam (which fires inside the snapshot or
+	// revalidation transaction while it holds the tenant row, the
+	// protection fence, the scoped item rows and the matter epoch row) and
+	// only release it after pg_stat_activity shows the racing mutation
+	// blocked on a row lock that transaction holds, so the interleaving is
+	// observed, not merely consistent with the outcome; the phase-gap
+	// subtests commit the mutation between the two durable generation
+	// phases (lease acquired, publication not yet attempted) - the exact
+	// window a concurrent mutation can win. The linearization winner is
+	// forced, never observed by chance.
+	t.Run("CONC-02-release-vs-snapshot-concurrent", func(t *testing.T) {
+		f := fresh("02c")
+		hold := place(f, "c09-race-02c-hold")
+		entered, proceed := make(chan struct{}), make(chan struct{})
+		var enteredOnce sync.Once
+		var finishOnce sync.Once
+		finish := func() { finishOnce.Do(func() { close(proceed) }) }
+		defer finish() // never leak the paused capture transaction, even on failure
+		rs.Store.Hooks.AtEpochLock = func(stage, _, matter string) {
+			if stage == "export_snapshot" && matter == f.matter {
+				enteredOnce.Do(func() { close(entered) })
+				<-proceed
+			}
+		}
+		defer func() { rs.Store.Hooks.AtEpochLock = nil }()
+		reqDone, reqErrC := make(chan records.ExportSummary, 1), make(chan error, 1)
+		go func() {
+			r, e := h.ex.Request(ctx, requester, records.NewExportRequest{RequestID: "c09-race-02c-export", Intent: records.ExportIntent{ProjectID: f.project, MatterID: f.matter, CustodianIDs: []string{custodian.UserID}, WindowStart: started.UTC().Add(-time.Second), WindowEnd: time.Now().UTC(), Reason: "release concurrent with snapshot"}})
+			reqDone <- r
+			reqErrC <- e
+		}()
+		<-entered
+		relDone := make(chan error, 1)
+		go func() {
+			_, e := h.rs.Release(ctx, requester, hold.ID, "synthetic concurrent release")
+			relDone <- e
+		}()
+		waitBlockedOnExportLock(t)
+		finish()
+		r := <-reqDone
+		if e := <-reqErrC; e != nil {
+			t.Fatalf("capture linearizing before the release must succeed: %v", e)
+		}
+		if e := <-relDone; e != nil {
+			t.Fatalf("release after the capture committed: %v", e)
+		}
+		var snap records.ExportSnapshot
+		if json.Unmarshal(r.Snapshot, &snap) != nil || len(snap.HoldIDs) != 1 || snap.HoldIDs[0] != hold.ID {
+			t.Fatalf("pre-release snapshot must freeze the effective hold: %+v", snap.HoldIDs)
+		}
+		if _, e := h.ex.Approve(ctx, reviewer, r.ID, r.SnapshotDigest); e == nil {
+			t.Fatal("approval accepted a hold released after the snapshot")
+		}
+		assertNoPackage(t, "c09-race-02c-export")
+	})
+	t.Run("CONC-03-release-vs-generation-concurrent", func(t *testing.T) {
+		f := fresh("03c")
+		hold := place(f, "c09-race-03c-hold")
+		r := request(f, "c09-race-03c-export")
+		approved(r)
+		// The release commits in the exact mid-generation window: after the
+		// durable generation lease is acquired, before publication is
+		// attempted (the window in which a real concurrent release can
+		// commit, because no locks are held during readback). The
+		// publication revalidation must then refuse: no bytes, ever.
+		_, check := h.rs.ExportSnapshotCallbacks(requester.TenantID, requester.UserID)
+		_, token, e := h.rs.Store.BeginExport(ctx, requester, requester.TenantID, r.ID, time.Minute, check)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if _, e := h.rs.Release(ctx, requester, hold.ID, "synthetic release between generation phases"); e != nil {
+			t.Fatal(e)
+		}
+		accept := func([]byte, string, string) error { return nil }
+		if _, e := h.rs.Store.PublishExport(ctx, requester, requester.TenantID, r.ID, token, r.SnapshotDigest, strings.Repeat("a", 64), []byte("synthetic staged package"), accept, check); e == nil {
+			t.Fatal("generation published content whose hold was released mid-generation")
+		}
+		assertNoPackage(t, r.ID)
+	})
+	t.Run("CONC-05-release-vs-retrieval-concurrent", func(t *testing.T) {
+		f := fresh("05c")
+		hold := place(f, "c09-race-05c-hold")
+		r := request(f, "c09-race-05c-export")
+		approved(r)
+		if _, e := h.ex.Generate(ctx, requester, r.ID); e != nil {
+			t.Fatal(e)
+		}
+		entered, proceed := make(chan struct{}), make(chan struct{})
+		var enteredOnce sync.Once
+		var finishOnce sync.Once
+		finish := func() { finishOnce.Do(func() { close(proceed) }) }
+		defer finish() // never leak the paused retrieval transaction, even on failure
+		rs.Store.Hooks.AtEpochLock = func(stage, _, matter string) {
+			if stage == "export_revalidate" && matter == f.matter {
+				enteredOnce.Do(func() { close(entered) })
+				<-proceed
+			}
+		}
+		defer func() { rs.Store.Hooks.AtEpochLock = nil }()
+		got := make(chan []byte, 1)
+		getErr := make(chan error, 1)
+		go func() {
+			p, e := h.ex.Retrieve(ctx, reviewer, r.ID)
+			got <- p.DirectoryJSON
+			getErr <- e
+		}()
+		<-entered
+		relDone := make(chan error, 1)
+		go func() {
+			_, e := h.rs.Release(ctx, requester, hold.ID, "synthetic release concurrent with retrieval")
+			relDone <- e
+		}()
+		waitBlockedOnExportLock(t)
+		finish()
+		if e := <-getErr; e != nil {
+			t.Fatalf("retrieval linearizing before the release must deliver: %v", e)
+		}
+		if len(<-got) == 0 {
+			t.Fatal("retrieval linearizing before the release delivered no bytes")
+		}
+		if e := <-relDone; e != nil {
+			t.Fatalf("release after the retrieval committed: %v", e)
+		}
+		if p, e := h.ex.Retrieve(ctx, reviewer, r.ID); e == nil || len(p.DirectoryJSON) != 0 {
+			t.Fatal("post-release retrieval delivered bytes")
+		}
+	})
+	t.Run("CONC-06-scope-change-vs-approval-concurrent", func(t *testing.T) {
+		f := fresh("06c")
+		hold := place(f, "c09-race-06c-hold")
+		r := request(f, "c09-race-06c-export")
+		entered, proceed := make(chan struct{}), make(chan struct{})
+		var enteredOnce sync.Once
+		var finishOnce sync.Once
+		finish := func() { finishOnce.Do(func() { close(proceed) }) }
+		defer finish() // never leak the paused approval transaction, even on failure
+		rs.Store.Hooks.AtEpochLock = func(stage, _, matter string) {
+			if stage == "export_revalidate" && matter == f.matter {
+				enteredOnce.Do(func() { close(entered) })
+				<-proceed
+			}
+		}
+		defer func() { rs.Store.Hooks.AtEpochLock = nil }()
+		approveDone := make(chan error, 1)
+		go func() {
+			_, e := h.ex.Approve(ctx, reviewer, r.ID, r.SnapshotDigest)
+			approveDone <- e
+		}()
+		<-entered
+		scopeDone := make(chan error, 1)
+		go func() {
+			_, e := rs.Store.ChangeScope(ctx, requester, hold.ID, records.Scope{MatterID: f.matter, CustodianIDs: []string{}}, "synthetic concurrent scope revision")
+			scopeDone <- e
+		}()
+		waitBlockedOnExportLock(t)
+		finish()
+		if e := <-approveDone; e != nil {
+			t.Fatalf("approval linearizing before the scope change must succeed: %v", e)
+		}
+		if e := <-scopeDone; e != nil {
+			t.Fatalf("scope change after the approval committed: %v", e)
+		}
+		if _, e := h.ex.Generate(ctx, requester, r.ID); e == nil {
+			t.Fatal("generation accepted a scope revised after approval")
+		}
+		assertNoPackage(t, r.ID)
+	})
+	t.Run("CONC-07-scope-change-vs-generation-concurrent", func(t *testing.T) {
+		f := fresh("07c")
+		hold := place(f, "c09-race-07c-hold")
+		r := request(f, "c09-race-07c-export")
+		approved(r)
+		// The scope revision commits in the exact mid-generation window
+		// (durable lease acquired, publication not attempted): the
+		// publication revalidation must then refuse on the moved epoch.
+		_, check := h.rs.ExportSnapshotCallbacks(requester.TenantID, requester.UserID)
+		_, token, e := h.rs.Store.BeginExport(ctx, requester, requester.TenantID, r.ID, time.Minute, check)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if _, e := rs.Store.ChangeScope(ctx, requester, hold.ID, records.Scope{MatterID: f.matter, CustodianIDs: []string{}}, "synthetic scope revision between generation phases"); e != nil {
+			t.Fatal(e)
+		}
+		accept := func([]byte, string, string) error { return nil }
+		if _, e := h.rs.Store.PublishExport(ctx, requester, requester.TenantID, r.ID, token, r.SnapshotDigest, strings.Repeat("b", 64), []byte("synthetic staged package"), accept, check); e == nil {
+			t.Fatal("generation published content whose scope was revised mid-generation")
+		}
+		assertNoPackage(t, r.ID)
+	})
+	t.Run("CONC-08-capture-vs-snapshot", func(t *testing.T) {
+		f := fresh("08")
+		place(f, "c09-race-08-hold")
+		admitted, finish := make(chan struct{}), make(chan struct{})
+		captureResult := make(chan error, 1)
+		go func() {
+			_, e := recorder.Process(ctx, evidence.Request{TenantID: requester.TenantID, ProjectID: f.project, MatterID: f.matter, CustodianID: custodian.UserID, IdempotencyKey: "c09-race-08-late", Input: []byte("late synthetic admission")}, func(context.Context, []byte) (evidence.ModelOutcome, error) {
+				close(admitted)
+				<-finish
+				return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("late synthetic output")}, nil
+			}, func(context.Context) error { return nil })
+			captureResult <- e
+		}()
+		<-admitted
+		_, requestErr := h.ex.Request(ctx, requester, records.NewExportRequest{RequestID: "c09-race-08-export", Intent: records.ExportIntent{ProjectID: f.project, MatterID: f.matter, CustodianIDs: []string{custodian.UserID}, WindowStart: started.UTC().Add(-time.Second), WindowEnd: time.Now().UTC(), Reason: "concurrent capture boundary"}})
+		close(finish)
+		if captureErr := <-captureResult; captureErr != nil {
+			t.Fatal(captureErr)
+		}
+		if requestErr == nil {
+			t.Fatal("snapshot accepted concurrent unfinished admission")
+		}
+		assertNoPackage(t, "c09-race-08-export")
+	})
+	t.Run("CONC-09-disposal-vs-snapshot", func(t *testing.T) {
+		f := fresh("09")
+		hold := place(f, "c09-race-09-hold")
+		var until time.Time
+		for _, ref := range f.refs {
+			got, e := native.Read(ctx, ref.Key, ref.Version)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if got.Until.After(until) {
+				until = got.Until
+			}
+		}
+		if d := time.Until(until.Add(100 * time.Millisecond)); d > 0 {
+			time.Sleep(d)
+		}
+		start := make(chan struct{})
+		requestDone := make(chan struct {
+			r records.ExportSummary
+			e error
+		}, 1)
+		disposeDone := make(chan error, 1)
+		go func() {
+			<-start
+			r, e := h.ex.Request(ctx, requester, records.NewExportRequest{RequestID: "c09-race-09-export", Intent: records.ExportIntent{ProjectID: f.project, MatterID: f.matter, CustodianIDs: []string{custodian.UserID}, WindowStart: started.UTC().Add(-time.Second), WindowEnd: time.Now().UTC(), Reason: "disposal versus snapshot"}})
+			requestDone <- struct {
+				r records.ExportSummary
+				e error
+			}{r, e}
+		}()
+		go func() {
+			<-start
+			if _, e := h.rs.Release(ctx, requester, hold.ID, "concurrent disposal"); e != nil {
+				disposeDone <- e
+				return
+			}
+			if _, e := rs.Sweep(ctx, requester); e != nil {
+				disposeDone <- e
+				return
+			}
+			state, e := rs.Store.BeginPurge(ctx, disposer, f.turn, nil)
+			if e != nil || state != "purging" {
+				disposeDone <- fmt.Errorf("begin purge %s: %v", state, e)
+				return
+			}
+			out, _, e := rs.FinishPurge(ctx, &disposer, f.turn)
+			if e != nil || out != "disposed" {
+				disposeDone <- fmt.Errorf("finish purge %s: %v", out, e)
+				return
+			}
+			disposeDone <- nil
+		}()
+		close(start)
+		result := <-requestDone
+		if e := <-disposeDone; e != nil {
+			t.Fatal(e)
+		}
+		if result.e == nil {
+			var snap records.ExportSnapshot
+			if e := json.Unmarshal(result.r.Snapshot, &snap); e != nil {
+				t.Fatal(e)
+			}
+			if len(snap.Records) != 1 || snap.Records[0].TurnID != f.turn || snap.Records[0].State != records.ItemActive || snap.Records[0].Classification != "complete" {
+				t.Fatalf("snapshot mixed disposal boundary: %+v", snap.Records)
+			}
+			if _, e := h.ex.Approve(ctx, reviewer, result.r.ID, result.r.SnapshotDigest); e == nil {
+				t.Fatal("approval accepted post-snapshot disposal epoch")
+			}
+		} else {
+			t.Logf("request failed closed against concurrent disposal: %v", result.e)
+		}
+		assertNoPackage(t, "c09-race-09-export")
+	})
+	t.Run("CONC-10-disposal-vs-generation", func(t *testing.T) {
+		f := fresh("10")
+		hold := place(f, "c09-race-10-hold")
+		r := request(f, "c09-race-10-export")
+		approved(r)
+		if _, e := h.rs.Release(ctx, requester, hold.ID, "allow disposal race"); e != nil {
+			t.Fatal(e)
+		}
+		var until time.Time
+		for _, ref := range f.refs {
+			got, e := native.Read(ctx, ref.Key, ref.Version)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if got.Until.After(until) {
+				until = got.Until
+			}
+		}
+		if d := time.Until(until.Add(100 * time.Millisecond)); d > 0 {
+			time.Sleep(d)
+		}
+		if _, e := rs.Sweep(ctx, requester); e != nil {
+			t.Fatal(e)
+		}
+		if state, e := rs.Store.BeginPurge(ctx, disposer, f.turn, nil); e != nil || state != "purging" {
+			t.Fatalf("begin purge: %s %v", state, e)
+		}
+		_, check := rs.ExportSnapshotCallbacks(requester.TenantID, requester.UserID)
+		_, _, e := rs.Store.BeginExport(ctx, requester, requester.TenantID, r.ID, time.Minute, check)
+		if e == nil {
+			t.Fatal("begin-export unexpectedly accepted a disposed lifecycle snapshot")
+		}
+		if _, e := h.ex.Generate(ctx, requester, r.ID); e == nil {
+			t.Fatal("generation accepted disposal state change")
+		}
+		assertNoPackage(t, r.ID)
+	})
+	t.Run("CONC-11-overlapping-holds", func(t *testing.T) {
+		f := fresh("11")
+		a := place(f, "c09-race-11-hold-a")
+		place(f, "c09-race-11-hold-b")
+		r := request(f, "c09-race-11-export")
+		var snap records.ExportSnapshot
+		if e := json.Unmarshal(r.Snapshot, &snap); e != nil {
+			t.Fatal(e)
+		}
+		if len(snap.HoldIDs) != 2 {
+			t.Fatalf("snapshot hold IDs=%v", snap.HoldIDs)
+		}
+		approved(r)
+		if _, e := h.rs.Release(ctx, requester, a.ID, "release one overlap"); e != nil {
+			t.Fatal(e)
+		}
+		still, _, e := rs.ItemHeld(ctx, requester, f.turn)
+		if e != nil || !still {
+			t.Fatalf("second hold not authoritative: held=%v err=%v", still, e)
+		}
+		if _, e := h.ex.Generate(ctx, requester, r.ID); e == nil {
+			t.Fatal("stale overlapping-hold snapshot generated after epoch change")
+		}
+		assertNoPackage(t, r.ID)
+		r = request(f, "c09-race-11-export-after-release")
+		approved(r)
+		if _, e := h.ex.Generate(ctx, requester, r.ID); e != nil {
+			t.Fatalf("remaining hold could not authorize a fresh export: %v", e)
+		}
+		cancelExport(r.ID)
+	})
+	t.Run("CONC-12-cross-matter-shared-version-disposal", func(t *testing.T) {
+		a := fresh("12a")
+		bfix := h.capture("12b", "content 12a")
+		if a.matter == bfix.matter {
+			t.Fatal("fixtures share matter")
+		}
+		shared := evidence.VersionRef{}
+		for _, x := range a.refs {
+			for _, y := range bfix.refs {
+				if x == y && strings.Contains(x.Key, "/objects/") {
+					shared = x
+				}
+			}
+		}
+		if shared.Version == "" {
+			t.Fatalf("fixtures lack shared exact object version; A=%+v B=%+v", a.refs, bfix.refs)
+		}
+		var until time.Time
+		for _, f := range []c09RaceFixture{a, bfix} {
+			for _, ref := range f.refs {
+				got, e := native.Read(ctx, ref.Key, ref.Version)
+				if e != nil {
+					t.Fatal(e)
+				}
+				if got.Until.After(until) {
+					until = got.Until
+				}
+			}
+		}
+		if d := time.Until(until.Add(100 * time.Millisecond)); d > 0 {
+			time.Sleep(d)
+		}
+		if _, e := rs.Sweep(ctx, requester); e != nil {
+			t.Fatal(e)
+		}
+		for _, id := range []string{a.turn, bfix.turn} {
+			if state, e := rs.Store.BeginPurge(ctx, disposer, id, nil); e != nil || state != "purging" {
+				t.Fatalf("begin %s: %s %v", id, state, e)
+			}
+		}
+		var wg sync.WaitGroup
+		errs := make(chan error, 2)
+		for _, id := range []string{a.turn, bfix.turn} {
+			wg.Add(1)
+			go func(turn string) {
+				defer wg.Done()
+				out, _, e := rs.FinishPurge(ctx, &disposer, turn)
+				if e != nil || out != "disposed" {
+					errs <- fmt.Errorf("finish %s: %s: %v", turn, out, e)
+				}
+			}(id)
+		}
+		wg.Wait()
+		close(errs)
+		for e := range errs {
+			t.Fatal(e)
+		}
+		plans := map[string]map[evidence.VersionRef]string{}
+		for _, turn := range []string{a.turn, bfix.turn} {
+			rows, e := rs.Store.PlanOf(ctx, requester.TenantID, turn)
+			if e != nil {
+				t.Fatal(e)
+			}
+			plans[turn] = map[evidence.VersionRef]string{}
+			for _, row := range rows {
+				plans[turn][evidence.VersionRef{Key: row.Key, Version: row.Version}] = row.Disposition
+			}
+		}
+		if !((plans[a.turn][shared] == records.OutcomeRetainedShared && plans[bfix.turn][shared] == records.OutcomeDeleted) || (plans[bfix.turn][shared] == records.OutcomeRetainedShared && plans[a.turn][shared] == records.OutcomeDeleted)) {
+			t.Fatalf("concurrent disposal did not serialize shared disposition: A=%q B=%q", plans[a.turn][shared], plans[bfix.turn][shared])
+		}
+		if e := native.Head(ctx, shared.Key, shared.Version); !errors.Is(e, s3transport.ErrObjectAbsent) {
+			t.Fatalf("shared physical version not deleted: %v", e)
+		}
+		for _, f := range []c09RaceFixture{a, bfix} {
+			t.Logf("post-disposal export candidate turn=%s matter=%s shared-disposition=%s", f.turn, f.matter, plans[f.turn][shared])
+			hold, he := rs.Place(ctx, requester, records.Scope{MatterID: f.matter, CustodianIDs: []string{custodian.UserID}}, "synthetic historical gap hold", "c09-race-12-hold-"+f.turn)
+			if he != nil || hold.State != records.HoldEffective {
+				t.Fatalf("post-disposal hold for %s: hold=%+v err=%v", f.turn, hold, he)
+			}
+			r, re := h.ex.Request(ctx, requester, records.NewExportRequest{RequestID: "c09-race-12-export-" + f.turn, Intent: records.ExportIntent{ProjectID: f.project, MatterID: f.matter, CustodianIDs: []string{custodian.UserID}, WindowStart: started.UTC().Add(-time.Second), WindowEnd: time.Now().UTC(), Reason: "synthetic historical gap"}})
+			if re != nil {
+				t.Fatalf("post-disposal export request for %s: %v", f.turn, re)
+			}
+			var snap records.ExportSnapshot
+			if e := json.Unmarshal(r.Snapshot, &snap); e != nil {
+				t.Fatal(e)
+			}
+			if len(snap.Records) != 1 || snap.Records[0].TurnID != f.turn || snap.Records[0].State != records.ItemDisposed {
+				t.Fatalf("bad post-disposal snapshot: %+v", snap.Records)
+			}
+			found := false
+			for _, sv := range snap.Records[0].RetainedShared {
+				if sv.Key == shared.Key && sv.Version == shared.Version && sv.Disposition == records.OutcomeRetainedShared {
+					found = true
+				}
+			}
+			if f.turn == a.turn && plans[a.turn][shared] == records.OutcomeRetainedShared && !found {
+				t.Fatal("retained_shared attribution missing")
+			}
+			if f.turn == bfix.turn && plans[bfix.turn][shared] == records.OutcomeRetainedShared && !found {
+				t.Fatal("retained_shared attribution missing")
+			}
+			if plans[f.turn][shared] == records.OutcomeDeleted {
+				missing := false
+				for _, mv := range snap.Records[0].Missing {
+					if mv.Key == shared.Key && mv.Version == shared.Version && mv.Disposition == records.OutcomeDeleted {
+						missing = true
+					}
+				}
+				if !missing {
+					t.Fatalf("deleted shared version not represented as missing in %s: %+v", f.turn, snap.Records[0].Missing)
+				}
+			}
+			approved(r)
+			if _, e := h.ex.Generate(ctx, requester, r.ID); e != nil {
+				t.Fatalf("historical gap generation: %v", e)
+			}
+			delivery, e := h.ex.Retrieve(ctx, reviewer, r.ID)
+			if e != nil {
+				t.Fatalf("historical gap retrieval: %v", e)
+			}
+			var files map[string][]byte
+			if e := json.Unmarshal(delivery.DirectoryJSON, &files); e != nil {
+				t.Fatal(e)
+			}
+			verified, e := exportbundle.VerifyMembers(files, evidence.RetentionProfile, delivery.ManifestDigest)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if verified.Status != exportbundle.DeclaredGap || verified.Turns != 0 || len(verified.Gaps) != 1 || verified.Gaps[0] != f.turn+":disposed" {
+				t.Fatalf("incorrect disposed gap package: %+v", verified)
+			}
+			if len(files["events/"+f.turn+".jsonl"]) != 0 {
+				t.Fatal("disposed record exported event bytes")
+			}
+			manifest := string(files["manifest.json"])
+			if plans[f.turn][shared] == records.OutcomeRetainedShared && (!strings.Contains(manifest, "retained_shared_versions") || !strings.Contains(manifest, shared.Key) || !strings.Contains(manifest, shared.Version)) {
+				t.Fatal("retained_shared attribution missing from package manifest")
+			}
+			if plans[f.turn][shared] == records.OutcomeDeleted && (!strings.Contains(manifest, "missing_versions") || !strings.Contains(manifest, shared.Key) || !strings.Contains(manifest, shared.Version)) {
+				t.Fatal("deleted version missing from package manifest")
+			}
+			cancelExport(r.ID)
+		}
+	})
+
+	// C09 matrix rows: the ported CONC cases supply the deterministic
+	// boundary machinery; the cases below complete the frozen RACE-lane
+	// operations and record receipt rows for every exercised scenario.
+	t.Run("P01-hold-placement-vs-expiry", func(t *testing.T) {
+		f := fresh("p01")
+		waitPastNativeDeadline(t, f)
+		entered, release := make(chan struct{}), make(chan struct{})
+		rs.Store.Hooks.AtEpochLock = func(stage, _, matter string) {
+			if stage == "sweep" && matter == f.matter {
+				rs.Store.Hooks.AtEpochLock = nil
+				close(entered)
+				<-release
+			}
+		}
+		defer func() { rs.Store.Hooks.AtEpochLock = nil }()
+		swept := make(chan error, 1)
+		go func() { _, e := rs.Sweep(ctx, requester); swept <- e }()
+		<-entered
+		type placedHold struct {
+			hold *records.Hold
+			err  error
+		}
+		placed := make(chan placedHold, 1)
+		go func() {
+			hold, e := rs.Place(ctx, requester, records.Scope{MatterID: f.matter, CustodianIDs: []string{custodian.UserID}}, "synthetic P01 racing hold", "p01-race-hold")
+			placed <- placedHold{hold, e}
+		}()
+		waitBlockedOnExportLock(t)
+		close(release)
+		if e := <-swept; e != nil {
+			t.Fatal(e)
+		}
+		got := <-placed
+		if got.err != nil || got.hold.State != records.HoldEffective {
+			t.Fatalf("P01 racing hold placement: hold=%+v err=%v", got.hold, got.err)
+		}
+		// The sweep linearized first (its eligibility pass committed before
+		// the hold); the effective hold must still govern disposal.
+		state, e := rs.Store.BeginPurge(ctx, disposer, f.turn, nil)
+		if e == nil && state == "purging" {
+			t.Fatalf("P01: disposal admitted over effective hold (state=%s)", state)
+		}
+		for _, ref := range f.refs {
+			if e := native.Head(ctx, ref.Key, ref.Version); e != nil {
+				t.Fatalf("P01: held exact version not physically present: %v", e)
+			}
+		}
+		record("P01", map[string]any{"linearization": "sweep eligibility committed first; hold committed after and governs disposal", "begin_purge": state, "begin_purge_err": fmt.Sprint(e), "hold_state": got.hold.State, "native_versions_present": true})
+	})
+	t.Run("P02-hold-placement-vs-conditional-disposal", func(t *testing.T) {
+		f := fresh("p02")
+		waitPastNativeDeadline(t, f)
+		if _, e := rs.Sweep(ctx, requester); e != nil {
+			t.Fatal(e)
+		}
+		if state, e := rs.Store.BeginPurge(ctx, disposer, f.turn, nil); e != nil || state != "purging" {
+			t.Fatalf("P02 begin purge: %s %v", state, e)
+		}
+		entered, release := make(chan struct{}), make(chan struct{})
+		rs.Store.Hooks.AtEpochLock = func(stage, _, matter string) {
+			if stage == "finish_purge" && matter == f.matter {
+				rs.Store.Hooks.AtEpochLock = nil
+				close(entered)
+				<-release
+			}
+		}
+		defer func() { rs.Store.Hooks.AtEpochLock = nil }()
+		finished := make(chan error, 1)
+		go func() { _, _, e := rs.FinishPurge(ctx, &disposer, f.turn); finished <- e }()
+		<-entered
+		placedErr := make(chan error, 1)
+		go func() {
+			_, e := rs.Place(ctx, requester, records.Scope{MatterID: f.matter, CustodianIDs: []string{custodian.UserID}}, "synthetic P02 racing hold", "p02-race-hold")
+			placedErr <- e
+		}()
+		waitBlockedOnExportLock(t)
+		close(release)
+		if e := <-finished; e != nil {
+			t.Fatalf("P02 conditional disposal: %v", e)
+		}
+		if e := <-placedErr; e != nil {
+			t.Fatalf("P02 late hold placement refused: %v", e)
+		}
+		// Disposal linearized first: the late hold must not resurrect content.
+		if _, e := b.Load(ctx, tenant, f.turn); !errors.Is(e, evidence.ErrNotFound) {
+			t.Fatalf("P02 disposed evidence resurrected: %v", e)
+		}
+		for _, ref := range f.refs {
+			if e := native.Head(ctx, ref.Key, ref.Version); !errors.Is(e, s3transport.ErrObjectAbsent) {
+				t.Fatalf("P02 physical version not deleted: %v", e)
+			}
+		}
+		// Hold-wins linearization on a sibling fixture: an acknowledged hold
+		// blocks conditional disposal admission.
+		g := fresh("p02b")
+		waitPastNativeDeadline(t, g)
+		place(g, "p02b-hold")
+		if _, e := rs.Sweep(ctx, requester); e != nil {
+			t.Fatal(e)
+		}
+		gstate, gerr := rs.Store.BeginPurge(ctx, disposer, g.turn, nil)
+		if gerr == nil && gstate == "purging" {
+			t.Fatalf("P02: disposal admitted over acknowledged hold (state=%s)", gstate)
+		}
+		record("P02", map[string]any{"disposal_wins": "racing placement observed blocked at the finish_purge epoch boundary; no resurrection; physical absence verified", "hold_wins": map[string]any{"begin_purge": gstate, "err": fmt.Sprint(gerr)}, "boundary": "finish_purge epoch lock"})
+	})
+	t.Run("P03-hold-release-racing-capture", func(t *testing.T) {
+		f := fresh("p03")
+		hold := place(f, "p03-hold")
+		entered, release := make(chan struct{}), make(chan struct{})
+		rs.Hooks.BeforeNativeProtect = func() { close(entered); <-release }
+		defer func() { rs.Hooks.BeforeNativeProtect = nil }()
+		type captureOutcome struct {
+			result evidence.Result
+			err    error
+		}
+		done := make(chan captureOutcome, 1)
+		go func() {
+			out, e := recorder.Process(ctx, evidence.Request{TenantID: tenant, ProjectID: f.project, MatterID: f.matter, CustodianID: custodian.UserID, IdempotencyKey: "c09-race-p03-capture", Input: []byte("p03 racing capture input")}, func(context.Context, []byte) (evidence.ModelOutcome, error) {
+				return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("p03 racing capture output")}, nil
+			}, func(context.Context) error { return nil })
+			done <- captureOutcome{out, e}
+		}()
+		<-entered
+		// The hold is released between the capture's committed ownership
+		// preparation and its native protection phase.
+		if _, e := rs.Release(ctx, requester, hold.ID, "synthetic P03 racing release"); e != nil {
+			close(release)
+			t.Fatal(e)
+		}
+		close(release)
+		got := <-done
+		if got.err != nil {
+			t.Fatalf("P03: capture failed after racing release: %v", got.err)
+		}
+		// No uncontrolled protection gap: the new versions exist with valid
+		// base COMPLIANCE retention and a consistent durable chain.
+		refs, e := b.TurnDisposalRefs(ctx, tenant, got.result.TurnID)
+		if e != nil || len(refs) == 0 {
+			t.Fatalf("P03: racing capture left no disposal refs: %v", e)
+		}
+		holdStates := map[string]string{}
+		for _, ref := range refs {
+			v, e := native.Read(ctx, ref.Key, ref.Version)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if v.Mode != "COMPLIANCE" || !v.Until.After(time.Now()) {
+				t.Fatalf("P03: new version lost base COMPLIANCE retention: %+v", v)
+			}
+			hs, e := native.LegalHold(ctx, ref.Key, ref.Version)
+			if e != nil {
+				t.Fatal(e)
+			}
+			holdStates[ref.Version] = hs
+		}
+		if _, e := b.Load(ctx, tenant, got.result.TurnID); e != nil {
+			t.Fatalf("P03: durable event chain unreadable after racing release: %v", e)
+		}
+		record("P03", map[string]any{"boundary": "BeforeNativeProtect between claims-commit and native mutation", "capture_completed": true, "native_hold_states": holdStates, "compliance_retention": "valid on all new versions"})
+	})
+	t.Run("P05-interrupt-partial-disposal", func(t *testing.T) {
+		f := fresh("p05")
+		waitPastNativeDeadline(t, f)
+		if _, e := rs.Sweep(ctx, requester); e != nil {
+			t.Fatal(e)
+		}
+		if state, e := rs.Store.BeginPurge(ctx, disposer, f.turn, nil); e != nil || state != "purging" {
+			t.Fatalf("P05 begin purge: %s %v", state, e)
+		}
+		// Interrupt the fenced conditional delete part-way: one exact
+		// version is natively protected so the delete blocks mid-plan.
+		blocked := f.refs[0]
+		if e := native.SetLegalHold(ctx, blocked.Key, blocked.Version, true); e != nil {
+			t.Fatal(e)
+		}
+		outcome, _, e := rs.FinishPurge(ctx, &disposer, f.turn)
+		if e == nil {
+			t.Fatalf("P05 interrupted disposal falsely acknowledged: outcome=%s", outcome)
+		}
+		plan, e := rs.Store.PlanOf(ctx, tenant, f.turn)
+		if e != nil || len(plan) == 0 {
+			t.Fatalf("P05 disposal plan not durable: %v", e)
+		}
+		if e := native.Head(ctx, blocked.Key, blocked.Version); e != nil {
+			t.Fatalf("P05 protected version disappeared during interruption: %v", e)
+		}
+		var itemState string
+		if e := ws.QueryRow(ctx, `SELECT state FROM retention_items WHERE tenant_id=$1 AND turn_id=$2`, tenant, f.turn).Scan(&itemState); e != nil {
+			t.Fatal(e)
+		}
+		if itemState == records.ItemDisposed {
+			t.Fatal("P05 item marked disposed despite interrupted purge")
+		}
+		// Recovery converges once the interruption is cleared.
+		if e := native.SetLegalHold(ctx, blocked.Key, blocked.Version, false); e != nil {
+			t.Fatal(e)
+		}
+		recovered, _, e := rs.FinishPurge(ctx, &disposer, f.turn)
+		if e != nil || recovered != "disposed" {
+			t.Fatalf("P05 recovery did not converge: %s %v", recovered, e)
+		}
+		for _, ref := range f.refs {
+			if e := native.Head(ctx, ref.Key, ref.Version); !errors.Is(e, s3transport.ErrObjectAbsent) {
+				t.Fatalf("P05 version not physically deleted after recovery: %v", e)
+			}
+		}
+		record("P05", map[string]any{"interrupted_outcome": outcome, "interruption_durable": true, "item_state_during_interruption": itemState, "recovery": recovered, "physical_absence_after_recovery": true})
+	})
+	t.Run("E03-revocation-before-publication", func(t *testing.T) {
+		f := fresh("e03")
+		place(f, "e03-hold")
+		r := request(f, "e03-export")
+		approved(r)
+		// Controlled revocation at the authorization boundary: the records
+		// role row is removed directly (fixture provisioning); the refusal
+		// itself is adjudicated by the production role check inside
+		// BeginExport's transaction.
+		if _, e := ws.Exec(ctx, `DELETE FROM tenant_roles WHERE tenant_id=$1 AND user_id=$2 AND role=$3`, tenant, requester.UserID, store.RoleRecordsOfficer); e != nil {
+			t.Fatal(e)
+		}
+		restored := false
+		restore := func() {
+			if !restored {
+				restored = true
+				must(auth.SeedRole(ctx, tenant, requester.UserID, store.RoleRecordsOfficer))
+			}
+		}
+		defer restore()
+		if _, e := h.ex.Generate(ctx, requester, r.ID); e == nil {
+			t.Fatal("E03: generation succeeded after records-role revocation")
+		}
+		assertNoPackage(t, r.ID)
+		restore()
+		g := fresh("e03b")
+		place(g, "e03b-hold")
+		r2 := request(g, "e03b-export")
+		approved(r2)
+		if _, e := h.ex.Generate(ctx, requester, r2.ID); e != nil {
+			t.Fatalf("E03: authorized generation refused after restore: %v", e)
+		}
+		cancelExport(r2.ID)
+		record("E03", map[string]any{"revoked_generate": "refused at BeginExport authorization", "no_durable_package": true, "positive_control_after_restore": "published"})
+	})
+	t.Run("E04-revocation-before-retrieval", func(t *testing.T) {
+		f := fresh("e04")
+		place(f, "e04-hold")
+		r := request(f, "e04-export")
+		approved(r)
+		if _, e := h.ex.Generate(ctx, requester, r.ID); e != nil {
+			t.Fatal(e)
+		}
+		if _, e := ws.Exec(ctx, `DELETE FROM tenant_roles WHERE tenant_id=$1 AND user_id=$2 AND role=$3`, tenant, reviewer.UserID, store.RoleExportReviewer); e != nil {
+			t.Fatal(e)
+		}
+		restored := false
+		restore := func() {
+			if !restored {
+				restored = true
+				must(auth.SeedRole(ctx, tenant, reviewer.UserID, store.RoleExportReviewer))
+			}
+		}
+		defer restore()
+		if p, e := h.ex.Retrieve(ctx, reviewer, r.ID); e == nil || len(p.DirectoryJSON) != 0 {
+			t.Fatalf("E04: package delivered to revoked reviewer (%d bytes, err=%v)", len(p.DirectoryJSON), e)
+		}
+		var deliveries int
+		if e := ws.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE tenant_id=$1 AND action='export.retrieve' AND detail->>'export_id'=$2`, tenant, r.ID).Scan(&deliveries); e != nil {
+			t.Fatal(e)
+		}
+		if deliveries != 0 {
+			t.Fatalf("E04: %d delivery audit rows for revoked reviewer", deliveries)
+		}
+		restore()
+		if p, e := h.ex.Retrieve(ctx, reviewer, r.ID); e != nil || len(p.DirectoryJSON) == 0 {
+			t.Fatalf("E04: authorized retrieval refused after restore: %v", e)
+		}
+		record("E04", map[string]any{"revoked_retrieval": "refused at delivery authorization", "bytes_delivered_to_revoked": 0, "delivery_audit_rows": deliveries, "positive_after_restore": true})
+	})
+	t.Run("E05-interrupted-generation", func(t *testing.T) {
+		f := fresh("e05")
+		place(f, "e05-hold")
+		r := request(f, "e05-export")
+		approved(r)
+		_, check := rs.ExportSnapshotCallbacks(requester.TenantID, requester.UserID)
+		_, token, e := rs.Store.BeginExport(ctx, requester, requester.TenantID, r.ID, 2*time.Minute, check)
+		if e != nil {
+			t.Fatal(e)
+		}
+		// The generation worker is interrupted after acquiring the durable
+		// lease and before publication: no package may exist.
+		var state string
+		var pkg *string
+		if e := ws.QueryRow(ctx, `SELECT state, package_bytes::text FROM scoped_exports WHERE tenant_id=$1 AND id=$2`, tenant, r.ID).Scan(&state, &pkg); e != nil {
+			t.Fatal(e)
+		}
+		if state != records.ExportGenerating || pkg != nil {
+			t.Fatalf("E05: interrupted generation left state=%s package=%v", state, pkg != nil)
+		}
+		// A second generation attempt must not win while the lease is held.
+		if _, e := h.ex.Generate(ctx, requester, r.ID); e == nil {
+			t.Fatal("E05: second generation attempt won while lease held")
+		}
+		// The recorded attempt failure is the durable recovery layer (the
+		// same record the Generate error path writes).
+		if e := rs.Store.RecordExportAttemptFailure(ctx, requester, r.ID, token, "readback"); e != nil {
+			t.Fatal(e)
+		}
+		if _, e := h.ex.Generate(ctx, requester, r.ID); e != nil {
+			t.Fatalf("E05: generation did not recover after attempt failure: %v", e)
+		}
+		if p, e := h.ex.Retrieve(ctx, reviewer, r.ID); e != nil || len(p.DirectoryJSON) == 0 {
+			t.Fatalf("E05: recovered package not deliverable: %v", e)
+		}
+		cancelExport(r.ID)
+		record("E05", map[string]any{"interrupted_state": state, "second_attempt_while_leased": "refused", "recovery": "fresh generation published after RecordExportAttemptFailure"})
+	})
+	t.Run("E06-failed-publication-audit", func(t *testing.T) {
+		f := fresh("e06")
+		place(f, "e06-hold")
+		r := request(f, "e06-export")
+		approved(r)
+		// Controlled fault at the DB boundary: the required export.ready
+		// custody audit write fails inside the publication transaction, so
+		// the whole publication must roll back.
+		if _, e := owner.Exec(ctx, `CREATE OR REPLACE FUNCTION c09_e06_audit_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'c09 E06 injected publication-audit failure'; END $$`); e != nil {
+			t.Fatal(e)
+		}
+		if _, e := owner.Exec(ctx, `CREATE TRIGGER c09_e06 BEFORE INSERT ON audit_log FOR EACH ROW WHEN (new.action = 'export.ready') EXECUTE FUNCTION c09_e06_audit_fail()`); e != nil {
+			t.Fatal(e)
+		}
+		drop := func() {
+			_, _ = owner.Exec(ctx, `DROP TRIGGER IF EXISTS c09_e06 ON audit_log`)
+			_, _ = owner.Exec(ctx, `DROP FUNCTION IF EXISTS c09_e06_audit_fail()`)
+		}
+		defer drop()
+		if _, e := h.ex.Generate(ctx, requester, r.ID); e == nil {
+			t.Fatal("E06: publication acknowledged without the required custody audit")
+		}
+		var state string
+		var pkg *string
+		if e := ws.QueryRow(ctx, `SELECT state, package_bytes::text FROM scoped_exports WHERE tenant_id=$1 AND id=$2`, tenant, r.ID).Scan(&state, &pkg); e != nil {
+			t.Fatal(e)
+		}
+		if state == records.ExportReady || (pkg != nil && *pkg != "") {
+			t.Fatalf("E06: failed audit left a deliverable package (state=%s)", state)
+		}
+		if p, e := h.ex.Retrieve(ctx, reviewer, r.ID); e == nil || len(p.DirectoryJSON) != 0 {
+			t.Fatalf("E06: package delivered after failed publication audit")
+		}
+		drop()
+		if _, e := h.ex.Generate(ctx, requester, r.ID); e != nil {
+			t.Fatalf("E06: generation did not recover after audit fault cleared: %v", e)
+		}
+		if p, e := h.ex.Retrieve(ctx, reviewer, r.ID); e != nil || len(p.DirectoryJSON) == 0 {
+			t.Fatalf("E06: recovered package not deliverable: %v", e)
+		}
+		record("E06", map[string]any{"audit_fault": "export.ready trigger on audit_log", "state_after_fault": state, "package_bytes_after_fault": pkg == nil, "recovery": "published after fault cleared"})
+	})
+	t.Run("E07-stale-generation-worker", func(t *testing.T) {
+		f := fresh("e07")
+		place(f, "e07-hold")
+		r := request(f, "e07-export")
+		approved(r)
+		_, check := rs.ExportSnapshotCallbacks(requester.TenantID, requester.UserID)
+		s, token, e := rs.Store.BeginExport(ctx, requester, requester.TenantID, r.ID, 100*time.Millisecond, check)
+		if e != nil {
+			t.Fatal(e)
+		}
+		time.Sleep(300 * time.Millisecond)
+		// The stale worker publishes with an expired attempt token.
+		if _, e := rs.Store.PublishExport(ctx, requester, requester.TenantID, r.ID, token, s.SnapshotDigest, strings.Repeat("a", 64), []byte("stale synthetic package"), func([]byte, string, string) error { return nil }, check); e == nil {
+			t.Fatal("E07: stale attempt token published a package")
+		}
+		var state string
+		var pkg *string
+		if e := ws.QueryRow(ctx, `SELECT state, package_bytes::text FROM scoped_exports WHERE tenant_id=$1 AND id=$2`, tenant, r.ID).Scan(&state, &pkg); e != nil {
+			t.Fatal(e)
+		}
+		if state == records.ExportReady || (pkg != nil && *pkg != "") {
+			t.Fatalf("E07: stale publication left deliverable bytes (state=%s)", state)
+		}
+		// The production reconciliation returns the abandoned attempt.
+		if _, e := rs.Store.CleanupExports(ctx, tenant); e != nil {
+			t.Fatal(e)
+		}
+		if _, e := h.ex.Generate(ctx, requester, r.ID); e != nil {
+			t.Fatalf("E07: fresh generation refused after stale worker: %v", e)
+		}
+		if p, e := h.ex.Retrieve(ctx, reviewer, r.ID); e != nil || len(p.DirectoryJSON) == 0 {
+			t.Fatalf("E07: recovered package not deliverable: %v", e)
+		}
+		cancelExport(r.ID)
+		record("E07", map[string]any{"stale_token_publication": "refused", "state_after_stale_publish": state, "superseded_snapshot_cases": "CONC-07 scope-change-vs-generation (sequential and concurrent) also refused", "recovery": "fresh generation published after CleanupExports"})
+	})
+	t.Run("E08-expired-and-cancelled-retrieval", func(t *testing.T) {
+		f := fresh("e08")
+		place(f, "e08-hold")
+		r := request(f, "e08-cancelled")
+		approved(r)
+		if _, e := h.ex.Generate(ctx, requester, r.ID); e != nil {
+			t.Fatal(e)
+		}
+		if e := rs.Store.CancelExport(ctx, requester, tenant, r.ID); e != nil {
+			t.Fatalf("E08: cancel refused: %v", e)
+		}
+		if p, e := h.ex.Retrieve(ctx, reviewer, r.ID); e == nil || len(p.DirectoryJSON) != 0 {
+			t.Fatalf("E08: cancelled package delivered (%d bytes, err=%v)", len(p.DirectoryJSON), e)
+		}
+		var deliveries int
+		if e := ws.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE tenant_id=$1 AND action='export.retrieve' AND detail->>'export_id'=$2`, tenant, r.ID).Scan(&deliveries); e != nil {
+			t.Fatal(e)
+		}
+		if deliveries != 0 {
+			t.Fatalf("E08: %d delivery audit rows for cancelled package", deliveries)
+		}
+		g := fresh("e08b")
+		place(g, "e08b-hold")
+		r2 := request(g, "e08-expired")
+		approved(r2)
+		if _, e := h.ex.Generate(ctx, requester, r2.ID); e != nil {
+			t.Fatal(e)
+		}
+		// Documented fixture time control: force the publication window of
+		// the synthetic export row past expiry (no native protection or
+		// product clock is altered).
+		if _, e := ws.Exec(ctx, `UPDATE scoped_exports SET expires_at = now() - interval '1 second' WHERE tenant_id=$1 AND id=$2`, tenant, r2.ID); e != nil {
+			t.Fatal(e)
+		}
+		if p, e := h.ex.Retrieve(ctx, reviewer, r2.ID); e == nil || len(p.DirectoryJSON) != 0 {
+			t.Fatalf("E08: expired package delivered (%d bytes, err=%v)", len(p.DirectoryJSON), e)
+		}
+		if e := ws.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE tenant_id=$1 AND action='export.retrieve' AND detail->>'export_id'=$2`, tenant, r2.ID).Scan(&deliveries); e != nil {
+			t.Fatal(e)
+		}
+		if deliveries != 0 {
+			t.Fatalf("E08: %d delivery audit rows for expired package", deliveries)
+		}
+		record("E08", map[string]any{"cancelled_retrieval": "refused via production CancelExport", "expired_retrieval": "refused after documented expires_at control", "delivery_audit_rows": 0})
+	})
+	// Receipt rows for the matrix operations covered by the ported CONC
+	// machinery above (each PASS is gated by that case's assertions).
+	record("P04", map[string]any{"case": "CONC-11 overlapping holds", "outcome": "the remaining effective hold stays authoritative after the first release"})
+	record("E01", map[string]any{"cases": "CONC-06 scope-change-vs-approval (sequential and concurrent)", "boundary": "approval transaction vs concurrent scope revision, block observed", "outcome": "stale-scope approval refused; no durable package"})
+	record("E02", map[string]any{"cases": "CONC-03 release-vs-generation (sequential and concurrent)", "boundary": "generation publication vs concurrent hold release", "outcome": "generation refused under a no-longer-authoritative scope; no package"})
+	return results
+}

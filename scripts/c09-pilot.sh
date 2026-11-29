@@ -84,7 +84,7 @@ if [[ $mode == c08 ]]; then
   exit 0
 fi
 fixture_dir="$root/results/run/c09-$runshort"
-for f in c09-transport.json c09-anchor.txt c09-workflow.json c09-hold-release.json c09-replacement.json c09-replacement-anchor.txt c08-history-transport.json c08-history-export.json; do
+for f in c09-transport.json c09-anchor.txt c09-workflow.json c09-hold-release.json c09-replacement.json c09-replacement-anchor.txt c08-history-transport.json c08-history-export.json c09-faults.json c09-races.json c09-disposal.json; do
   [[ -s "$fixture_dir/$f" ]] || { printf 'missing required output: %s\n' "$f" >&2; exit 2; }
   cp -- "$fixture_dir/$f" "$out/$f"
 done
@@ -99,8 +99,14 @@ C09_GO="$go" "$repo/scripts/c09-offline.sh" "$out/c09-transport.json" "$out/c09-
  --replacement "$out/c09-replacement.json" "$out/c09-replacement-anchor.txt" \
  --historical "$out/c08-history-transport.json" "$out/c09-historical-anchor.txt"
 offline_rc=$?
+matrix_rc=0
+python3 "$repo/scripts/c09-matrix-status.py" "$out" >"$out/matrix-status.txt" 2>"$out/matrix-status.err" || matrix_rc=$?
 set -e
-printf 'offline_exit=%s\nfull_matrix=INCOMPLETE\nqualification=NOT_QUALIFIED\n' "$offline_rc" >"$out/full-scope-status.txt"
-if [[ "$offline_rc" != 0 ]]; then exit "$offline_rc"; fi
-echo 'C09 frozen matrix is incomplete; subset execution is not a qualification pass' >&2
-exit 2
+if [[ "$offline_rc" != 0 || "$matrix_rc" != 0 ]]; then
+  printf 'offline_exit=%s\nmatrix_exit=%s\nfull_matrix=INCOMPLETE\nqualification=NOT_QUALIFIED\n' "$offline_rc" "$matrix_rc" >"$out/full-scope-status.txt"
+  [[ "$offline_rc" != 0 ]] && exit "$offline_rc"
+  exit 2
+fi
+printf 'offline_exit=0\nmatrix_exit=0\nfull_matrix=COMPLETE\nqualification=QUALIFIED\n' >"$out/full-scope-status.txt"
+echo 'C09 integrated matrix receipts complete for this run; independent reproduction, review and publication records remain separate acceptance gates.' >&2
+exit 0

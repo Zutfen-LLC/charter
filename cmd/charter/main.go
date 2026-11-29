@@ -185,7 +185,7 @@ func serveWithSharePoint(ctx context.Context, cfg config.Config, connector *shar
 	return serveWithComposition(ctx, cfg, connector, false, nil)
 }
 
-func serveWithComposition(ctx context.Context, cfg config.Config, connector *sharepoint.Connector, c09Pilot bool, observe func()) error {
+func serveWithComposition(ctx context.Context, cfg config.Config, connector *sharepoint.Connector, c09Pilot bool, observe func(), witness ...func(routing.ProviderWitness)) error {
 	if connector != nil && cfg.EvidenceBackend == config.EvidenceBackendRetentionS3 && !connector.Synthetic() {
 		return errors.New("retained synthetic profile does not admit external source transports")
 	}
@@ -261,7 +261,11 @@ func serveWithComposition(ctx context.Context, cfg config.Config, connector *sha
 		if c09Pilot {
 			observeSynthetic = observe
 		}
-		rec.Governance = routing.Governance(modelCfg, ledger, retained, observeSynthetic)
+		if c09Pilot && len(witness) > 0 && witness[0] != nil {
+			rec.Governance = routing.GovernanceWithWitness(modelCfg, ledger, retained, observeSynthetic, witness[0])
+		} else {
+			rec.Governance = routing.Governance(modelCfg, ledger, retained, observeSynthetic)
+		}
 		rec.Accounting = ledger.ReconcileBudget
 		depsReady = append(depsReady, deps.Budget)
 	}
