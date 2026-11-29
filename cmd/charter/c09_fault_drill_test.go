@@ -300,11 +300,11 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		}, gate)
 		var membershipRows, turnRows int
 		membershipErr := owner.QueryRow(ctx, `SELECT count(*) FROM project_members WHERE project_id=$1 AND user_id=$2`, project, custodian.UserID).Scan(&membershipRows)
-		turnErr := owner.QueryRow(ctx, `SELECT count(*) FROM evidence_turns WHERE tenant_id=$1 AND project_id=$2 AND custodian_id=$3 AND idempotency_key=$4`, tenant, project, custodian.UserID, q.IdempotencyKey).Scan(&turnRows)
+		turnErr := evPool.QueryRow(ctx, `SELECT count(*) FROM evidence_turns WHERE tenant_id=$1 AND project_id=$2 AND custodian_id=$3 AND idempotency_key=$4`, tenant, project, custodian.UserID, q.IdempotencyKey).Scan(&turnRows)
 		var turnID string
 		var turnLookupErr error
 		if turnRows == 1 {
-			turnLookupErr = owner.QueryRow(ctx, `SELECT turn_id::text FROM evidence_turns WHERE tenant_id=$1 AND project_id=$2 AND custodian_id=$3 AND idempotency_key=$4`, tenant, project, custodian.UserID, q.IdempotencyKey).Scan(&turnID)
+			turnLookupErr = evPool.QueryRow(ctx, `SELECT turn_id::text FROM evidence_turns WHERE tenant_id=$1 AND project_id=$2 AND custodian_id=$3 AND idempotency_key=$4`, tenant, project, custodian.UserID, q.IdempotencyKey).Scan(&turnID)
 		} else {
 			turnLookupErr = evidence.ErrNotFound
 		}
@@ -351,7 +351,7 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		_, replayErr := replayTurn(r, q, &calls)
 		interrupted := interruptedOf(replayErr)
 		var turnID string
-		turnLookupErr := owner.QueryRow(ctx, `SELECT turn_id::text FROM evidence_turns WHERE tenant_id=$1 AND idempotency_key=$2`, tenant, q.IdempotencyKey).Scan(&turnID)
+		turnLookupErr := evPool.QueryRow(ctx, `SELECT turn_id::text FROM evidence_turns WHERE tenant_id=$1 AND idempotency_key=$2`, tenant, q.IdempotencyKey).Scan(&turnID)
 		var events []evidence.Event
 		var chainErr error
 		var refs []evidence.VersionRef
@@ -459,7 +459,7 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		}, func(context.Context) error { return nil })
 		var chainErr error
 		var turnID string
-		turnLookupErr := owner.QueryRow(ctx, `SELECT turn_id::text FROM evidence_turns WHERE tenant_id=$1 AND idempotency_key=$2`, tenant, q.IdempotencyKey).Scan(&turnID)
+		turnLookupErr := evPool.QueryRow(ctx, `SELECT turn_id::text FROM evidence_turns WHERE tenant_id=$1 AND idempotency_key=$2`, tenant, q.IdempotencyKey).Scan(&turnID)
 		if turnLookupErr == nil && turnID != "" {
 			_, chainErr = retained.Load(ctx, tenant, turnID)
 		} else if errors.Is(turnLookupErr, pgx.ErrNoRows) {
@@ -468,9 +468,9 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 			chainErr = turnLookupErr
 		}
 		turnRows := 0
-		turnCountErr := owner.QueryRow(ctx, `SELECT count(*) FROM evidence_turns WHERE tenant_id=$1 AND project_id=$2 AND custodian_id=$3 AND idempotency_key=$4`, tenant, project, custodian.UserID, q.IdempotencyKey).Scan(&turnRows)
+		turnCountErr := evPool.QueryRow(ctx, `SELECT count(*) FROM evidence_turns WHERE tenant_id=$1 AND project_id=$2 AND custodian_id=$3 AND idempotency_key=$4`, tenant, project, custodian.UserID, q.IdempotencyKey).Scan(&turnRows)
 		var eventRows int
-		eventCountErr := owner.QueryRow(ctx, `SELECT count(*) FROM evidence_events WHERE tenant_id=$1 AND turn_id=$2`, tenant, turnID).Scan(&eventRows)
+		eventCountErr := evPool.QueryRow(ctx, `SELECT count(*) FROM evidence_events e JOIN evidence_turns t ON t.tenant_id=e.tenant_id AND t.turn_id=e.turn_id WHERE t.tenant_id=$1 AND t.project_id=$2 AND t.custodian_id=$3 AND t.idempotency_key=$4`, tenant, project, custodian.UserID, q.IdempotencyKey).Scan(&eventRows)
 		absent := errors.Is(chainErr, evidence.ErrNotFound)
 		noTurn := turnCountErr == nil && turnRows == 0 && errors.Is(turnLookupErr, pgx.ErrNoRows)
 		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 0 && absent && noTurn && eventCountErr == nil && eventRows == 0
@@ -500,7 +500,7 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		_, replayErr := replayTurn(r, q, &calls)
 		interrupted := interruptedOf(replayErr)
 		var turnID string
-		turnLookupErr := owner.QueryRow(ctx, `SELECT turn_id::text FROM evidence_turns WHERE tenant_id=$1 AND idempotency_key=$2`, tenant, q.IdempotencyKey).Scan(&turnID)
+		turnLookupErr := evPool.QueryRow(ctx, `SELECT turn_id::text FROM evidence_turns WHERE tenant_id=$1 AND idempotency_key=$2`, tenant, q.IdempotencyKey).Scan(&turnID)
 		var events []evidence.Event
 		var chainErr error
 		if turnLookupErr == nil && turnID != "" {
@@ -515,7 +515,7 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 			terminal, _ = events[len(events)-1]["type"].(string)
 		}
 		var turnRows int
-		turnCountErr := owner.QueryRow(ctx, `SELECT count(*) FROM evidence_turns WHERE tenant_id=$1 AND project_id=$2 AND custodian_id=$3 AND idempotency_key=$4`, tenant, project, custodian.UserID, q.IdempotencyKey).Scan(&turnRows)
+		turnCountErr := evPool.QueryRow(ctx, `SELECT count(*) FROM evidence_turns WHERE tenant_id=$1 AND project_id=$2 AND custodian_id=$3 AND idempotency_key=$4`, tenant, project, custodian.UserID, q.IdempotencyKey).Scan(&turnRows)
 		readbackOK := chainErr == nil && terminal == evidence.TypeTurnInterrupted && turnLookupErr == nil && turnCountErr == nil && turnRows == 1
 		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 1 && interrupted != nil && readbackOK
 		if ok {
