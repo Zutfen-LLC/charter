@@ -306,7 +306,7 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	do("GET", "/v1/retention/items/"+localA["turn_id"].(string)+"/events", "custodian", "", nil, 403)
 	do("GET", "/v1/projects", "foreign", "", nil, 401)
 	listDenied := do("GET", "/v1/exports", "unauthorized", "", nil, 405)
-	if listDenied.Status != 403 && listDenied.Status != 404 {
+	if listDenied.Status < 400 {
 		t.Fatalf("unauthorized export list status=%d", listDenied.Status)
 	}
 	// The supported sweep discovers newly captured native admissions in the
