@@ -982,7 +982,10 @@ CREATE TRIGGER c09_reservation_fault BEFORE INSERT ON evidence_budget_reservatio
 			calls.Add(1)
 			return evidence.ModelOutcome{}, errors.New("c09 P06 replay dispatched")
 		}, func(context.Context) error { return nil })
-		readbackIsFault := errors.Is(replayErr, readFault) && strings.Contains(replayErr.Error(), "replay")
+		// A repeated key re-reads the stored admission (slot and event data)
+		// before answering from the log; that readback must fail on the
+		// injected fault and never be classified as absence.
+		readbackIsFault := errors.Is(replayErr, readFault) && !errors.Is(replayErr, evidence.ErrNotFound) && !errors.Is(replayErr, s3transport.ErrObjectAbsent)
 		verifyErr := retained.VerifyRetainedTurn(ctx, tenant, res.TurnID, seedEvents)
 		var faultedErr error
 		var eventRef *evidence.VersionRef
