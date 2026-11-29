@@ -27,6 +27,12 @@ Gate readbacks run before last-mile authorization, cancellation and ownership ch
 
 The database owner installs the database-level binding to this profile and deployment. The [signed coordination authority](retention-qualification.md#coordination-authority-and-replacement) additionally pins the live primary cluster, database OID, and separately provisioned TLS key to the retained authority version before recovery. Database replacement requires a new namespace, not in-place rebinding. A legacy database with evidence already present cannot be relabeled by startup. The profile has no mutable authoritative PostgreSQL index to rebuild: a fresh read-only instance supplied with the trusted public key, deployment namespace and qualified storage can reconstruct from commit/version inventory without opening PostgreSQL. Workspace authorization remains a separate dependency for live delivery.
 
-## No holds or purge
+## Startup recovery
 
-A current COMPLIANCE period can be extended, never shortened. An extension does not model a Charter hold. Multiple future holds are independent claims, and purge still needs the reviewed hold-epoch interlock. Expiry does not authorize deletion; no lifecycle, purge, or storage administration is exposed by Charter.
+Under the paired writer fence, startup accounts for the retained commitment inventory and independently known records identities before terminalizing any open turn. An intact open turn with active protection can be recovered without redispatch, including when admission happened before budget reservation. Intact terminal history is not rewritten. Recovery verifies bytes and exact-version metadata even when protection has expired; only fully verified terminal history is treated as expired without blocking startup. An expired open turn remains unresolved and blocks readiness.
+
+Only a committed records plan for the same turn and exact versions explains partial or full disposition. The scan does not authorize or perform deletion, change disposition rows, or turn shared bytes into access authority. Missing unplanned material, ambiguous commitments, failed integrity checks and unavailable storage or records inventory block readiness with identity-only diagnostics. Outstanding budget work still requires the ordinary verified settlement path; expiry or disposition cannot justify clearing a reservation. A complete loss with no surviving commitment, catalog identity or outstanding reservation cannot be inferred from an empty trusted inventory; standalone staged data is not an admission record.
+
+## Holds and purge authority
+
+A current COMPLIANCE period can be extended, never shortened. An extension does not model a Charter hold. The [records lifecycle](hold-retention-lifecycle.md) owns holds, disposal plans, and the hold-epoch interlock. Expiry alone does not authorize deletion; the evidence recorder has no purge or storage-administration authority.
