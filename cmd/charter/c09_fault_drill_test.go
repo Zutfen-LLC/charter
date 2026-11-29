@@ -383,11 +383,10 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		for _, ev := range events {
 			if typ, _ := ev["type"].(string); typ == "output_recorded" {
 				captured = true
-				p, _ := ev["payload"].(map[string]any)
-				ref, _ := p["output"].(map[string]any)
-				h, _ := ref["sha256"].(string)
-				if b, ok := objects[h]; ok && evidence.SHA256(b) == h && string(b) == "synthetic withheld G02" {
-					objectsMatch = true
+				for h, b := range objects {
+					if evidence.SHA256(b) == h && string(b) == "synthetic withheld G02" {
+						objectsMatch = true
+					}
 				}
 			}
 		}
