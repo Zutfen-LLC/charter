@@ -31,12 +31,19 @@ mkdir -p -m 700 "$scratch"
 stage=$(mktemp -d "$scratch/c09-offline.XXXXXXXX")
 name="charter-c09-offline-$(basename "$stage" | cut -d. -f2)"
 mkdir -m 700 "$out"
-cleanup(){ docker rm -f "$name" >/dev/null 2>&1 || true; rm -rf -- "$stage"; }
+srcdir=''
+cleanup(){ docker rm -f "$name" >/dev/null 2>&1 || true; rm -rf -- "$stage"; if [[ -n $srcdir ]]; then rm -rf -- "$srcdir"; fi; return 0; }
 trap cleanup EXIT
 go_bin=${C09_GO:-go}
 export GOTOOLCHAIN=local CGO_ENABLED=0 GOPROXY=off GOSUMDB=off
-(cd "$repo" && "$go_bin" build -o "$stage/unpack" ./cmd/charter-export-unpack && "$go_bin" build -o "$stage/verify" ./cmd/charter-verify)
-cp "$(dirname "${BASH_SOURCE[0]}")/c09-offline-cases.py" "$stage/cases.py"
+# Build the verifier binaries and stage the case script from an immutable
+# archive of the exact candidate commit, never the mutable checkout, so the
+# recorded source snapshot is the actual build input (the same discipline as
+# the native pilot's payload).
+srcdir=$(mktemp -d "$scratch/c09-offline-src.XXXXXXXX")
+git -C "$repo" archive "$actual" | tar -x -C "$srcdir"
+(cd "$srcdir" && "$go_bin" build -o "$stage/unpack" ./cmd/charter-export-unpack && "$go_bin" build -o "$stage/verify" ./cmd/charter-verify)
+cp "$srcdir/scripts/c09-offline-cases.py" "$stage/cases.py"
 for d in "$stage" "$out"; do
   cp -- "$unsafe_manifest" "$d/unsafe-manifest.json"; cp -- "$unsafe_anchor" "$d/unsafe-anchor.txt"
   cp -- "$transport" "$d/transport.json"; cp -- "$anchor" "$d/anchor.txt"
