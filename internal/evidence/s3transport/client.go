@@ -63,6 +63,11 @@ var ErrObjectProtected = &Error{"object protected"}
 // version is a successful disposal readback, not a failure.
 var ErrObjectAbsent = &Error{"not found"}
 
+// ErrReadIntegrity means an exact-version response did not satisfy the
+// readback contract. In particular, missing retention metadata after a
+// successful data read is not proof that the version has been deleted.
+var ErrReadIntegrity = &Error{"invalid exact-version readback"}
+
 func New(c Config) (*Client, error) {
 	u, err := url.Parse(c.Endpoint)
 	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") || u.RawPath != "" {
@@ -173,7 +178,15 @@ func (c *Client) Read(ctx context.Context, key, versionID string) (Version, erro
 	}
 	o, e := c.api.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(c.bucket), Key: aws.String(key), VersionId: aws.String(versionID)})
 	if e != nil {
-		return Version{}, clean(e)
+		ce := clean(e)
+		if errors.Is(ce, ErrObjectAbsent) {
+			// A missing bucket or an unclassified 404 does not establish
+			// the exact version's absence inside the bound bucket.
+			if code, _ := apiErrorCode(e); code != "NoSuchKey" && code != "NoSuchVersion" {
+				return Version{}, &Error{"unverified absence"}
+			}
+		}
+		return Version{}, ce
 	}
 	defer o.Body.Close()
 	b, e := io.ReadAll(io.LimitReader(o.Body, maxObjectBytes+1))
@@ -181,17 +194,21 @@ func (c *Client) Read(ctx context.Context, key, versionID string) (Version, erro
 		return Version{}, &Error{"transport failure"}
 	}
 	if len(b) > maxObjectBytes {
-		return Version{}, &Error{"object too large"}
+		return Version{}, ErrReadIntegrity
 	}
 	if o.VersionId == nil || *o.VersionId != versionID {
-		return Version{}, &Error{"version mismatch"}
+		return Version{}, ErrReadIntegrity
 	}
 	r, e := c.api.GetObjectRetention(ctx, &s3.GetObjectRetentionInput{Bucket: aws.String(c.bucket), Key: aws.String(key), VersionId: aws.String(versionID)})
 	if e != nil {
-		return Version{}, clean(e)
+		ce := clean(e)
+		if errors.Is(ce, ErrObjectAbsent) {
+			return Version{}, ErrReadIntegrity
+		}
+		return Version{}, ce
 	}
 	if r.Retention == nil || r.Retention.Mode != types.ObjectLockRetentionModeCompliance || r.Retention.RetainUntilDate == nil {
-		return Version{}, &Error{"unsupported retention"}
+		return Version{}, ErrReadIntegrity
 	}
 	return Version{ID: versionID, Data: b, Mode: string(r.Retention.Mode), Until: *r.Retention.RetainUntilDate}, nil
 }
