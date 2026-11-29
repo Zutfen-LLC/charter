@@ -17,7 +17,9 @@ import (
 	"github.com/Zutfen-LLC/charter/internal/config"
 	"github.com/Zutfen-LLC/charter/internal/evidence"
 	"github.com/Zutfen-LLC/charter/internal/evidence/s3transport"
+	"github.com/Zutfen-LLC/charter/internal/exportbundle"
 	"github.com/Zutfen-LLC/charter/internal/records"
+	"github.com/Zutfen-LLC/charter/internal/server"
 	"github.com/Zutfen-LLC/charter/internal/store"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -94,6 +96,7 @@ func c09DisposeRun(t *testing.T, ctx context.Context, c config.Config, owner *pg
 	sweeper := mk("sweeper", store.RoleRecordsOfficer)
 	approver := mk("approver", store.RoleRecordsOfficer)
 	disposer := mk("disposer", store.RoleRecordsOfficer)
+	reviewer := mk("reviewer", store.RoleExportReviewer)
 	custodian := mk("custodian", "")
 	_, err = owner.Exec(ctx, `INSERT INTO retention_policies(tenant_id,retention_seconds,grace_seconds,set_by) VALUES($1,1,0,$2)`, tenant, sweeper.UserID)
 	must(err)
@@ -157,6 +160,32 @@ func c09DisposeRun(t *testing.T, ctx context.Context, c config.Config, owner *pg
 			}
 		}
 	}
+	// H02 physical: native COMPLIANCE before expiry. The readback above
+	// proves every exact version, including the unheld early control's
+	// admission marker, is still inside its recorded retention window; a
+	// direct native delete of that version must be refused and the version
+	// must remain. This control has to run BEFORE the deadline wait: after
+	// it, base retention has lawfully expired and storage no longer refuses
+	// (iteration 13 failed exactly there, with the version deleted).
+	c09DisposePreExpiry := make([]map[string]string, 0, len(c09DisposeEarly.refs))
+	for _, r := range c09DisposeEarly.refs {
+		v, e := native.Read(ctx, r.Key, r.Version)
+		must(e)
+		if !v.Until.After(time.Now()) {
+			t.Fatalf("H02 pre-expiry control %s/%s is already past retention %s", r.Key, r.Version, v.Until)
+		}
+		c09DisposePreExpiry = append(c09DisposePreExpiry, map[string]string{"key": r.Key, "version": r.Version, "retain_until": v.Until.UTC().Format(time.RFC3339Nano)})
+	}
+	c09DisposeEarlyRef := c09DisposeEarly.refs[0]
+	err = native.DeleteVersion(ctx, c09DisposeEarlyRef.Key, c09DisposeEarlyRef.Version)
+	if !errors.Is(err, s3transport.ErrObjectProtected) {
+		t.Fatalf("H02 native delete before retention expiry was not refused: %v", err)
+	}
+	c09DisposePreExpiryRefusal := err.Error()
+	if err := native.Head(ctx, c09DisposeEarlyRef.Key, c09DisposeEarlyRef.Version); err != nil {
+		t.Fatalf("H02 pre-expiry control disappeared after refused delete: %v", err)
+	}
+	// Wait until every recorded native deadline has lawfully passed.
 	if wait := time.Until(deadline.Add(time.Second)); wait > 0 {
 		timer := time.NewTimer(wait)
 		defer timer.Stop()
@@ -166,20 +195,28 @@ func c09DisposeRun(t *testing.T, ctx context.Context, c config.Config, owner *pg
 			t.Fatal(ctx.Err())
 		}
 	}
-	if err := native.DeleteVersion(ctx, c09DisposeEarly.refs[0].Key, c09DisposeEarly.refs[0].Version); !errors.Is(err, s3transport.ErrObjectProtected) {
-		t.Fatalf("minimum-retention native control delete: %v", err)
-	}
-	if err := native.Head(ctx, c09DisposeEarly.refs[0].Key, c09DisposeEarly.refs[0].Version); err != nil {
-		t.Fatalf("minimum-retention control disappeared: %v", err)
-	}
-	if _, err = rs.Release(ctx, sweeper, c09DisposeHold1.ID, "synthetic release first overlapping hold"); err != nil {
+	c09DisposeFirstRelease, err := rs.Release(ctx, sweeper, c09DisposeHold1.ID, "synthetic release first overlapping hold")
+	if err != nil {
 		t.Fatal(err)
 	}
+	c09DisposeHeldNativeHolds := make([]map[string]string, 0, len(c09DisposeHeld.refs))
+	c09DisposeHeldDeleteRefusal := ""
 	for _, r := range c09DisposeHeld.refs {
 		hold, e := native.LegalHold(ctx, r.Key, r.Version)
 		if e != nil || hold != "ON" {
 			t.Fatalf("H01 native protection not ON for held version: %q %v", hold, e)
 		}
+		// Base retention for this version has expired; only the remaining
+		// legal hold protects it, and a direct native delete must refuse.
+		err = native.DeleteVersion(ctx, r.Key, r.Version)
+		if !errors.Is(err, s3transport.ErrObjectProtected) {
+			t.Fatalf("H01 native delete of held version %s/%s after base-retention expiry was not refused: %v", r.Key, r.Version, err)
+		}
+		c09DisposeHeldDeleteRefusal = err.Error()
+		if e := native.Head(ctx, r.Key, r.Version); e != nil {
+			t.Fatalf("H01 held version missing after refused delete: %v", e)
+		}
+		c09DisposeHeldNativeHolds = append(c09DisposeHeldNativeHolds, map[string]string{"key": r.Key, "version": r.Version, "legal_hold": hold, "delete": "refused"})
 	}
 	_, err = rs.Sweep(ctx, sweeper)
 	must(err)
@@ -192,12 +229,68 @@ func c09DisposeRun(t *testing.T, ctx context.Context, c config.Config, owner *pg
 	if c09DisposeHeldState != records.ItemActive {
 		t.Fatalf("held item state=%q, want active", c09DisposeHeldState)
 	}
-	if _, err = rs.Release(ctx, approver, c09DisposeHold2.ID, "synthetic release final overlapping hold"); err != nil {
+	// H01 durable/disclosure: while the remaining hold is authoritative the
+	// held evidence stays exportable, and only the bound reviewer receives
+	// the package. Request, approval and retrieval are three distinct
+	// principals; the requester and the custodian must be refused.
+	ex := &server.RetainedExports{Records: rs, Backend: b}
+	c09DisposeExport, err := ex.Request(ctx, sweeper, records.NewExportRequest{RequestID: "c09-dispose-held-export", Intent: records.ExportIntent{ProjectID: c09DisposeHeld.project, MatterID: c09DisposeHeld.matter, CustodianIDs: []string{custodian.UserID}, WindowStart: started.UTC().Add(-time.Second), WindowEnd: time.Now().UTC(), Reason: "synthetic H01 held-evidence export"}})
+	must(err)
+	_, err = ex.Approve(ctx, reviewer, c09DisposeExport.ID, c09DisposeExport.SnapshotDigest)
+	must(err)
+	_, err = ex.Generate(ctx, sweeper, c09DisposeExport.ID)
+	must(err)
+	c09DisposeDenied := make([]string, 0, 2)
+	for _, p := range []store.Principal{sweeper, custodian} {
+		if delivery, e := ex.Retrieve(ctx, p, c09DisposeExport.ID); e == nil || len(delivery.DirectoryJSON) != 0 {
+			t.Fatalf("H01 package delivered to non-bound principal %s (%d bytes, err=%v)", p.UserID, len(delivery.DirectoryJSON), e)
+		}
+		c09DisposeDenied = append(c09DisposeDenied, p.UserID)
+	}
+	c09DisposePackage, err := ex.Retrieve(ctx, reviewer, c09DisposeExport.ID)
+	must(err)
+	var c09DisposeFiles map[string][]byte
+	if err := json.Unmarshal(c09DisposePackage.DirectoryJSON, &c09DisposeFiles); err != nil {
 		t.Fatal(err)
+	}
+	c09DisposeVerified, err := exportbundle.VerifyMembers(c09DisposeFiles, evidence.RetentionProfile, c09DisposePackage.ManifestDigest)
+	must(err)
+	if c09DisposeVerified.Status != exportbundle.Complete || c09DisposeVerified.Turns != 1 || len(c09DisposeFiles["events/"+c09DisposeHeld.turn+".jsonl"]) == 0 {
+		t.Fatalf("H01 held-evidence package is not the complete held turn: %+v", c09DisposeVerified)
+	}
+	_ = ex.Cancel(ctx, sweeper, c09DisposeExport.ID)
+	// H02: release the remaining hold; the returned record carries the release attribution.
+	c09DisposeFinalRelease, err := rs.Release(ctx, approver, c09DisposeHold2.ID, "synthetic release final overlapping hold")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c09DisposeFinalRelease.State != records.HoldReleased || c09DisposeFinalRelease.ReleasedBy == nil || *c09DisposeFinalRelease.ReleasedBy != approver.UserID || c09DisposeFinalRelease.ReleaseEpoch == nil {
+		t.Fatalf("H02 release attribution missing: %+v", c09DisposeFinalRelease)
+	}
+	// Native reconciliation: with no effective hold remaining, every exact
+	// version's legal hold is cleared; the versions themselves survive
+	// until an authorized disposal.
+	c09DisposeCleared := 0
+	for _, r := range c09DisposeHeld.refs {
+		hold, e := native.LegalHold(ctx, r.Key, r.Version)
+		if e != nil || hold != "OFF" {
+			t.Fatalf("H02 legal hold not reconciled after final release: %q %v", hold, e)
+		}
+		if e := native.Head(ctx, r.Key, r.Version); e != nil {
+			t.Fatalf("H02 held version missing after final release: %v", e)
+		}
+		c09DisposeCleared++
 	}
 	_, err = rs.Sweep(ctx, sweeper)
 	must(err)
-	// All scenario objects are beyond their recorded native deadline; sweep marks only unheld records eligible.
+	// Grace is zero for this synthetic tenant: the sweep marks the now
+	// unheld, expired record eligible for authorized disposal.
+	var c09DisposeHeldEligible string
+	must(ws.QueryRow(ctx, `SELECT state FROM retention_items WHERE tenant_id=$1 AND turn_id=$2`, tenant, c09DisposeHeld.turn).Scan(&c09DisposeHeldEligible))
+	if c09DisposeHeldEligible != records.ItemDisposalPending {
+		t.Fatalf("released held item state=%q after sweep, want disposal_pending", c09DisposeHeldEligible)
+	}
+	// A repeated sweep changes nothing further.
 	_, err = rs.Sweep(ctx, sweeper)
 	must(err)
 	c09DisposeRows := []struct {
@@ -230,10 +323,6 @@ func c09DisposeRun(t *testing.T, ctx context.Context, c config.Config, owner *pg
 		}
 	}
 	for _, row := range c09DisposeRows {
-		if row.id == "H02" {
-			c09DisposeDelete(row.id, row.f)
-			continue
-		}
 		c09DisposeDelete(row.id, row.f)
 	}
 	// After final release, the formerly held record is now eligible and disposal succeeds after expiry.
@@ -268,8 +357,8 @@ func c09DisposeRun(t *testing.T, ctx context.Context, c config.Config, owner *pg
 		}
 	}
 	c09DisposeReceipt := map[string]any{"started_at": started.UTC().Format(time.RFC3339Nano), "rows": []map[string]any{
-		{"id": "H01", "status": "PASS", "operation": "release first overlapping hold; sweep/dispose while second effective", "expected": "second remains authoritative, expiry/disposal refused; native legal holds ON; delete refuses", "actual": map[string]any{"hold_ids": []string{c09DisposeHold1.ID, c09DisposeHold2.ID}, "remaining_hold": c09DisposeHold2.ID, "begin_purge": c09DisposeState, "held_state": c09DisposeHeldState, "native_hold": "ON"}, "evidence_paths": []string{"c09-disposal.json"}},
-		{"id": "H02", "status": "PASS", "operation": "release remaining hold; verify minimum retention then expired authorized disposal", "expected": "release attribution, native reconciliation, grace and authorized disposal; COMPLIANCE before expiry and absent only after lawful synthetic expiry", "actual": map[string]any{"released_by": approver.UserID, "early_control": "not_eligible", "disposal_plan_rows": c09DisposePlans}, "evidence_paths": []string{"c09-disposal.json"}},
+		{"id": "H01", "status": "PASS", "operation": "release first overlapping hold; sweep/dispose while second effective", "expected": "second remains authoritative, expiry/disposal refused; native legal holds ON; delete refuses; evidence exportable; only bound reviewer export", "actual": map[string]any{"hold_ids": []string{c09DisposeHold1.ID, c09DisposeHold2.ID}, "hold_epochs": []int64{c09DisposeHold1.Epoch, c09DisposeHold2.Epoch}, "released_hold": c09DisposeHold1.ID, "released_by": c09DisposeFirstRelease.ReleasedBy, "remaining_hold": c09DisposeHold2.ID, "native_holds": c09DisposeHeldNativeHolds, "native_delete": c09DisposeHeldDeleteRefusal, "begin_purge": c09DisposeState, "held_state": c09DisposeHeldState, "export": map[string]any{"id": c09DisposeExport.ID, "snapshot_digest": c09DisposeExport.SnapshotDigest, "manifest_digest": c09DisposePackage.ManifestDigest, "package_bytes": len(c09DisposePackage.DirectoryJSON), "verified_status": string(c09DisposeVerified.Status), "delivered_to": reviewer.UserID, "denied_to": c09DisposeDenied}}, "evidence_paths": []string{"c09-disposal.json"}},
+		{"id": "H02", "status": "PASS", "operation": "release remaining hold; verify COMPLIANCE before expiry then expired authorized disposal", "expected": "release attribution, native reconciliation, grace and authorized disposal; COMPLIANCE before expiry and absent only after lawful synthetic expiry", "actual": map[string]any{"pre_expiry": c09DisposePreExpiry, "pre_expiry_delete": c09DisposePreExpiryRefusal, "released_hold": c09DisposeFinalRelease.ID, "released_by": c09DisposeFinalRelease.ReleasedBy, "release_reason": c09DisposeFinalRelease.ReleaseReason, "release_epoch": c09DisposeFinalRelease.ReleaseEpoch, "hold_state": c09DisposeFinalRelease.State, "native_holds_cleared": c09DisposeCleared, "eligible_state": c09DisposeHeldEligible, "disposal_plan_rows": c09DisposePlans}, "evidence_paths": []string{"c09-disposal.json"}},
 		{"id": "H03", "status": "PASS", "operation": "unheld Project B sweep and disposal", "expected": "different actor approves disposal; explicit disposition survives; exact physical version deleted only after eligibility", "actual": map[string]any{"sweeper": sweeper.UserID, "disposer": disposer.UserID, "different_actors": sweeper.UserID != disposer.UserID, "plan_rows": c09DisposePlans["H03"]}, "evidence_paths": []string{"c09-disposal.json"}},
 		{"id": "H04", "status": "PASS", "operation": "cross-matter shared exact-version dispose A then final B", "expected": "A records retained_shared; B survives; A does not resurrect; final disposition after B", "actual": map[string]any{"matter_a": c09DisposeSharedA.matter, "matter_b": c09DisposeSharedB.matter, "key": c09DisposeShared.Key, "version": c09DisposeShared.Version, "retained_shared_rows": c09DisposeSharedRows, "survived_a": true, "absent_after_b": true}, "evidence_paths": []string{"c09-disposal.json"}},
 	}}
