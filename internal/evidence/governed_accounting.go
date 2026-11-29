@@ -149,14 +149,24 @@ func (b PG) ReconcileBudget(ctx context.Context, backend Backend, tenant, turnID
 
 func (b PG) RecoverBudget(ctx context.Context, backend Backend) error {
 	pending, err := b.Outstanding(ctx)
+	_, retained := backend.(*RetentionBackend)
 	if err != nil {
+		if retained {
+			return recoveryIssue{recoveryUnknown, "budget inventory"}
+		}
 		return err
 	}
+	var unresolved []error
 	for _, row := range pending {
 		r := row.Reservation
 		if err := b.ReconcileBudget(ctx, backend, r.TenantID, r.TurnID); err != nil {
-			return err
+			if !retained {
+				return err
+			}
+			// Historical expiry or disposition does not authorize a refund.
+			// Keep the row outstanding unless normal settlement succeeds.
+			unresolved = append(unresolved, recoveryIssue{recoveryBudget, recoveryID(TurnRef{TenantID: r.TenantID, TurnID: r.TurnID})})
 		}
 	}
-	return nil
+	return errors.Join(unresolved...)
 }

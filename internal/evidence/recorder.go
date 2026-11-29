@@ -169,6 +169,9 @@ type Recorder struct {
 	// protected (and the protection verified) before anything is released,
 	// so no successful response escapes without its required hold protection.
 	Lifecycle TurnLifecycleGuard
+	// RecoveryCatalog is the retained startup's read-only records inventory.
+	// It is not an authorization or deletion callback.
+	RecoveryCatalog func(context.Context) (map[TurnRef]RecoveryRecord, error)
 	// Fence is required by the serving entrypoint. Its backend must be bound to
 	// the same ownership session using PG.WithFence.
 	Fence *Fence
@@ -1126,22 +1129,53 @@ func reservedUnits(evs []Event) int {
 func (rc *Recorder) Recover(ctx context.Context, admittedBefore time.Time) (int, error) {
 	rc.defaults()
 	wc, cancel := rc.wctx(ctx)
-	open, err := rc.Backend.OpenTurns(wc, admittedBefore)
+	var open []TurnRef
+	var err error
+	b, retained := rc.Backend.(*RetentionBackend)
+	if retained {
+		var catalog map[TurnRef]RecoveryRecord
+		if rc.RecoveryCatalog != nil {
+			catalog, err = rc.RecoveryCatalog(wc)
+			if err != nil {
+				cancel()
+				return 0, recoveryIssue{recoveryUnknown, "records inventory"}
+			}
+		}
+		var states map[TurnRef]recoveryState
+		states, err = b.discoverRecovery(wc, admittedBefore, catalog)
+		if err == nil {
+			open = recoveryOpenTurns(states)
+			counts := map[recoveryState]int{}
+			for _, state := range states {
+				counts[state]++
+			}
+			rc.Logf("retained recovery: open=%d after_cutoff=%d terminal=%d expired_terminal=%d disposition_pending=%d disposition_partial=%d disposition_complete=%d",
+				counts[recoveryOpen], counts[recoveryAfterCutoff], counts[recoveryTerminal], counts[recoveryExpired], counts[recoveryPlanned], counts[recoveryPartial], counts[recoveryDisposed])
+		}
+	} else {
+		open, err = rc.Backend.OpenTurns(wc, admittedBefore)
+	}
 	cancel()
 	if err != nil {
 		return 0, err
 	}
 	n := 0
 	var firstErr error
+	var retainedIssues []error
 	for _, o := range open {
 		t := &turn{rc: rc, tenant: o.TenantID, id: o.TurnID}
 		if err := rc.resolve(ctx, t, "crash_recovery"); err != nil {
-			if firstErr == nil {
+			if retained {
+				retainedIssues = append(retainedIssues, recoveryIssue{recoveryReadState(err), recoveryID(o)})
+			} else if firstErr == nil {
 				firstErr = fmt.Errorf("recover turn %s: %w", o.TurnID, err)
 			}
 			continue
 		}
 		n++
+	}
+	if retained {
+		return n, errors.Join(retainedIssues...)
 	}
 	return n, firstErr
 }

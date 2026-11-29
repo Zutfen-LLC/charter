@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -112,5 +113,39 @@ func TestCreateSendsExplicitSHA256AndRejectsOversizeBeforePut(t *testing.T) {
 	}
 	if puts != 1 {
 		t.Fatalf("PUT count %d", puts)
+	}
+}
+
+func TestReadOnlyExactObjectAbsenceIsConclusive(t *testing.T) {
+	for _, tc := range []struct {
+		name, code                string
+		retention                 bool
+		wantAbsent, wantIntegrity bool
+	}{
+		{name: "exact_version", code: "NoSuchVersion", wantAbsent: true},
+		{name: "bucket_unavailable", code: "NoSuchBucket"},
+		{name: "retention_missing_after_body_read", code: "NoSuchObjectLockConfiguration", retention: true, wantIntegrity: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.retention && !r.URL.Query().Has("retention") {
+					w.Header().Set("x-amz-version-id", "v1")
+					_, _ = w.Write([]byte("synthetic"))
+					return
+				}
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte("<Error><Code>" + tc.code + "</Code></Error>"))
+			}))
+			defer srv.Close()
+			c, err := New(Config{Endpoint: srv.URL, Region: "us-east-1", Bucket: "bucket-name", AccessKeyID: "a", SecretAccessKey: "s"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = c.Read(context.Background(), "obj", "v1")
+			if err == nil || errors.Is(err, ErrObjectAbsent) != tc.wantAbsent || errors.Is(err, ErrReadIntegrity) != tc.wantIntegrity {
+				t.Fatalf("wrong readback class: %v", err)
+			}
+		})
 	}
 }

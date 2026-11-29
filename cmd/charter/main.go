@@ -234,6 +234,7 @@ func serveWithComposition(ctx context.Context, cfg config.Config, connector *sha
 	// deletes. The guard keeps new matching work under hold protection.
 	recordsService := &records.Service{Store: &records.Store{DB: deps.Workspace}, Backend: backend, Retained: cfg.EvidenceBackend == config.EvidenceBackendRetentionS3, Logf: log.Printf}
 	if cfg.EvidenceBackend == config.EvidenceBackendRetentionS3 {
+		rec.RecoveryCatalog = recordsService.Store.RecoveryInventory
 		if cfg.RetentionS3.RecordsAccessKey == "" || cfg.RetentionS3.RecordsSecretFile == "" {
 			// Without the records transport, storage-native protection cannot
 			// be established: holds fail closed (never silently effective)
