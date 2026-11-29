@@ -18,6 +18,7 @@ import (
 type RecoveryRecord struct {
 	Disposed       bool
 	CatalogMissing bool
+	PlanUnreadable bool
 	Plan           map[VersionRef]RecoveryVersion
 }
 
@@ -235,6 +236,8 @@ func (b *RetentionBackend) discoverRecovery(ctx context.Context, before time.Tim
 		var state recoveryState
 		var err error
 		switch {
+		case r.PlanUnreadable:
+			err = errRecoveryObservation
 		case r.CatalogMissing:
 			err = ErrConflict
 		case len(r.Plan) > 0:
@@ -445,7 +448,10 @@ func (b *RetentionBackend) recoveryDisposition(ctx context.Context, id TurnRef, 
 			}
 		}
 	}
-	if admissionKey == "" || len(plannedSlots) == 0 || eventCount != len(plannedSlots)+1 {
+	// Historical plans can describe an already truncated chain containing
+	// only the admission and event zero. A plan can explain a verified loss,
+	// but the final full-chain check still rejects an intact open turn.
+	if admissionKey == "" || eventCount != len(plannedSlots)+1 {
 		return "", ErrConflict
 	}
 	for i := 1; i <= len(plannedSlots); i++ {

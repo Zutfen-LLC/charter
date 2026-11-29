@@ -274,3 +274,29 @@ func TestRetainedRecoveryAccountsForKnownButUnlistedRecords(t *testing.T) {
 		t.Fatalf("an unresolved census must stop recovery before writes: count=%d err=%v", n, err)
 	}
 }
+
+func TestRetainedRecoveryPreservesHistoricalAdmissionPlan(t *testing.T) {
+	b, mem, admission, event := recoveryFixture(t, true, false)
+	ctx := context.Background()
+	b.store = &recoveryTransport{retainedMemory: mem}
+	catalog := map[TurnRef]RecoveryRecord{recoveryTurn: {Plan: map[VersionRef]RecoveryVersion{admission: {}, event: {}}}}
+	check := func(want recoveryState, blocked bool) {
+		t.Helper()
+		got, err := b.discoverRecovery(ctx, time.Time{}, catalog)
+		if got[recoveryTurn] != want || (err != nil) != blocked {
+			t.Fatalf("got %v %v; want %s", got, err, want)
+		}
+	}
+	// An intact open admission is not a disposition. An existing plan
+	// can explain an exact loss, not declare intact open work finished.
+	check(recoveryDamaged, true)
+	delete(mem.objects[event.Key], event.Version)
+	check(recoveryPartial, false)
+	delete(mem.objects[admission.Key], admission.Version)
+	catalog[recoveryTurn] = RecoveryRecord{Disposed: true, Plan: map[VersionRef]RecoveryVersion{admission: {Gone: true}, event: {Gone: true}}}
+	check(recoveryDisposed, false)
+	// No synthetic terminal event, deletion, or relaxation of serving.
+	if _, err := b.Load(ctx, recoveryTurn.TenantID, recoveryTurn.TurnID); !errors.Is(err, ErrNotFound) {
+		t.Fatal("disposition changed serving authority")
+	}
+}
