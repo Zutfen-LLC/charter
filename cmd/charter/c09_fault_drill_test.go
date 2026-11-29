@@ -508,6 +508,9 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		if seedErr != nil || len(res.Output) == 0 {
 			return "FAIL", map[string]any{"seed": fmt.Sprint(seedErr)}
 		}
+		// Capture the intact event chain before the readback fault so the
+		// verification comparison itself exercises the faulted read.
+		seedEvents := mustEvents(t, ctx, retained, tenant, res.TurnID)
 		transport.failRead = func(key string) error {
 			if strings.Contains(key, "/data/events/") {
 				return fault
@@ -520,7 +523,7 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 			return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("never")}, nil
 		}, func(context.Context) error { return nil })
 		replayRes, replayErr := replayTurn(r, q, &calls)
-		verifyErr := retained.VerifyRetainedTurn(ctx, tenant, res.TurnID, mustEvents(t, ctx, retained, tenant, res.TurnID))
+		verifyErr := retained.VerifyRetainedTurn(ctx, tenant, res.TurnID, seedEvents)
 		ok := runErr != nil && len(res2.Output) == 0 && errors.Is(runErr, evidence.ErrFailClosed) && replayErr != nil && len(replayRes.Output) == 0 && verifyErr != nil && calls.Load() == 1
 		if ok {
 			return "PASS", map[string]any{"inflight_error": fmt.Sprint(runErr), "replay_error": fmt.Sprint(replayErr), "verify_error": fmt.Sprint(verifyErr), "provider_calls": calls.Load(), "note": "read error treated as failure, never as absence"}
