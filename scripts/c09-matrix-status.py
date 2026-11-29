@@ -211,7 +211,14 @@ def main(run_dir, matrix_path):
                 problems.append('offline candidate binding does not name the recorded candidate')
             if kv.get('repo_tree') and ob.get('source_tree') != kv['repo_tree']:
                 problems.append('offline candidate binding source tree differs from the recorded tree')
-            if kv.get('manifest_sha256') and ob.get('manifest_sha256') != kv['manifest_sha256']:
+            # The offline binding's manifest names the offline stage's own
+            # input list (transport, anchors, unsafe-path pair, replacement
+            # and historical fixtures), which the offline driver verifies
+            # member-by-member; it is not the guest payload manifest. Verify
+            # it against the recorded offline inputs the receipts were
+            # produced from.
+            offline_inputs = offline_dir / 'inputs.sha256'
+            if not offline_inputs.is_file() or manifest_sha256(offline_inputs) != ob.get('manifest_sha256'):
                 problems.append('offline candidate binding manifest differs from the recorded manifest')
         offline_pass = set()
         for path in sorted(offline_dir.glob('V*.json')):
