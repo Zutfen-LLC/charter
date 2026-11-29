@@ -11,8 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,7 +26,6 @@ import (
 	"github.com/Zutfen-LLC/charter/internal/evidence/s3transport"
 	"github.com/Zutfen-LLC/charter/internal/oidc/syntheticidp"
 	"github.com/Zutfen-LLC/charter/internal/routing"
-	"github.com/Zutfen-LLC/charter/internal/server"
 	"github.com/Zutfen-LLC/charter/internal/sharepoint"
 	"github.com/Zutfen-LLC/charter/internal/store"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -121,6 +120,8 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	must(st.SeedMember(ctx, foreignTenant, foreignProject, foreignUser))
 	foreignArtifact, err := st.CreateArtifact(ctx, foreignTenant, foreignProject, "foreign synthetic artifact", "foreign-only-c09-canary")
 	must(err)
+	crossArtifact, err := st.CreateArtifact(ctx, tenant, projectA, "primary synthetic artifact", "primary-only-c09-canary")
+	must(err)
 	var matterA string
 	must(owner.QueryRow(ctx, `SELECT matter_id::text FROM projects WHERE id=$1`, projectA).Scan(&matterA))
 	for _, project := range []string{projectA, projectB} {
@@ -184,14 +185,45 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 		return c09HTTPResult{Status: resp.StatusCode, Digest: "sha256:" + hex.EncodeToString(sum[:]), Bytes: len(body), Body: body}
 	}
 	parse := func(r c09HTTPResult) map[string]any { var m map[string]any; must(json.Unmarshal(r.Body, &m)); return m }
-	foreignOIDC := c.OIDC
-	foreignOIDC.TenantID = "synthetic-c09-foreign"
-	foreignVerifier, err := buildVerifier(foreignOIDC)
+	assertDenialAudit := func(tenantID, actorID, operation string, status int, exportID string) map[string]any {
+		t.Helper()
+		var rows int
+		query := `SELECT count(*) FROM audit_log WHERE tenant_id=$1 AND actor_id=$2 AND action='export.reject' AND detail->>'operation'=$3 AND detail->>'status'=$4 AND COALESCE(detail->>'supplied_export_id','')=$5`
+		must(owner.QueryRow(ctx, query, tenantID, actorID, operation, fmt.Sprint(status), exportID).Scan(&rows))
+		if rows != 1 {
+			t.Fatalf("denial audit actor=%s operation=%s status=%d export=%q rows=%d", actorID, operation, status, exportID, rows)
+		}
+		var raw []byte
+		must(owner.QueryRow(ctx, `SELECT detail FROM audit_log WHERE tenant_id=$1 AND actor_id=$2 AND action='export.reject' AND detail->>'operation'=$3 AND detail->>'status'=$4 AND COALESCE(detail->>'supplied_export_id','')=$5`, tenantID, actorID, operation, fmt.Sprint(status), exportID).Scan(&raw))
+		var detail map[string]any
+		must(json.Unmarshal(raw, &detail))
+		if len(detail) != 2 && !(exportID != "" && len(detail) == 3) {
+			t.Fatalf("denial audit contains unexpected/private fields: %v", detail)
+		}
+		if detail["operation"] != operation || detail["status"] != float64(status) {
+			t.Fatalf("denial audit mismatch: %v", detail)
+		}
+		if exportID != "" && detail["supplied_export_id"] != exportID {
+			t.Fatalf("denial audit export correlation mismatch: %v", detail)
+		}
+		return detail
+	}
+	foreignCfg := c
+	foreignCfg.OIDC.TenantID = "synthetic-c09-foreign"
+	foreignListener, err := net.Listen("tcp", "127.0.0.1:0")
 	must(err)
-	foreignAPI := httptest.NewServer(server.New(owner, server.TestFixtureBackend(), server.WithAuth(&server.Auth{Verifier: foreignVerifier, Store: &st})))
-	defer foreignAPI.Close()
-	foreignDo := func(path string) c09HTTPResult {
-		req, e := http.NewRequestWithContext(ctx, http.MethodGet, foreignAPI.URL+path, nil)
+	foreignAddr := "http://" + foreignListener.Addr().String()
+	foreignCfg.Addr = foreignListener.Addr().String()
+	must(foreignListener.Close())
+	foreignStop, err := startC09Pilot(ctx, foreignCfg, connector, client, foreignAddr, observe, func(w routing.ProviderWitness) {
+		witnessMu.Lock()
+		defer witnessMu.Unlock()
+		witnesses = append(witnesses, w)
+	})
+	must(err)
+	defer func() { must(foreignStop()) }()
+	foreignDo := func(path string, want int) c09HTTPResult {
+		req, e := http.NewRequestWithContext(ctx, http.MethodGet, foreignAddr+path, nil)
 		must(e)
 		req.Header.Set("Authorization", "Bearer "+tokens["foreign"])
 		resp, e := client.Do(req)
@@ -199,16 +231,34 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 		defer resp.Body.Close()
 		body, e := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		must(e)
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("foreign own-scope GET %s returned %d", path, resp.StatusCode)
+		if resp.StatusCode != want {
+			t.Fatalf("foreign GET %s returned %d, want %d", path, resp.StatusCode, want)
 		}
 		h := sha256.Sum256(body)
 		return c09HTTPResult{Status: resp.StatusCode, Digest: "sha256:" + hex.EncodeToString(h[:]), Bytes: len(body), Body: body}
 	}
-	foreignListing := foreignDo("/v1/projects/" + foreignProject + "/artifacts")
-	foreignRead := foreignDo("/v1/artifacts/" + foreignArtifact)
+	foreignListing := foreignDo("/v1/projects/"+foreignProject+"/artifacts", http.StatusOK)
+	foreignRead := foreignDo("/v1/artifacts/"+foreignArtifact, http.StatusOK)
+	crossID := foreignDo("/v1/artifacts/"+crossArtifact, http.StatusNotFound)
+	missingID := foreignDo("/v1/artifacts/00000000-0000-4000-8000-000000000000", http.StatusNotFound)
+	crossListing := foreignDo("/v1/projects/"+projectA+"/artifacts", http.StatusNotFound)
+	missingListing := foreignDo("/v1/projects/00000000-0000-4000-8000-000000000000/artifacts", http.StatusNotFound)
 	if !bytes.Contains(foreignListing.Body, []byte(foreignArtifact)) || !bytes.Contains(foreignRead.Body, []byte("foreign-only-c09-canary")) {
 		t.Fatal("foreign own-project positive control failed")
+	}
+	if !bytes.Equal(crossID.Body, missingID.Body) || !bytes.Equal(crossListing.Body, missingListing.Body) {
+		t.Fatalf("cross-scope response differs from same-shape missing control: id=%q/%q listing=%q/%q", crossID.Body, missingID.Body, crossListing.Body, missingListing.Body)
+	}
+	for _, denied := range []c09HTTPResult{crossID, crossListing} {
+		if len(denied.Body) > 128 || bytes.Contains(denied.Body, []byte("foreign-only-c09-canary")) || bytes.Contains(denied.Body, []byte("c09-canary")) || bytes.Contains(denied.Body, []byte(projectA)) {
+			t.Fatalf("cross-scope denial disclosed protected data: status=%d body=%q", denied.Status, denied.Body)
+		}
+	}
+	var foreignTenantRows, primaryTenantRows int
+	must(owner.QueryRow(ctx, `SELECT count(*) FROM artifacts WHERE tenant_id=$1 AND id=$2`, foreignTenant, foreignArtifact).Scan(&foreignTenantRows))
+	must(owner.QueryRow(ctx, `SELECT count(*) FROM artifacts WHERE tenant_id=$1 AND id=$2`, tenant, foreignArtifact).Scan(&primaryTenantRows))
+	if foreignTenantRows != 1 || primaryTenantRows != 0 {
+		t.Fatalf("foreign artifact tenant scope changed: foreign=%d primary=%d", foreignTenantRows, primaryTenantRows)
 	}
 	started := time.Now().UTC()
 	// Independent inventory is frozen before the first evidence capture.
@@ -325,7 +375,8 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	requested := parse(do("POST", "/v1/exports", "records", "c09-export", exportReq, 200))
 	exportID := requested["export_id"].(string)
 	path := "/v1/exports/" + exportID
-	do("GET", path+"/package", "reviewer", "", nil, 404)
+	unapproved := do("GET", path+"/package", "reviewer", "", nil, 404)
+	unapprovedAudit := assertDenialAudit(tenant, users["reviewer"], "retrieve", unapproved.Status, exportID)
 	approval := map[string]any{"snapshot_digest": requested["snapshot_digest"]}
 	do("POST", path+"/approve", "records", "", approval, 409)
 	approved := parse(do("POST", path+"/approve", "reviewer", "", approval, 200))
@@ -340,8 +391,11 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	do("GET", path+"/package", "admin", "", nil, 403)
 	do("GET", path+"/package", "operator", "", nil, 403)
 	do("GET", path+"/package", "unauthorized", "", nil, 403)
-	do("GET", path+"/package", "other-reviewer", "", nil, 404)
+	otherReviewerDelivery := do("GET", path+"/package", "other-reviewer", "", nil, 404)
+	unrelatedAudit := assertDenialAudit(tenant, users["other-reviewer"], "retrieve", otherReviewerDelivery.Status, exportID)
 	do("GET", "/v1/exports/"+exportID+"/package", "foreign", "", nil, 401)
+	foreignDenied := foreignDo("/v1/exports/"+exportID+"/package", http.StatusForbidden)
+	foreignAudit := assertDenialAudit(foreignTenant, foreignUser, "retrieve", foreignDenied.Status, exportID)
 	matterB := ""
 	must(owner.QueryRow(ctx, `SELECT matter_id::text FROM projects WHERE id=$1`, projectB).Scan(&matterB))
 	projectBReq := map[string]any{"project_id": projectB, "matter_id": matterB, "custodian_ids": []string{users["member-b"]}, "window_start": start.Format(time.RFC3339Nano), "window_end": end.Format(time.RFC3339Nano), "reason": "synthetic C09 other-project scope control"}
@@ -349,6 +403,7 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	if bScope.Status < 400 {
 		t.Fatalf("Project B export unexpectedly succeeded: status=%d", bScope.Status)
 	}
+	projectBAudit := assertDenialAudit(tenant, users["records"], "request", bScope.Status, "")
 	got := do("GET", path+"/package", "reviewer", "", nil, 200)
 	if got.Digest == "" {
 		t.Fatal("retrieval receipt digest missing")
@@ -376,7 +431,13 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	postRevPath := "/v1/exports/" + postRevReq["export_id"].(string)
 	do("POST", postRevPath+"/approve", "reviewer", "", map[string]any{"snapshot_digest": postRevReq["snapshot_digest"]}, 200)
 	do("POST", postRevPath+"/generate", "records", "", nil, 200)
-	do("GET", postRevPath+"/package", "reviewer", "", nil, 200)
+	postRevDelivery := do("GET", postRevPath+"/package", "reviewer", "", nil, 200)
+	var successfulRetrievals, successfulRejects int
+	must(owner.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE tenant_id=$1 AND actor_id=$2 AND action='export.retrieve' AND detail->>'export_id'=$3`, tenant, users["reviewer"], postRevReq["export_id"]).Scan(&successfulRetrievals))
+	must(owner.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE tenant_id=$1 AND actor_id=$2 AND action='export.reject' AND detail->>'operation'='retrieve' AND detail->>'supplied_export_id'=$3`, tenant, users["reviewer"], postRevReq["export_id"]).Scan(&successfulRejects))
+	if successfulRetrievals != 1 || successfulRejects != 0 || postRevDelivery.Status != http.StatusOK {
+		t.Fatalf("positive authorized retrieval audit retrieve=%d reject=%d status=%d", successfulRetrievals, successfulRejects, postRevDelivery.Status)
+	}
 	// C03(c): inject a durable audit insert failure; retrieval must return no bytes.
 	var deliveryAuditsBefore int
 	must(owner.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE tenant_id=$1 AND action='export.retrieve' AND detail->>'export_id'=$2`, tenant, exportID).Scan(&deliveryAuditsBefore))
@@ -514,6 +575,44 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	backend, e := evidence.NewRetentionBackend(evidence.RetentionOptions{Store: native, Deployment: c.RetentionS3.Deployment, Bucket: c.RetentionS3.Bucket, TrustedCommitKey: mustHex(t, c.RetentionS3.CommitKey)})
 	must(e)
 	turn := localA["turn_id"].(string)
+	assertNativePolicy := func(turnID, projectID, requestID, registryModel, modelID, endpoint string) map[string]any {
+		t.Helper()
+		nativeEvents, loadErr := backend.Load(ctx, tenant, turnID)
+		must(loadErr)
+		var matched []map[string]any
+		for _, event := range nativeEvents {
+			if event["type"] != "policy_decision" {
+				continue
+			}
+			payload, ok := event["payload"].(map[string]any)
+			if !ok {
+				t.Fatalf("native policy event payload malformed for request %s", requestID)
+			}
+			if event["turn_id"] != turnID || event["tenant_id"] != tenant || event["project_id"] != projectID {
+				t.Fatalf("native policy event not bound to request %s: %v", requestID, event)
+			}
+			matched = append(matched, payload)
+		}
+		if len(matched) != 1 {
+			t.Fatalf("native policy event count for request %s = %d, want 1", requestID, len(matched))
+		}
+		payload := matched[0]
+		destination, ok := payload["destination"].(map[string]any)
+		if !ok || payload["decision"] != "allow" || payload["policy_version"] != "charter-routing-v1" || payload["route"] != endpoint || destination["endpoint_id"] != endpoint || destination["model_id"] != modelID {
+			t.Fatalf("native policy decision for request %s mismatch: %v", requestID, payload)
+		}
+		var persistedRegistryModel string
+		must(owner.QueryRow(ctx, `SELECT model_id FROM evidence_budget_reservations WHERE tenant_id=$1 AND turn_id=$2 AND idempotency_key=$3`, tenant, turnID, requestID).Scan(&persistedRegistryModel))
+		if persistedRegistryModel != registryModel {
+			t.Fatalf("selected registry model for request %s = %s, want %s", requestID, persistedRegistryModel, registryModel)
+		}
+		return map[string]any{"request_id": requestID, "turn_id": turnID, "project_id": projectID, "registry_model": persistedRegistryModel, "policy_version": payload["policy_version"], "decision": payload["decision"], "route": payload["route"], "destination": destination}
+	}
+	policyReadbacks := []map[string]any{
+		assertNativePolicy(turn, projectA, "c09-local-a", "det-a", "deterministic-a", "det-a"),
+		assertNativePolicy(hosted["turn_id"].(string), projectA, "c09-hosted", "hosted-test", "deterministic-b-hosted", "hosted-test"),
+		assertNativePolicy(bLocal["turn_id"].(string), projectB, "c09-b-local", "det-a", "deterministic-a", "det-a"),
+	}
 	events, e := backend.Load(ctx, tenant, turn)
 	must(e)
 	var sourceLineage map[string]any
@@ -608,7 +707,45 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 		[2]string{hold["id"].(string), hold2["id"].(string)}, allHeldRefs,
 		func() { do("POST", "/v1/retention/sweep", "records", "", nil, 200) },
 		purge, purge, path+"/package", freshPackage)
-	// Durable audit source and bounded lifecycle receipt.
+	// Bind the receipt to the exact guest source, verified payload manifest and
+	// executing drill binary. These inputs are independent of the HTTP workflow.
+	sourceFile, err := os.ReadFile("source.txt")
+	must(err)
+	sourceFields := map[string]string{}
+	for _, line := range strings.Split(string(sourceFile), "\n") {
+		parts := strings.SplitN(line, "=", 2)
+		if len(parts) == 2 {
+			sourceFields[parts[0]] = parts[1]
+		}
+	}
+	manifestBytes, err := os.ReadFile("MANIFEST.sha256")
+	must(err)
+	manifestSum := sha256.Sum256(manifestBytes)
+	manifestSHA := hex.EncodeToString(manifestSum[:])
+	bindingBytes, err := os.ReadFile(filepath.Join(filepath.Dir(root), "binary-binding.json"))
+	must(err)
+	var binding map[string]any
+	must(json.Unmarshal(bindingBytes, &binding))
+	binaryBytes, err := os.ReadFile(os.Args[0])
+	must(err)
+	binarySum := sha256.Sum256(binaryBytes)
+	binarySHA := hex.EncodeToString(binarySum[:])
+	manifestBinarySHA := ""
+	for _, line := range strings.Split(string(manifestBytes), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && strings.TrimPrefix(fields[1], "*") == "c09-pilot.test" {
+			manifestBinarySHA = fields[0]
+		}
+	}
+	if sourceFields["repo_head"] != os.Getenv("C09_REPO_HEAD") || sourceFields["payload_source"] != "git-archive:"+os.Getenv("C09_REPO_HEAD") || sourceFields["repo_tree"] == "" || binding["repo_head"] != os.Getenv("C09_REPO_HEAD") || binding["manifest_sha256"] != manifestSHA || manifestBinarySHA != binarySHA {
+		t.Fatalf("guest candidate/payload/binary identity mismatch: source=%v binding=%v manifest=%s binary=%s manifest_binary=%s", sourceFields, binding, manifestSHA, binarySHA, manifestBinarySHA)
+	}
+	denialAudits := map[string]any{
+		"unapproved_retrieval": map[string]any{"actor_id": users["reviewer"], "correlation": exportID, "denial_class": "unapproved_retrieval", "audit_detail": unapprovedAudit},
+		"unrelated_reviewer":   map[string]any{"actor_id": users["other-reviewer"], "correlation": exportID, "denial_class": "unrelated_reviewer", "audit_detail": unrelatedAudit},
+		"foreign_actor":        map[string]any{"actor_id": foreignUser, "correlation": exportID, "denial_class": "foreign_tenant_actor", "audit_detail": foreignAudit},
+		"project_b_scope":      map[string]any{"actor_id": users["records"], "correlation": "c09-project-b-export", "denial_class": "project_scope_mismatch", "audit_detail": projectBAudit},
+	}
 	var auditRows []map[string]any
 	rows, e := owner.Query(ctx, `SELECT action,COALESCE(actor_id::text,''),detail FROM audit_log WHERE tenant_id=$1 ORDER BY id`, tenant)
 	must(e)
@@ -634,8 +771,8 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	accountingBytes, err := json.Marshal(placement)
 	must(err)
 	category["budget_reservation_settlement"] = map[string]any{"pass": bytes.Contains(got.Body, []byte("usage_reserved")) && bytes.Contains(got.Body, []byte("usage_settled")) && len(placement) == 3, "database_rows": placement, "database_rows_sha256": evidence.SHA256(accountingBytes), "package_sha256": got.Digest}
-	output := map[string]any{"started_at": started.Format(time.RFC3339Nano), "candidate_head": os.Getenv("C09_REPO_HEAD"), "scenarios": []map[string]any{{"id": "A01", "status": "EXERCISED", "turn_id": localA["turn_id"], "hold_id": hold["id"], "native_versions": len(refs)}, {"id": "A02", "status": "EXERCISED", "turn_id": hosted["turn_id"], "route": "hosted-test", "native_invocations": invocationCount.Load()}, {"id": "A03", "status": "EXERCISED", "local_turn_id": bLocal["turn_id"], "hosted_refusal": 403, "provider_count_unchanged": true}, {"id": "B01", "status": "EXERCISED", "source_edit_and_delete": true, "captured_source_bytes_verified": true}, {"id": "B02", "status": "EXERCISED", "chat_project_deleted_and_custodian_revoked": true}, {"id": "B03", "status": "EXERCISED", "foreign_retrieval_denied": true, "foreign_listing_denied": true, "foreign_positive_on_own_instance": foreignListing.Status}, {"id": "C01", "status": "EXERCISED", "export_id": exportID, "anchor": anchor, "package_bytes": len(got.Body), "reviewer": "reviewer"}, {"id": "C02", "status": "EXERCISED", "unauthorized_and_foreign_retrieval_denied": true, "unbound_and_other_project_controls": bScope.Status}}, "durable_audit_rows": auditRows, "budget_remaining_before_control": usage.Remaining, "accounting": placement, "trusted_anchor_sha256": evidence.SHA256(anchorBytes), "package_wire_sha256": got.Digest, "pre_capture_expected_digests": expectedDigests, "source_lineage": sourceLineage, "c01_categories": category, "provider_witnesses": witnesses,
-		"receipts": []map[string]any{{"id": "A01", "status": "PASS", "actual": map[string]any{"turn": localA["turn_id"], "pre_capture_digests": expectedDigests}}, {"id": "A02", "status": "PASS", "actual": map[string]any{"witnesses": witnessSnapshot}}, {"id": "B01", "status": "PASS", "actual": sourceLineage}, {"id": "B02", "status": "PASS", "actual": map[string]any{"workspace_deleted": true, "custodian_disabled": true}}, {"id": "B03", "status": "PASS", "actual": map[string]any{"foreign_own_project_listing": foreignListing.Status, "foreign_own_artifact": foreignRead.Status, "unauthorized_export_listing": listDenied.Status}}, {"id": "C01", "status": "PASS", "actual": category}, {"id": "C02", "status": "PASS", "actual": map[string]any{"unauthorized": 403, "unbound": 404, "foreign": 401, "project_b_refusal": bScope.Status}}, {"id": "C03", "status": "PASS", "actual": map[string]any{"stale_approval": 409, "revoked_reviewer_delivery": revokedDelivery.Status, "positive_path_after_revocation": true, "audit_failure": failedDelivery.Status, "delivery_audits_before": deliveryAuditsBefore, "delivery_audits_after": deliveryAuditsAfter, "state_after_audit_failure": failedExportState}}}, "C03": map[string]any{"stale_approval_rejected": true, "revocation_before_delivery_denied": true, "audit_failure_withheld": true}}
+	output := map[string]any{"started_at": started.Format(time.RFC3339Nano), "candidate_head": os.Getenv("C09_REPO_HEAD"), "source_tree": sourceFields["repo_tree"], "payload_manifest_sha256": manifestSHA, "binary_sha256": binarySHA, "denial_audit_readbacks": denialAudits, "native_policy_readbacks": policyReadbacks, "scenarios": []map[string]any{{"id": "A01", "status": "EXERCISED", "turn_id": localA["turn_id"], "hold_id": hold["id"], "native_versions": len(refs)}, {"id": "A02", "status": "EXERCISED", "turn_id": hosted["turn_id"], "route": "hosted-test", "native_invocations": invocationCount.Load()}, {"id": "A03", "status": "EXERCISED", "local_turn_id": bLocal["turn_id"], "hosted_refusal": 403, "provider_count_unchanged": true}, {"id": "B01", "status": "EXERCISED", "source_edit_and_delete": true, "captured_source_bytes_verified": true}, {"id": "B02", "status": "EXERCISED", "chat_project_deleted_and_custodian_revoked": true}, {"id": "B03", "status": "EXERCISED", "foreign_retrieval_denied": true, "foreign_listing_denied": true, "foreign_positive_on_own_instance": foreignListing.Status}, {"id": "C01", "status": "EXERCISED", "export_id": exportID, "anchor": anchor, "package_bytes": len(got.Body), "reviewer": "reviewer"}, {"id": "C02", "status": "EXERCISED", "unauthorized_and_foreign_retrieval_denied": true, "unbound_and_other_project_controls": bScope.Status}}, "durable_audit_rows": auditRows, "budget_remaining_before_control": usage.Remaining, "accounting": placement, "trusted_anchor_sha256": evidence.SHA256(anchorBytes), "package_wire_sha256": got.Digest, "pre_capture_expected_digests": expectedDigests, "source_lineage": sourceLineage, "c01_categories": category, "provider_witnesses": witnesses,
+		"receipts": []map[string]any{{"id": "A01", "status": "PASS", "actual": map[string]any{"turn": localA["turn_id"], "pre_capture_digests": expectedDigests, "native_policy": policyReadbacks[0]}}, {"id": "A02", "status": "PASS", "actual": map[string]any{"witnesses": witnessSnapshot, "native_policy": policyReadbacks[1]}}, {"id": "B01", "status": "PASS", "actual": sourceLineage}, {"id": "B02", "status": "PASS", "actual": map[string]any{"workspace_deleted": true, "custodian_disabled": true}}, {"id": "B03", "status": "PASS", "actual": map[string]any{"foreign_own_project_listing": foreignListing.Status, "foreign_own_artifact": foreignRead.Status, "cross_scope_id": map[string]any{"status": crossID.Status, "response_sha256": crossID.Digest, "matches_missing_control": bytes.Equal(crossID.Body, missingID.Body)}, "cross_scope_listing": map[string]any{"status": crossListing.Status, "response_sha256": crossListing.Digest, "matches_missing_control": bytes.Equal(crossListing.Body, missingListing.Body)}, "foreign_artifact_rows": foreignTenantRows, "primary_tenant_foreign_artifact_rows": primaryTenantRows}}, {"id": "C01", "status": "PASS", "actual": category}, {"id": "C02", "status": "PASS", "actual": map[string]any{"denial_audit_readbacks": denialAudits, "positive_retrieval_count": successfulRetrievals, "positive_reject_count": successfulRejects, "project_b_refusal": bScope.Status}}, {"id": "C03", "status": "PASS", "actual": map[string]any{"stale_approval": 409, "revoked_reviewer_delivery": revokedDelivery.Status, "positive_path_after_revocation": true, "audit_failure": failedDelivery.Status, "delivery_audits_before": deliveryAuditsBefore, "delivery_audits_after": deliveryAuditsAfter, "state_after_audit_failure": failedExportState}}}, "C03": map[string]any{"stale_approval_rejected": true, "revocation_before_delivery_denied": true, "audit_failure_withheld": true}}
 	b, e := json.MarshalIndent(output, "", "  ")
 	must(e)
 	must(os.WriteFile(filepath.Join(root, "c09-workflow.json"), append(b, '\n'), 0600))
