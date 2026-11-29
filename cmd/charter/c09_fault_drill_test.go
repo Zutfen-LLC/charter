@@ -590,9 +590,24 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		clearFaults()
 		var calls atomic.Int32
 		rs := &records.Service{Store: &records.Store{DB: ws}, Backend: base, Storage: transport, Retained: true}
+		seedQ := requestFor("P08-recovery-seed")
+		seed, seedErr := newRecorder().Process(ctx, seedQ, func(context.Context, []byte) (evidence.ModelOutcome, error) {
+			return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("synthetic P08 recovery seed")}, nil
+		}, func(context.Context) error { return nil })
+		if seedErr != nil {
+			return "FAIL", map[string]any{"seed_error": fmt.Sprint(seedErr)}
+		}
+		seedRefs, seedRefsErr := retained.TurnVersionRefs(ctx, tenant, seed.TurnID)
+		if seedRefsErr != nil || len(seedRefs) == 0 {
+			return "FAIL", map[string]any{"seed_refs_error": fmt.Sprint(seedRefsErr)}
+		}
 		h, holdErr := rs.Place(ctx, officer, records.Scope{MatterID: matter}, "synthetic P08 outage control", "c09-p08-hold")
-		if holdErr != nil || h.State != records.HoldEffective {
-			return "FAIL", map[string]any{"setup_hold_error": fmt.Sprint(holdErr), "state": h.State}
+		if holdErr != nil || h == nil || h.State != records.HoldEffective {
+			state := "<nil>"
+			if h != nil {
+				state = h.State
+			}
+			return "FAIL", map[string]any{"setup_hold_error": fmt.Sprint(holdErr), "state": state}
 		}
 		transport.outage = true
 		outage := c09NativeOutage
@@ -633,8 +648,21 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		var turnRows int
 		pgErr := owner.QueryRow(ctx, `SELECT count(*) FROM evidence_turns WHERE tenant_id=$1 AND idempotency_key=$2`, tenant, q.IdempotencyKey).Scan(&turnRows)
 		transport.outage = false
-		recovery, recoveryErr := transport.Versions(ctx, "synthetic-prefix")
-		recoveryOK := recoveryErr == nil && recovery != nil
+		_, recoveryErr := transport.Versions(ctx, "synthetic-prefix")
+		recoveryOK := recoveryErr == nil
+		for _, ref := range seedRefs {
+			if transport.Head(ctx, ref.Key, ref.Version) != nil {
+				recoveryOK = false
+			}
+			v, err := transport.Read(ctx, ref.Key, ref.Version)
+			if err != nil || v.ID != ref.Version {
+				recoveryOK = false
+			}
+			state, err := transport.LegalHold(ctx, ref.Key, ref.Version)
+			if err != nil || state != "ON" {
+				recoveryOK = false
+			}
+		}
 		ok := allOpsFailed && runErr != nil && len(res.Output) == 0 && calls.Load() == 0 && captureReadErr != nil && placeErr != nil && faultedPlaceState != string(records.HoldEffective) && faultedRowErr == nil && faultedRowState == string(records.HoldFailed) && releaseErr == nil && releasedState == records.HoldReleased && persistedErr == nil && persistedState == records.HoldReleased && pgErr == nil && turnRows == 0 && recoveryOK
 		if ok {
 			return "PASS", map[string]any{"native_operations_failed": 8, "capture_error": fmt.Sprint(runErr), "capture_provider_calls": calls.Load(), "capture_readback_error": fmt.Sprint(captureReadErr), "faulted_hold_error": fmt.Sprint(placeErr), "faulted_hold_state": faultedRowState, "release_state": persistedState, "postgres_turn_rows": turnRows, "backend_recovered": recoveryOK, "native_read_error": fmt.Sprint(readErr), "native_head_error": fmt.Sprint(headErr)}
