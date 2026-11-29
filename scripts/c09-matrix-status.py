@@ -95,7 +95,7 @@ def object_json(path, problems):
     try:
         if path.is_symlink() or not path.is_file():
             raise ValueError('not a regular receipt file')
-        doc = json.loads(path.read_text(), object_pairs_hook=unique)
+        doc = json.loads(path.read_bytes(), object_pairs_hook=unique)
         if not isinstance(doc, dict):
             raise ValueError('expected a JSON object')
         return doc
@@ -113,25 +113,26 @@ def lane_rows(doc, fname, key):
     return rows, None
 
 
+def receipt_shaped_file(path):
+    # Use the JSON decoder's actual UTF-8/16/32 acceptance, including BOMs;
+    # a filename, encoding, or prefix optimization must not hide a copy.
+    try:
+        data = json.loads(path.read_bytes())
+    except ValueError:
+        return False
+    return isinstance(data, dict) and {'case', 'expected_exit', 'actual_exit', 'candidate_identity', 'result'} <= data.keys()
+
+
 def nested_offline_receipts(bundle):
-    # Preserve V10's deliberate member link and do not follow it. A retained
-    # fixture may contain arbitrary data; only receipt-shaped JSON is forbidden
-    # anywhere below the driver's top-level receipt namespace.
-    required = {'case', 'expected_exit', 'actual_exit', 'candidate_identity', 'result'}
+    # The retained fixtures may contain arbitrary data, including V10's
+    # deliberately dangling symlink. Never dereference that link.
     for member in sorted(bundle.rglob('*')):
-        if member.is_symlink() or not member.is_file():
-            continue
-        try:
-            with member.open('rb') as handle:
-                prefix = handle.read(256).lstrip()
-                if prefix and not prefix.startswith(b'{'):
-                    continue
-                handle.seek(0)
-                data = json.load(handle)
-        except ValueError:
-            continue
-        if isinstance(data, dict) and required <= data.keys():
-            yield member.relative_to(bundle.parent)
+        if member.is_symlink():
+            if (bundle.name, member.parent.name, member.readlink().as_posix()) != (
+                    'V10-symlink-member-bundle', 'events', 'synthetic-link-target.jsonl'):
+                yield f'{member.relative_to(bundle.parent)}: unexpected fixture symlink'
+        elif member.is_file() and receipt_shaped_file(member):
+            yield f'{member.relative_to(bundle.parent)}: offline receipt nested in fixture bundle'
 
 
 def offline_receipts(directory, binding, offline_required, problems):
@@ -146,16 +147,14 @@ def offline_receipts(directory, binding, offline_required, problems):
         if path.name in OFFLINE_METADATA:
             if not path.is_file() or path.is_symlink():
                 problems.append(f'{path.name}: expected regular offline metadata')
-            elif path.read_bytes().lstrip().startswith(b'{'):
-                if 'case' in object_json(path, problems):
-                    problems.append(f'{path.name}: offline receipt under metadata filename')
+            elif receipt_shaped_file(path):
+                problems.append(f'{path.name}: offline receipt under metadata filename')
             continue
         if path.is_dir() and not path.is_symlink():
             if path.name not in OFFLINE_BUNDLES:
                 problems.append(f'{path.name}: unexpected offline artifact directory')
             else:
-                problems.extend(f'{member}: offline receipt nested in fixture bundle'
-                                for member in nested_offline_receipts(path))
+                problems.extend(nested_offline_receipts(path))
             continue
         if path.name in OFFLINE_INPUT_JSON:
             if 'case' in object_json(path, problems):

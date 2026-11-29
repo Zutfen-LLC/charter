@@ -255,6 +255,20 @@ class C09ReceiptTests(unittest.TestCase):
                 self.refusal(problem)
                 shutil.rmtree(target)
 
+    def test_encoded_copies_cannot_evade_the_census(self):
+        bundle = self.off / 'positive-bundle'
+        bundle.mkdir()
+        doc = json.dumps(self.get(self.filename('V01-intact-positive-control')))
+        for path, problem in [(bundle/'hidden-copy', 'offline receipt nested in fixture bundle'),
+                              (self.off/'run.log', 'offline receipt under metadata filename')]:
+            for encoding in ('utf-8-sig', 'utf-16', 'utf-32'):
+                with self.subTest(path=path.name, encoding=encoding):
+                    path.write_bytes(doc.encode(encoding))
+                    try:
+                        self.refusal(problem)
+                    finally:
+                        path.unlink()
+
     def test_legacy_candidate_claims_cannot_conflict_with_binding(self):
         name = 'c09-races.json'
         self.put(name, dict(self.get(name), candidate_head='0'*40))
