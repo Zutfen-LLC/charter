@@ -281,6 +281,12 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 	// after each disposition. Go's testing package still runs this defer on
 	// t.Fatal, so an assertion failure cannot erase earlier evidence. If the
 	// guest is externally killed, the latest durable receipt remains useful.
+	filter := os.Getenv("C09_DRILL_SUBTEST")
+	run := func(name string, fn func(*testing.T)) {
+		if filter == "" || strings.Contains(name, filter) {
+			t.Run(name, fn)
+		}
+	}
 	results := map[string]map[string]any{}
 	for _, id := range []string{"P01", "P02", "P03", "P04", "P05", "E01", "E02", "E03", "E04", "E05", "E06", "E07", "E08"} {
 		results[id] = map[string]any{"status": "IN_PROGRESS", "note": "scenario has not recorded a verified disposition"}
@@ -322,7 +328,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		}
 	}
 
-	t.Run("CONC-01-placement-vs-snapshot", func(t *testing.T) {
+	run("CONC-01-placement-vs-snapshot", func(t *testing.T) {
 		f := fresh("01")
 		entered, release := make(chan struct{}), make(chan struct{})
 		rs.Store.Hooks.AtEpochLock = func(stage, _, matter string) {
@@ -364,7 +370,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 			assertNoPackage(t, "c09-race-01-export")
 		}
 	})
-	t.Run("CONC-02-release-vs-snapshot", func(t *testing.T) {
+	run("CONC-02-release-vs-snapshot", func(t *testing.T) {
 		f := fresh("02")
 		hold := place(f, "c09-race-02-hold")
 		if _, e := h.rs.Release(ctx, requester, hold.ID, "synthetic release"); e != nil {
@@ -376,7 +382,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		}
 		assertNoPackage(t, "c09-race-02-export")
 	})
-	t.Run("CONC-03-release-vs-generation", func(t *testing.T) {
+	run("CONC-03-release-vs-generation", func(t *testing.T) {
 		f := fresh("03")
 		hold := place(f, "c09-race-03-hold")
 		r := request(f, "c09-race-03-export")
@@ -389,7 +395,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		}
 		assertNoPackage(t, r.ID)
 	})
-	t.Run("CONC-04-release-vs-publication", func(t *testing.T) {
+	run("CONC-04-release-vs-publication", func(t *testing.T) {
 		f := fresh("04")
 		hold := place(f, "c09-race-04-hold")
 		r := request(f, "c09-race-04-export")
@@ -416,7 +422,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		}
 		assertNoPackage(t, r.ID)
 	})
-	t.Run("CONC-05-release-vs-retrieval", func(t *testing.T) {
+	run("CONC-05-release-vs-retrieval", func(t *testing.T) {
 		f := fresh("05")
 		hold := place(f, "c09-race-05-hold")
 		r := request(f, "c09-race-05-export")
@@ -429,7 +435,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		}
 		assertNoPackage(t, r.ID)
 	})
-	t.Run("CONC-06-scope-change-vs-approval", func(t *testing.T) {
+	run("CONC-06-scope-change-vs-approval", func(t *testing.T) {
 		f := fresh("06")
 		hold := place(f, "c09-race-06-hold")
 		r := request(f, "c09-race-06-export")
@@ -441,7 +447,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		}
 		assertNoPackage(t, r.ID)
 	})
-	t.Run("CONC-07-scope-change-vs-generation", func(t *testing.T) {
+	run("CONC-07-scope-change-vs-generation", func(t *testing.T) {
 		f := fresh("07")
 		hold := place(f, "c09-race-07-hold")
 		r := request(f, "c09-race-07-export")
@@ -469,7 +475,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 	// phases (lease acquired, publication not yet attempted) - the exact
 	// window a concurrent mutation can win. The linearization winner is
 	// forced, never observed by chance.
-	t.Run("CONC-02-release-vs-snapshot-concurrent", func(t *testing.T) {
+	run("CONC-02-release-vs-snapshot-concurrent", func(t *testing.T) {
 		f := fresh("02c")
 		hold := place(f, "c09-race-02c-hold")
 		entered, proceed := make(chan struct{}), make(chan struct{})
@@ -514,7 +520,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		}
 		assertNoPackage(t, "c09-race-02c-export")
 	})
-	t.Run("CONC-03-release-vs-generation-concurrent", func(t *testing.T) {
+	run("CONC-03-release-vs-generation-concurrent", func(t *testing.T) {
 		f := fresh("03c")
 		hold := place(f, "c09-race-03c-hold")
 		r := request(f, "c09-race-03c-export")
@@ -538,7 +544,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		}
 		assertNoPackage(t, r.ID)
 	})
-	t.Run("CONC-05-release-vs-retrieval-concurrent", func(t *testing.T) {
+	run("CONC-05-release-vs-retrieval-concurrent", func(t *testing.T) {
 		f := fresh("05c")
 		hold := place(f, "c09-race-05c-hold")
 		r := request(f, "c09-race-05c-export")
@@ -586,7 +592,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 			t.Fatal("post-release retrieval delivered bytes")
 		}
 	})
-	t.Run("CONC-06-scope-change-vs-approval-concurrent", func(t *testing.T) {
+	run("CONC-06-scope-change-vs-approval-concurrent", func(t *testing.T) {
 		f := fresh("06c")
 		hold := place(f, "c09-race-06c-hold")
 		r := request(f, "c09-race-06c-export")
@@ -626,7 +632,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		}
 		assertNoPackage(t, r.ID)
 	})
-	t.Run("CONC-07-scope-change-vs-generation-concurrent", func(t *testing.T) {
+	run("CONC-07-scope-change-vs-generation-concurrent", func(t *testing.T) {
 		f := fresh("07c")
 		hold := place(f, "c09-race-07c-hold")
 		r := request(f, "c09-race-07c-export")
@@ -648,7 +654,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		}
 		assertNoPackage(t, r.ID)
 	})
-	t.Run("CONC-08-capture-vs-snapshot", func(t *testing.T) {
+	run("CONC-08-capture-vs-snapshot", func(t *testing.T) {
 		f := fresh("08")
 		place(f, "c09-race-08-hold")
 		admitted, finish := make(chan struct{}), make(chan struct{})
@@ -672,7 +678,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		}
 		assertNoPackage(t, "c09-race-08-export")
 	})
-	t.Run("CONC-09-disposal-vs-snapshot", func(t *testing.T) {
+	run("CONC-09-disposal-vs-snapshot", func(t *testing.T) {
 		f := fresh("09")
 		hold := place(f, "c09-race-09-hold")
 		var until time.Time
@@ -745,7 +751,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		}
 		assertNoPackage(t, "c09-race-09-export")
 	})
-	t.Run("CONC-10-disposal-vs-generation", func(t *testing.T) {
+	run("CONC-10-disposal-vs-generation", func(t *testing.T) {
 		f := fresh("10")
 		hold := place(f, "c09-race-10-hold")
 		r := request(f, "c09-race-10-export")
@@ -782,7 +788,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		}
 		assertNoPackage(t, r.ID)
 	})
-	t.Run("CONC-11-overlapping-holds", func(t *testing.T) {
+	run("CONC-11-overlapping-holds", func(t *testing.T) {
 		f := fresh("11")
 		a := place(f, "c09-race-11-hold-a")
 		place(f, "c09-race-11-hold-b")
@@ -813,7 +819,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		}
 		cancelExport(r.ID)
 	})
-	t.Run("CONC-12-cross-matter-shared-version-disposal", func(t *testing.T) {
+	run("CONC-12-cross-matter-shared-version-disposal", func(t *testing.T) {
 		a := fresh("12a")
 		bfix := h.capture("12b", "content 12a")
 		if a.matter == bfix.matter {
@@ -963,7 +969,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 	// C09 matrix rows: the ported CONC cases supply the deterministic
 	// boundary machinery; the cases below complete the frozen RACE-lane
 	// operations and record receipt rows for every exercised scenario.
-	t.Run("P01-hold-placement-vs-expiry", func(t *testing.T) {
+	run("P01-hold-placement-vs-expiry", func(t *testing.T) {
 		f := fresh("p01")
 		waitPastNativeDeadline(t, f)
 		entered, release := make(chan struct{}), make(chan struct{})
@@ -1009,7 +1015,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		}
 		record("P01", map[string]any{"linearization": "sweep eligibility committed first; hold committed after and governs disposal", "begin_purge": state, "begin_purge_err": fmt.Sprint(e), "hold_state": got.hold.State, "native_versions_present": true})
 	})
-	t.Run("P02-hold-placement-vs-conditional-disposal", func(t *testing.T) {
+	run("P02-hold-placement-vs-conditional-disposal", func(t *testing.T) {
 		f := fresh("p02")
 		waitPastNativeDeadline(t, f)
 		if _, e := rs.Sweep(ctx, requester); e != nil {
@@ -1066,7 +1072,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		}
 		record("P02", map[string]any{"disposal_wins": "racing placement observed blocked at the finish_purge epoch boundary; no resurrection; physical absence verified", "hold_wins": map[string]any{"begin_purge": gstate, "err": fmt.Sprint(gerr)}, "boundary": "finish_purge epoch lock"})
 	})
-	t.Run("P03-hold-release-racing-capture", func(t *testing.T) {
+	run("P03-hold-release-racing-capture", func(t *testing.T) {
 		f := fresh("p03")
 		hold := place(f, "p03-hold")
 		entered, release := make(chan struct{}), make(chan struct{})
@@ -1134,7 +1140,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		}
 		record("P03", map[string]any{"boundary": "BeforeNativeProtect between claims-commit and native mutation", "capture_completed": true, "native_hold_states": holdStates, "compliance_retention": "valid on all new versions"})
 	})
-	t.Run("P05-interrupt-partial-disposal", func(t *testing.T) {
+	run("P05-interrupt-partial-disposal", func(t *testing.T) {
 		f := fresh("p05")
 		waitPastNativeDeadline(t, f)
 		if _, e := rs.Sweep(ctx, requester); e != nil {
@@ -1182,7 +1188,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		}
 		record("P05", map[string]any{"status": "PARTIAL", "interruption": "native protection refusal before first successful exact-version deletion; no child-process termination", "interruption_durable": true, "item_state_during_interruption": itemState, "recovery": recovered, "physical_absence_after_recovery": true})
 	})
-	t.Run("E03-revocation-before-publication", func(t *testing.T) {
+	run("E03-revocation-before-publication", func(t *testing.T) {
 		f := fresh("e03")
 		place(f, "e03-hold")
 		r := request(f, "e03-export")
@@ -1237,7 +1243,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		cancelExport(r2.ID)
 		record("E03", map[string]any{"barrier": "PublishExport verify after package staging", "revoked_publication": "ErrForbidden", "ready_audit_rows": readyAudits, "durable_package": "absent", "authorized_control": "Generate published after grant restoration"})
 	})
-	t.Run("E04-revocation-before-retrieval", func(t *testing.T) {
+	run("E04-revocation-before-retrieval", func(t *testing.T) {
 		f := fresh("e04")
 		place(f, "e04-hold")
 		r := request(f, "e04-export")
@@ -1288,7 +1294,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		cancelExport(r2.ID)
 		record("E04", map[string]any{"revoked_retrieval": "refused at delivery authorization", "bytes_delivered_to_revoked": 0, "delivery_audit_rows": deliveries, "grant_binding": "delivery checks the approving grant identity (granted_at); the re-granted role cannot deliver the revoked package", "positive_after_regrant": "fresh export delivered under the restored grant"})
 	})
-	t.Run("E05-interrupted-generation", func(t *testing.T) {
+	run("E05-interrupted-generation", func(t *testing.T) {
 		f := fresh("e05")
 		place(f, "e05-hold")
 		r := request(f, "e05-export")
@@ -1326,7 +1332,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		cancelExport(r.ID)
 		record("E05", map[string]any{"interrupted_state": state, "second_attempt_while_leased": "refused", "recovery": "fresh generation published after RecordExportAttemptFailure"})
 	})
-	t.Run("E06-failed-publication-audit", func(t *testing.T) {
+	run("E06-failed-publication-audit", func(t *testing.T) {
 		f := fresh("e06")
 		place(f, "e06-hold")
 		r := request(f, "e06-export")
@@ -1368,7 +1374,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		}
 		record("E06", map[string]any{"audit_fault": "export.ready trigger on audit_log", "state_after_fault": state, "package_bytes_after_fault": pkg == nil, "recovery": "published after fault cleared"})
 	})
-	t.Run("E07-stale-generation-worker", func(t *testing.T) {
+	run("E07-stale-generation-worker", func(t *testing.T) {
 		f := fresh("e07")
 		place(f, "e07-hold")
 		r := request(f, "e07-export")
@@ -1436,7 +1442,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		cancelExport(r.ID)
 		record("E07", map[string]any{"expired_first_lease_reconciled": true, "first_token": staleToken, "second_current_token": currentToken, "stale_attempt": "ErrExportConflict", "attempt_token_state_readbacks": "generating/current then ready/cleared", "ready_audit_rows": readyAudits, "retrievable_package": "second complete generation only"})
 	})
-	t.Run("E08-expired-and-cancelled-retrieval", func(t *testing.T) {
+	run("E08-expired-and-cancelled-retrieval", func(t *testing.T) {
 		f := fresh("e08")
 		place(f, "e08-hold")
 		r := request(f, "e08-cancelled")
