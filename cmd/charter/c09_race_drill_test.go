@@ -1345,18 +1345,8 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		if state, e := rs.Store.BeginPurge(ctx, disposer, f.turn, nil); e != nil || state != records.ItemPurging {
 			t.Fatalf("P05 begin purge: %s %v", state, e)
 		}
-		plan, e := rs.Store.PlanOf(ctx, tenant, f.turn)
-		if e != nil || len(plan) < 2 || len(plan) != len(f.refs) {
-			t.Fatalf("P05 disposal plan not durable or too small: rows=%d refs=%d err=%v", len(plan), len(f.refs), e)
-		}
-		planned := 0
-		for _, row := range plan {
-			if row.Disposition == "planned" {
-				planned++
-			}
-		}
-		if planned != len(plan) {
-			t.Fatalf("P05 plan has %d of %d rows planned before any delete", planned, len(plan))
+		if len(f.refs) < 2 {
+			t.Fatalf("P05 fixture has %d versions; a partial disposal needs at least two", len(f.refs))
 		}
 		// Fault: a separate test-binary process (the interrupted worker)
 		// runs the production fenced conditional delete and exits 70 right
@@ -1399,9 +1389,11 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		if itemState != records.ItemPurging {
 			t.Fatalf("P05 item state after the crash = %s", itemState)
 		}
-		plan, e = rs.Store.PlanOf(ctx, tenant, f.turn)
-		if e != nil {
-			t.Fatal(e)
+		// Phase 1 of the finish (the durable plan) committed before the
+		// deletes; phase 2 died with the worker, so no disposition committed.
+		plan, e := rs.Store.PlanOf(ctx, tenant, f.turn)
+		if e != nil || len(plan) != len(f.refs) {
+			t.Fatalf("P05 durable plan rows=%d refs=%d err=%v", len(plan), len(f.refs), e)
 		}
 		for _, row := range plan {
 			if row.Disposition != "planned" {
