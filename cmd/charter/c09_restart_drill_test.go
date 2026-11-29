@@ -105,6 +105,16 @@ func TestC09NativeRestartDrill(t *testing.T) {
 		if crash["exit_code"] != float64(70) || crash["stage"] != tc.point {
 			t.Fatalf("%s crashed at unexpected boundary: %v", tc.id, crash)
 		}
+		redPath := filepath.Join(root, "red-"+tc.id+".log")
+		red := exec.Command(os.Args[0], "-test.v", "-test.run=^TestC09NativeRestartDrill$", "-test.timeout=5m")
+		red.Env = append(os.Environ(), "C09_RESTART_CHILD=skip-recovery", "C09_RESTART_CASE="+tc.id, "C09_RESTART_FIXTURE="+fp)
+		redOut, redErr := red.CombinedOutput()
+		if redErr == nil || !strings.Contains(string(redOut), "mutation detected: open turn remains nonterminal") {
+			t.Fatalf("%s recovery-skip RED control not observed (err=%v): %s", tc.id, redErr, redOut)
+		}
+		if err = os.WriteFile(redPath, redOut, 0600); err != nil {
+			t.Fatal(err)
+		}
 		before := c09RestartCount(t, fx.Witness)
 		want := 1
 		if tc.id == "G09" {
@@ -121,6 +131,7 @@ func TestC09NativeRestartDrill(t *testing.T) {
 			t.Fatal(err)
 		}
 		got["crash_stage"], got["crash_pid"], got["crash_exit_code"] = crash["stage"], crash["pid"], crash["exit_code"]
+		got["red_log"] = filepath.Base(redPath)
 		got["provider_calls_before_restart"] = before
 		if c09RestartCount(t, fx.Witness) != before || got["provider_calls_after"] != float64(before) {
 			t.Fatalf("%s retried provider: %v", tc.id, got)
@@ -132,7 +143,7 @@ func TestC09NativeRestartDrill(t *testing.T) {
 		if got["output_recorded"] != shouldCapture {
 			t.Fatalf("%s output_recorded=%v want %t", tc.id, got["output_recorded"], shouldCapture)
 		}
-		rows = append(rows, c09RestartRow{ID: tc.id, Status: "PASS", Operation: tc.point, Expected: map[string]string{"durable": "normal restart terminalizes conservatively; no provider retry", "physical": "independently read exact retained versions", "disclosure": "provider witness classified independently; response withheld"}, Actual: got, Evidence: []string{"provider-witness.jsonl", "recovery.json"}})
+		rows = append(rows, c09RestartRow{ID: tc.id, Status: "PASS", Operation: tc.point, Expected: map[string]string{"durable": "normal restart terminalizes conservatively; no provider retry", "physical": "independently read exact retained versions", "disclosure": "provider witness classified independently; response withheld"}, Actual: got, Evidence: []string{"provider-witness.jsonl", "recovery.json", filepath.Base(redPath), "crash.json"}})
 	}
 	b, err := json.MarshalIndent(map[string]any{"candidate": os.Getenv("C09_REPO_HEAD"), "recovery_mode": "fresh test-binary process; production RetentionBackend and Recorder.Recover", "scenarios": rows}, "", "  ")
 	if err != nil {
@@ -231,6 +242,17 @@ func c09RestartChild(t *testing.T, role string) {
 		}, gate)
 		t.Fatalf("%s crash boundary not reached", id)
 	}
+	if role == "skip-recovery" {
+		open, err := backend.OpenTurns(ctx, time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(open) != 1 {
+			t.Fatalf("mutated recovery setup has %d open turns, want 1", len(open))
+		}
+		t.Errorf("mutation detected: open turn remains nonterminal after recovery was skipped")
+		return
+	}
 	if role != "recover" {
 		t.Fatalf("unknown child role %q", role)
 	}
@@ -242,6 +264,54 @@ func c09RestartChild(t *testing.T, role string) {
 		t.Fatalf("open turns before recovery=%d want 1", len(open))
 	}
 	fx.Turn = open[0].TurnID
+	beforeEvents, err := backend.Load(ctx, fx.Tenant, fx.Turn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(beforeEvents) == 0 || c09RestartType(beforeEvents[len(beforeEvents)-1]) == evidence.TypeTurnInterrupted || c09RestartType(beforeEvents[len(beforeEvents)-1]) == evidence.TypeTurnCompleted {
+		t.Fatalf("crashed turn is not durably open: %v", c09RestartTypes(beforeEvents))
+	}
+	beforeRefs, err := backend.TurnVersionRefs(ctx, fx.Tenant, fx.Turn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeVersions := make([]map[string]any, 0, len(beforeRefs))
+	for _, r := range beforeRefs {
+		v, e := native.Read(ctx, r.Key, r.Version)
+		if e != nil || v.ID != r.Version || v.Mode != "COMPLIANCE" {
+			t.Fatalf("crash-time exact version readback failed for %s: %v", r.Version, e)
+		}
+		beforeVersions = append(beforeVersions, map[string]any{"key": r.Key, "version": r.Version, "mode": v.Mode, "sha256": evidence.SHA256(v.Data)})
+	}
+	beforeCaptured := false
+	beforeAccepted := false
+	beforeIntent := false
+	beforeReserved := false
+	for _, e := range beforeEvents {
+		switch c09RestartType(e) {
+		case "output_recorded":
+			beforeCaptured = true
+		case "provider_accepted":
+			beforeAccepted = true
+		case "disclosure_intent":
+			beforeIntent = true
+		case "usage_reserved":
+			beforeReserved = true
+		}
+	}
+	if !beforeIntent || !beforeReserved {
+		t.Fatalf("%s crash boundary lacks durable intent/reservation: %v", id, c09RestartTypes(beforeEvents))
+	}
+	if c09RestartCount(t, fx.Witness) != map[string]int{"G09": 0, "G10": 1, "G11": 1}[id] {
+		t.Fatalf("crash-time provider witness mismatch for %s", id)
+	}
+	crashState := map[string]any{"admission_open": true, "event_types": c09RestartTypes(beforeEvents), "disclosure_intent_durable": beforeIntent, "reservation_durable": beforeReserved, "provider_accepted_event": beforeAccepted, "output_recorded": beforeCaptured, "provider_witness_count": c09RestartCount(t, fx.Witness), "exact_versions_verified": len(beforeRefs) > 0 && len(beforeVersions) == len(beforeRefs), "exact_versions": beforeVersions}
+	if id == "G11" && (!beforeAccepted || !beforeCaptured) {
+		t.Fatalf("G11 crash boundary lacks provider acceptance/capture evidence: %v", crashState)
+	}
+	if id != "G11" && beforeCaptured {
+		t.Fatalf("%s fabricated captured output before recovery", id)
+	}
 	n, err := rec.Recover(ctx, time.Time{})
 	if err != nil {
 		t.Fatal(err)
@@ -286,7 +356,7 @@ func c09RestartChild(t *testing.T, role string) {
 	if id == "G10" || id == "G11" {
 		classification = "disclosed_observed"
 	}
-	if err = c09RestartWriteJSON(fx.Receipt, map[string]any{"pid": os.Getpid(), "recovery_pid": os.Getpid(), "recovered_open_turns": n, "terminal": terminal, "terminal_type": c09RestartType(evs[len(evs)-1]), "output_recorded": captured, "disclosure_classification": classification, "recorder_disclosure_derivation": evidence.DeriveDisclosure(evs), "provider_calls_after": c09RestartCount(t, fx.Witness), "exact_versions_verified": verified, "exact_versions": versions, "response_state": "withheld", "accounting_events": c09RestartTypes(evs), "fresh_process_recovery": true}); err != nil {
+	if err = c09RestartWriteJSON(fx.Receipt, map[string]any{"pid": os.Getpid(), "recovery_pid": os.Getpid(), "recovered_open_turns": n, "terminal": terminal, "terminal_type": c09RestartType(evs[len(evs)-1]), "output_recorded": captured, "disclosure_classification": classification, "recorder_disclosure_derivation": evidence.DeriveDisclosure(evs), "provider_calls_after": c09RestartCount(t, fx.Witness), "crash_time_state": crashState, "exact_versions_verified": verified, "exact_versions": versions, "response_state": "withheld", "accounting_events": c09RestartTypes(evs), "fresh_process_recovery": true}); err != nil {
 		t.Fatal(err)
 	}
 }
