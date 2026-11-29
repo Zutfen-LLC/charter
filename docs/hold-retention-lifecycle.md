@@ -423,3 +423,28 @@ readback.
   A retryable hold still fences disposal. Durable establishment reports
   describe their scope revision; recovery retries pending or failed
   establishment and verifies protection for effective holds.
+
+## Retention and grace bounds (PP02)
+
+`PUT` of the tenant retention policy accepts `retention_seconds` in
+`1 .. 3,153,600,000` (100 years of 365 days) and `grace_seconds` in
+`0 .. 315,360,000` (10 years). Out-of-range requests return HTTP 400 and
+change nothing. The same bounds are enforced in the store and by database
+constraints (migration `0011_retention_bounds.sql`), and every
+seconds-to-duration conversion is checked, so arithmetic cannot overflow.
+A materialized `retention_expires_at` must be finite, after `recorded_at` and
+before year 10000; it is fixed at first catalog sighting and never shortened by
+a later policy change.
+
+Historical data is never rewritten. The constraints are `NOT VALID` (they bind
+new writes only). A persisted policy or materialized expiry outside the bounds
+makes sweep and purge approval fail closed (HTTP 409) rather than clamping to
+a default; an operator must reconcile the row explicitly (then optionally
+`VALIDATE CONSTRAINT`). Inventory query for legacy rows:
+
+```sql
+SELECT tenant_id FROM retention_policies
+ WHERE NOT (retention_seconds BETWEEN 1 AND 3153600000 AND grace_seconds BETWEEN 0 AND 315360000);
+SELECT tenant_id, turn_id FROM retention_items
+ WHERE NOT (retention_expires_at > recorded_at AND retention_expires_at < '10000-01-01+00');
+```

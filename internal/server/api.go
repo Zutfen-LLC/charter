@@ -202,7 +202,9 @@ func (a *Auth) fail(w http.ResponseWriter, err error) {
 		deny(w, http.StatusNotFound, "not found")
 	case errors.Is(err, store.ErrForbidden):
 		deny(w, http.StatusForbidden, "forbidden")
-	case errors.Is(err, records.ErrConflict), errors.Is(err, records.ErrBlockedStorage):
+	case errors.Is(err, records.ErrPolicyBounds):
+		deny(w, http.StatusBadRequest, "retention or grace value out of range")
+	case errors.Is(err, records.ErrConflict), errors.Is(err, records.ErrBlockedStorage), errors.Is(err, records.ErrInvalidObligation):
 		deny(w, http.StatusConflict, "conflict")
 	default:
 		a.Logf("internal: %v", err)

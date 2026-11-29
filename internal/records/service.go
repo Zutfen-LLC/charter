@@ -777,9 +777,12 @@ func (s *Service) establish(ctx context.Context, h *Hold) (Report, error) {
 				return report, err
 			}
 		}
-		expires := t.RecordedAt.Add(time.Duration(policy.RetentionSeconds) * time.Second)
-		if known {
-			expires = item.ExpiresAt
+		expires := item.ExpiresAt
+		if !known {
+			var err error
+			if expires, err = checkedExpiry(t.RecordedAt, policy.RetentionSeconds); err != nil {
+				return report, err
+			}
 		}
 		report.Items = append(report.Items, ReportedItem{
 			TurnID: t.TurnID, Custodian: t.CustodianID, RecordedAt: t.RecordedAt,
