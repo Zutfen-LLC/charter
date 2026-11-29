@@ -302,8 +302,10 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	if foreignTenantRows != 1 || primaryTenantRows != 0 {
 		t.Fatalf("foreign artifact tenant scope changed: foreign=%d primary=%d", foreignTenantRows, primaryTenantRows)
 	}
-	must(foreignStop())
-	foreignStop = nil
+	// Restart the primary pilot; the foreign pilot keeps serving so its
+	// later restart is a real restart rather than a fresh start.
+	must(pilotStop())
+	pilotStop = nil
 	pilotStop, err = startC09Pilot(ctx, c, connector, client, addr, observe, func(w routing.ProviderWitness) {
 		witnessMu.Lock()
 		defer witnessMu.Unlock()
@@ -446,8 +448,8 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	otherReviewerDelivery := do("GET", path+"/package", "other-reviewer", "", nil, 404)
 	unrelatedAudit := assertDenialAudit(tenant, users["other-reviewer"], "retrieve", otherReviewerDelivery.Status, exportID)
 	do("GET", "/v1/exports/"+exportID+"/package", "foreign", "", nil, 401)
-	must(pilotStop())
-	pilotStop = nil
+	must(foreignStop())
+	foreignStop = nil
 	foreignStop, err = startC09Pilot(ctx, foreignCfg, connector, client, foreignAddr, observe, func(w routing.ProviderWitness) {
 		witnessMu.Lock()
 		defer witnessMu.Unlock()
