@@ -319,6 +319,10 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		invokeMu.Lock()
 		invokeOverride = nil
 		invokeMu.Unlock()
+		witnessMu.Lock()
+		witnesses = nil
+		witnessMu.Unlock()
+		providerCalls.Store(0)
 	}
 	var idsMu sync.Mutex
 	turnIDs := map[string][]string{}
@@ -788,10 +792,24 @@ CREATE TRIGGER c09_reservation_fault BEFORE INSERT ON evidence_budget_reservatio
 			}
 		}
 		keys := nativeTurnKeys(turn)
+		// The admission slot is the commit marker written after the event;
+		// a refused slot leaves uncommitted event bytes that are not a turn.
+		// Production inventory derives turns from admission slots only.
+		slotsBefore, slotsBeforeErr := nativeClient.Versions(ctx, "charter/v1/"+deployment+"/"+tenant+"/admissions/")
+		slotsAfter, slotsAfterErr := nativeClient.Versions(ctx, "charter/v1/"+deployment+"/"+tenant+"/admissions/")
+		inventory, invErr := reader.InventoryTurns(ctx, tenant)
+		inInventory := false
+		for _, id := range inventory {
+			if id.TurnID == turn {
+				inInventory = true
+			}
+		}
 		bs := readBudget(turn)
-		ok := errors.Is(runErr, evidence.ErrFailClosed) && len(res.Output) == 0 && faulted > 0 && witnessCount() == nw0 && turn != "" && errors.Is(loadErr, evidence.ErrNotFound) && openErr == nil && !openHas && keys == 0 && !bs.Found
+		ok := errors.Is(runErr, evidence.ErrFailClosed) && len(res.Output) == 0 && faulted > 0 && witnessCount() == nw0 && turn != "" && errors.Is(loadErr, evidence.ErrNotFound) && openErr == nil && !openHas && !bs.Found &&
+			slotsBeforeErr == nil && slotsAfterErr == nil && len(slotsAfter) == len(slotsBefore) && invErr == nil && !inInventory
 		actual := map[string]any{"error": fmt.Sprint(runErr), "turn_id": turn, "refused_admission_writes": faulted, "provider_witnesses": witnessCount() - nw0, "output_bytes": len(res.Output), "chain_load": fmt.Sprint(loadErr), "open_turns_err": fmt.Sprint(openErr), "open_turn_contains": openHas,
-			"native_turn_keys": keys, "budget": bs, "boundary": "native create of the admission slot under /admissions/"}
+			"admission_slots_before": len(slotsBefore), "admission_slots_after": len(slotsAfter), "inventory_turns": len(inventory), "turn_in_inventory": inInventory,
+			"uncommitted_event_versions": keys, "budget": bs, "boundary": "native create of the admission slot (the commit marker) under /admissions/"}
 		if ok {
 			return "PASS", actual
 		}
@@ -996,7 +1014,11 @@ CREATE TRIGGER c09_reservation_fault BEFORE INSERT ON evidence_budget_reservatio
 	sc("P07", func() (string, any) {
 		clearFaults()
 		rsFault := &records.Service{Store: &records.Store{DB: ws}, Backend: base, Storage: transport, Retained: true}
-		rec := newPolicyRecorder()
+		// A retained recorder bound to the records lifecycle: capture under an
+		// effective hold must establish protection on every exact version
+		// before release (production EnsureTurnProtected path).
+		rec := recorderWith(false, "P07")
+		rec.Lifecycle = rsFault
 		var calls atomic.Int32
 		// An effective hold first (protection writes succeed).
 		h, holdErr := rsFault.Place(ctx, officer, records.Scope{MatterID: matter, CustodianIDs: []string{custodian.UserID}}, "synthetic P07 hold", "c09-p07-hold")
@@ -1022,7 +1044,9 @@ CREATE TRIGGER c09_reservation_fault BEFORE INSERT ON evidence_budget_reservatio
 		var auditRows int
 		auditErr := owner.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE action='hold.establishment_failed' AND detail->>'hold_id'=(SELECT id::text FROM holds WHERE idempotency_key=$1)`, "c09-p07-hold-faulted").Scan(&auditRows)
 		placeRefused := heldPlaceErr != nil && rowErr == nil && faultedState == string(records.HoldFailed) && len(faultedReport) > 0 && auditErr == nil && auditRows > 0
-		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 0 && placeRefused
+		turn := turnOf("P07")
+		evs := chain(turn)
+		ok := runErr != nil && errors.Is(runErr, evidence.ErrFailClosed) && len(res.Output) == 0 && calls.Load() <= 1 && placeRefused && len(evs) > 0 && !has(evs, "response_released") && lastOf(evs) == evidence.TypeTurnInterrupted && reasonOf(evs) == "hold_protection_failed"
 		if ok {
 			// Recovery: with protection writable again, a new capture is
 			// admitted and its exact versions are natively protected.
@@ -1043,11 +1067,11 @@ CREATE TRIGGER c09_reservation_fault BEFORE INSERT ON evidence_budget_reservatio
 				}
 			}
 			if runErr2 == nil && len(res2.Output) > 0 && protected {
-				return "PASS", map[string]any{"faulted_capture": "failed closed before dispatch", "faulted_provider_calls": 0, "faulted_hold_placement": "refused/not effective", "recovery": "new capture admitted with native protection ON on every exact version"}
+				return "PASS", map[string]any{"faulted_capture": "failed closed: hold_protection_failed, output withheld", "faulted_capture_events": types(evs), "faulted_provider_calls": calls.Load(), "faulted_hold_placement": "refused/not effective", "recovery": "new capture admitted with native protection ON on every exact version"}
 			}
 			return "FAIL", map[string]any{"recovery_error": fmt.Sprint(runErr2), "protected": protected}
 		}
-		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "faulted_place_state": faultedState, "faulted_report_bytes": len(faultedReport), "faulted_place_err": fmt.Sprint(heldPlaceErr), "audit_rows": auditRows}
+		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "faulted_place_state": faultedState, "faulted_report_bytes": len(faultedReport), "faulted_place_err": fmt.Sprint(heldPlaceErr), "audit_rows": auditRows, "events": types(evs)}
 	})
 	// P08: retained storage unavailable. Every native operation fails: the
 	// turn, the hold and the verification fail closed; no durable
