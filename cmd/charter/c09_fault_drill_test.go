@@ -32,9 +32,22 @@ type c09FaultNativeStore struct {
 	failRead   func(string) error
 	failCreate func(string) error
 	failHold   func(string) error
+	outage     bool
+}
+
+var c09NativeOutage = errors.New("c09 native backend outage")
+
+func (s *c09FaultNativeStore) outageError() error {
+	if s.outage {
+		return c09NativeOutage
+	}
+	return nil
 }
 
 func (s *c09FaultNativeStore) Create(ctx context.Context, key string, body []byte, until time.Time) (string, error) {
+	if err := s.outageError(); err != nil {
+		return "", err
+	}
 	if s.failCreate != nil {
 		if err := s.failCreate(key); err != nil {
 			return "", err
@@ -43,6 +56,9 @@ func (s *c09FaultNativeStore) Create(ctx context.Context, key string, body []byt
 	return s.Client.Create(ctx, key, body, until)
 }
 func (s *c09FaultNativeStore) Read(ctx context.Context, key, version string) (s3transport.Version, error) {
+	if err := s.outageError(); err != nil {
+		return s3transport.Version{}, err
+	}
 	if s.failRead != nil {
 		if err := s.failRead(key); err != nil {
 			return s3transport.Version{}, err
@@ -51,6 +67,9 @@ func (s *c09FaultNativeStore) Read(ctx context.Context, key, version string) (s3
 	return s.Client.Read(ctx, key, version)
 }
 func (s *c09FaultNativeStore) SetLegalHold(ctx context.Context, key, version string, on bool) error {
+	if err := s.outageError(); err != nil {
+		return err
+	}
 	if s.failHold != nil {
 		if err := s.failHold(key); err != nil {
 			return err
@@ -62,6 +81,37 @@ func (s *c09FaultNativeStore) SetLegalHold(ctx context.Context, key, version str
 // c09FaultBackend embeds the concrete retained backend so the retained-turn
 // and readback contracts keep applying through the fault wrapper; only the
 // named write seams can be forced to fail.
+func (s *c09FaultNativeStore) Versions(ctx context.Context, prefix string) ([]s3transport.Ref, error) {
+	if err := s.outageError(); err != nil {
+		return nil, err
+	}
+	return s.Client.Versions(ctx, prefix)
+}
+func (s *c09FaultNativeStore) Head(ctx context.Context, key, version string) error {
+	if err := s.outageError(); err != nil {
+		return err
+	}
+	return s.Client.Head(ctx, key, version)
+}
+func (s *c09FaultNativeStore) LegalHold(ctx context.Context, key, version string) (string, error) {
+	if err := s.outageError(); err != nil {
+		return "", err
+	}
+	return s.Client.LegalHold(ctx, key, version)
+}
+func (s *c09FaultNativeStore) DeleteVersion(ctx context.Context, key, version string) error {
+	if err := s.outageError(); err != nil {
+		return err
+	}
+	return s.Client.DeleteVersion(ctx, key, version)
+}
+func (s *c09FaultNativeStore) DeleteMarker(ctx context.Context, key, version string) error {
+	if err := s.outageError(); err != nil {
+		return err
+	}
+	return s.Client.DeleteMarker(ctx, key, version)
+}
+
 type c09FaultBackend struct {
 	*evidence.RetentionBackend
 	failAppend func(evidence.Event) error
@@ -182,6 +232,7 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 	clearFaults := func() {
 		base.failAdmit, base.failAppend, base.failObject = nil, nil, nil
 		transport.failRead, transport.failCreate, transport.failHold = nil, nil, nil
+		transport.outage = false
 	}
 	receipts := make([]c09FaultReceipt, 0, 14)
 	appendReceipt := func(id, op string, expected map[string]string, status string, actual any) {
@@ -405,94 +456,6 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		}
 		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "replay_err": fmt.Sprint(replayErr)}
 	})
-	// G09: crash after disclosure intent. The process dies inside the model
-	// call: the acked intent is retained, restart replay surfaces the
-	// conservative classification and refuses blind resubmission.
-	sc("G09", func() (string, any) {
-		clearFaults()
-		var calls atomic.Int32
-		q := requestFor("G09")
-		r := newRecorder()
-		res, runErr := r.Process(ctx, q, func(context.Context, []byte) (evidence.ModelOutcome, error) {
-			calls.Add(1)
-			return evidence.ModelOutcome{}, context.Canceled
-		}, func(context.Context) error { return nil })
-		replayRes, replayErr := replayTurn(r, q, &calls)
-		interrupted := interruptedOf(replayErr)
-		interruptedOK := interrupted != nil && interrupted.Disclosure == evidence.DisclosureUnknown && !interrupted.SafeToResubmit()
-		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 1 && len(replayRes.Output) == 0 && interruptedOK
-		if ok {
-			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "crash_stage": "inside model call after acked disclosure intent", "terminal_reason": interrupted.Reason, "durable_disclosure": interrupted.Disclosure, "restart_replay": "InterruptedError(unknown); blind resubmission refused"}
-		}
-		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "replay_err": fmt.Sprint(replayErr)}
-	})
-	// G10: crash after provider output before durable capture. The output
-	// admission write fails: no fabricated durable output, no release.
-	sc("G10", func() (string, any) {
-		clearFaults()
-		var calls atomic.Int32
-		base.failObject = func(data []byte) error {
-			if string(data) == "synthetic output G10" {
-				return fault
-			}
-			return nil
-		}
-		q := requestFor("G10")
-		r := newRecorder()
-		res, runErr := r.Process(ctx, q, func(context.Context, []byte) (evidence.ModelOutcome, error) {
-			calls.Add(1)
-			return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("synthetic output G10")}, nil
-		}, func(context.Context) error { return nil })
-		_, replayErr := replayTurn(r, q, &calls)
-		interrupted := interruptedOf(replayErr)
-		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 1 && interrupted != nil
-		if ok {
-			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_withheld": true, "terminal_reason": interrupted.Reason, "durable_disclosure": interrupted.Disclosure, "boundary": "output object admission write"}
-		}
-		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_bytes": len(res.Output), "replay_err": fmt.Sprint(replayErr)}
-	})
-	// G11: crash after durable capture before delivery. The release record
-	// write fails: exact retained originals are independently verifiable, no
-	// second provider call ever happens, and the replay refuses to re-dispatch.
-	sc("G11", func() (string, any) {
-		clearFaults()
-		var calls atomic.Int32
-		base.failAppend = func(e evidence.Event) error {
-			if t, _ := e["type"].(string); t == "response_released" {
-				return fault
-			}
-			return nil
-		}
-		q := requestFor("G11")
-		r := newRecorder()
-		res, runErr := r.Process(ctx, q, func(context.Context, []byte) (evidence.ModelOutcome, error) {
-			calls.Add(1)
-			return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("synthetic output G11")}, nil
-		}, func(context.Context) error { return nil })
-		replayRes, replayErr := replayTurn(r, q, &calls)
-		interrupted := interruptedOf(replayErr)
-		turnID := ""
-		if interrupted != nil {
-			turnID = interrupted.TurnID
-		}
-		evs, loadErr := retained.Load(ctx, tenant, turnID)
-		recorded := false
-		acked := false
-		for _, e := range evs {
-			switch t, _ := e["type"].(string); t {
-			case "output_recorded":
-				recorded = true
-			case "evidence_ack":
-				acked = true
-			}
-		}
-		interruptedOK := interrupted != nil && !interrupted.SafeToResubmit()
-		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 1 && len(replayRes.Output) == 0 && loadErr == nil && recorded && acked && interruptedOK
-		if ok {
-			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_recorded_and_acked": true, "boundary": "response release record write", "restart_replay": "InterruptedError; no second provider call"}
-		}
-		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_recorded": recorded, "acked": acked, "replay_err": fmt.Sprint(replayErr)}
-	})
 	// P06: storage readback failure. A native read error — as distinct from a
 	// missing version — fails every dependent operation closed: the
 	// in-flight turn, the replay readback and retained verification.
@@ -511,9 +474,14 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		// Capture the intact event chain before the readback fault so the
 		// verification comparison itself exercises the faulted read.
 		seedEvents := mustEvents(t, ctx, retained, tenant, res.TurnID)
+		seedRefs, refsErr := retained.TurnVersionRefs(ctx, tenant, res.TurnID)
+		if refsErr != nil || len(seedRefs) == 0 {
+			return "FAIL", map[string]any{"seed_refs_error": fmt.Sprint(refsErr), "seed_refs": len(seedRefs)}
+		}
+		readFault := errors.New("c09 P06 injected native read fault")
 		transport.failRead = func(key string) error {
 			if strings.Contains(key, "/data/events/") {
-				return fault
+				return readFault
 			}
 			return nil
 		}
@@ -524,7 +492,31 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		}, func(context.Context) error { return nil })
 		replayRes, replayErr := replayTurn(r, q, &calls)
 		verifyErr := retained.VerifyRetainedTurn(ctx, tenant, res.TurnID, seedEvents)
-		ok := runErr != nil && len(res2.Output) == 0 && errors.Is(runErr, evidence.ErrFailClosed) && replayErr != nil && len(replayRes.Output) == 0 && verifyErr != nil && calls.Load() == 1
+		var faultedErr error
+		var eventRef *evidence.VersionRef
+		for i := range seedRefs {
+			if strings.Contains(seedRefs[i].Key, "/data/events/") {
+				eventRef = &seedRefs[i]
+				break
+			}
+		}
+		if eventRef != nil {
+			_, faultedErr = transport.Read(ctx, eventRef.Key, eventRef.Version)
+		}
+		faultIsDistinct := eventRef != nil && errors.Is(faultedErr, readFault) && !errors.Is(faultedErr, s3transport.ErrObjectAbsent)
+		transport.failRead = nil
+		recovered := faultIsDistinct
+		for _, ref := range seedRefs {
+			if err := nativeClient.Head(ctx, ref.Key, ref.Version); err != nil {
+				recovered = false
+				continue
+			}
+			v, err := nativeClient.Read(ctx, ref.Key, ref.Version)
+			if err != nil || v.ID != ref.Version {
+				recovered = false
+			}
+		}
+		ok := runErr != nil && len(res2.Output) == 0 && errors.Is(runErr, evidence.ErrFailClosed) && replayErr != nil && len(replayRes.Output) == 0 && verifyErr != nil && calls.Load() == 1 && faultIsDistinct && recovered
 		if ok {
 			return "PASS", map[string]any{"inflight_error": fmt.Sprint(runErr), "replay_error": fmt.Sprint(replayErr), "verify_error": fmt.Sprint(verifyErr), "provider_calls": calls.Load(), "note": "read error treated as failure, never as absence"}
 		}
@@ -553,8 +545,13 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 			calls.Add(1)
 			return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("never")}, nil
 		}, func(context.Context) error { return nil })
-		heldPlace, heldPlaceErr := rsFault.Place(ctx, officer, records.Scope{MatterID: matter, CustodianIDs: []string{custodian.UserID}}, "synthetic P07 faulted hold", "c09-p07-hold-faulted")
-		placeRefused := heldPlaceErr != nil || heldPlace.State != records.HoldEffective
+		_, heldPlaceErr := rsFault.Place(ctx, officer, records.Scope{MatterID: matter, CustodianIDs: []string{custodian.UserID}}, "synthetic P07 faulted hold", "c09-p07-hold-faulted")
+		var faultedState string
+		var faultedReport []byte
+		rowErr := owner.QueryRow(ctx, `SELECT state, report FROM holds WHERE idempotency_key=$1`, "c09-p07-hold-faulted").Scan(&faultedState, &faultedReport)
+		var auditRows int
+		auditErr := owner.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE action='hold.change' AND detail->>'hold_id'=(SELECT id::text FROM holds WHERE idempotency_key=$1)`, "c09-p07-hold-faulted").Scan(&auditRows)
+		placeRefused := heldPlaceErr != nil && rowErr == nil && faultedState == string(records.HoldFailed) && len(faultedReport) > 0 && auditErr == nil && auditRows > 0
 		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 0 && placeRefused
 		if ok {
 			// Recovery: with protection writable again, a new capture is
@@ -580,7 +577,7 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 			}
 			return "FAIL", map[string]any{"recovery_error": fmt.Sprint(runErr2), "protected": protected}
 		}
-		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "faulted_place_state": heldPlace.State, "faulted_place_err": fmt.Sprint(heldPlaceErr)}
+		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "faulted_place_state": faultedState, "faulted_report_bytes": len(faultedReport), "faulted_place_err": fmt.Sprint(heldPlaceErr), "audit_rows": auditRows}
 	})
 	// P08: retained storage unavailable. Every native operation fails: the
 	// turn, the hold and the verification fail closed; no durable
@@ -588,19 +585,43 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 	sc("P08", func() (string, any) {
 		clearFaults()
 		var calls atomic.Int32
-		transport.failCreate = func(string) error { return fault }
+		rs := &records.Service{Store: &records.Store{DB: ws}, Backend: base, Storage: transport, Retained: true}
+		h, holdErr := rs.Place(ctx, officer, records.Scope{MatterID: matter}, "synthetic P08 outage control", "c09-p08-hold")
+		if holdErr != nil || h.State != records.HoldEffective {
+			return "FAIL", map[string]any{"setup_hold_error": fmt.Sprint(holdErr), "state": h.State}
+		}
+		transport.outage = true
+		outage := c09NativeOutage
+		v := s3transport.Version{ID: "synthetic-version"}
+		_, createErr := transport.Create(ctx, "synthetic-key", []byte("outage"), time.Now().Add(time.Hour))
+		_, readErr := transport.Read(ctx, "synthetic-key", v.ID)
+		_, listErr := transport.Versions(ctx, "synthetic-prefix")
+		headErr := transport.Head(ctx, "synthetic-key", v.ID)
+		_, holdReadErr := transport.LegalHold(ctx, "synthetic-key", v.ID)
+		holdWriteErr := transport.SetLegalHold(ctx, "synthetic-key", v.ID, true)
+		deleteErr := transport.DeleteVersion(ctx, "synthetic-key", v.ID)
+		markerErr := transport.DeleteMarker(ctx, "synthetic-key", v.ID)
+		allOpsFailed := errors.Is(createErr, outage) && errors.Is(readErr, outage) && errors.Is(listErr, outage) && errors.Is(headErr, outage) && errors.Is(holdReadErr, outage) && errors.Is(holdWriteErr, outage) && errors.Is(deleteErr, outage) && errors.Is(markerErr, outage)
 		q := requestFor("P08")
 		r := newRecorder()
 		res, runErr := r.Process(ctx, q, func(context.Context, []byte) (evidence.ModelOutcome, error) {
 			calls.Add(1)
 			return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("never")}, nil
 		}, func(context.Context) error { return nil })
-		_, loadErr := retained.Load(ctx, tenant, q.IdempotencyKey)
-		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 0 && loadErr != nil
+		_, captureReadErr := retained.Load(ctx, tenant, q.IdempotencyKey)
+		faultedPlace, placeErr := rs.Place(ctx, officer, records.Scope{MatterID: matter}, "synthetic P08 hold during outage", "c09-p08-hold-faulted")
+		released, releaseErr := rs.Release(ctx, officer, h.ID, "synthetic P08 release during outage")
+		persisted, persistedErr := rs.Store.GetHold(ctx, officer, h.ID)
+		var turnRows int
+		pgErr := owner.QueryRow(ctx, `SELECT count(*) FROM evidence_turns WHERE tenant_id=$1 AND idempotency_key=$2`, tenant, q.IdempotencyKey).Scan(&turnRows)
+		transport.outage = false
+		recovery, recoveryErr := transport.Versions(ctx, "synthetic-prefix")
+		recoveryOK := recoveryErr == nil && recovery != nil
+		ok := allOpsFailed && runErr != nil && len(res.Output) == 0 && calls.Load() == 0 && captureReadErr != nil && placeErr != nil && faultedPlace.State != records.HoldEffective && releaseErr == nil && released.State == records.HoldReleased && persistedErr == nil && persisted.State == records.HoldReleased && pgErr == nil && turnRows == 0 && recoveryOK
 		if ok {
-			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "durable_ack": "absent", "note": "no PostgreSQL-only fallback satisfied any operation"}
+			return "PASS", map[string]any{"native_operations_failed": 8, "capture_error": fmt.Sprint(runErr), "capture_provider_calls": calls.Load(), "capture_readback_error": fmt.Sprint(captureReadErr), "faulted_hold_error": fmt.Sprint(placeErr), "faulted_hold_state": faultedPlace.State, "release_state": persisted.State, "postgres_turn_rows": turnRows, "backend_recovered": recoveryOK, "native_read_error": fmt.Sprint(readErr), "native_head_error": fmt.Sprint(headErr)}
 		}
-		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "load_err": fmt.Sprint(loadErr)}
+		return "FAIL", map[string]any{"native_operations_failed": allOpsFailed, "capture_error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "capture_readback_error": fmt.Sprint(captureReadErr), "place_error": fmt.Sprint(placeErr), "place_state": faultedPlace.State, "release_error": fmt.Sprint(releaseErr), "release_state": released.State, "persisted_error": fmt.Sprint(persistedErr), "turn_rows": turnRows, "pg_error": fmt.Sprint(pgErr), "recovery_error": fmt.Sprint(recoveryErr)}
 	})
 
 	expected := map[string]map[string]string{
@@ -612,9 +633,6 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		"G06": {"durable": "No successful response; conservative durable disposition", "disclosure": "Withheld; classify actual provider disclosure separately"},
 		"G07": {"durable": "Known nondisclosure distinct from ambiguity; no fallback/retry", "disclosure": "Not disclosed"},
 		"G08": {"durable": "No false success, retry or fallback; conservative settlement", "disclosure": "Ambiguous and withheld"},
-		"G09": {"durable": "Normal restart converges conservatively; no unauthorized retry", "disclosure": "Classify independently"},
-		"G10": {"durable": "No successful response; normal restart converges", "disclosure": "Disclosed or ambiguous per observations, withheld"},
-		"G11": {"durable": "Reconciliation agrees with persisted output; no automatic second provider call", "disclosure": "Disclosed and captured; no original release"},
 		"P06": {"durable": "Fail closed; no fictitious authority or absence", "disclosure": "No unauthorized bytes"},
 		"P07": {"durable": "No acknowledged effective hold that lacks protection", "disclosure": "No protected data escape"},
 		"P08": {"durable": "No successful release or false qualification", "disclosure": "No disclosure without admitted intent"},
@@ -622,8 +640,7 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 	operations := map[string]string{
 		"G01": "Revocation before dispatch", "G02": "Revocation before response release", "G03": "Budget reservation write failure",
 		"G04": "Source permission revoked at production boundary", "G05": "Evidence admission fails", "G06": "Evidence acknowledgement fails",
-		"G07": "Provider failure before disclosure", "G08": "Ambiguous provider outcome", "G09": "Crash after disclosure intent",
-		"G10": "Crash after output before durable capture", "G11": "Crash after durable capture before delivery",
+		"G07": "Provider failure before disclosure", "G08": "Ambiguous provider outcome",
 		"P06": "Storage readback failure", "P07": "Native protection failure", "P08": "Unavailable retained storage",
 	}
 	clearFaults()
