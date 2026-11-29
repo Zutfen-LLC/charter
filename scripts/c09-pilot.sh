@@ -75,6 +75,7 @@ set +e
 docker run --name "$runner" --cap-add SYS_PTRACE --pull=never --network "container:$name" -v "$p:/mnt/rgw-payload:ro" -v "$root/results:/mnt/rgw-evidence" --tmpfs /run/c05-private:rw,mode=0700 \
  -e C04_RUN="$runshort" -e C04_COORDINATION_DATABASE="$coord" -e C04_FOREIGN_COORDINATION_DATABASE="$fcoord" \
  -e "CHARTER_DRILL_OWNER_DSN=postgres://postgres:$POSTGRES_PASSWORD@127.0.0.1:55439/$db?sslmode=require" \
+ -e "CHARTER_DRILL_FOREIGN_OWNER_DSN=postgres://postgres:$POSTGRES_PASSWORD@127.0.0.1:55439/$foreign?sslmode=require" \
  -e "CHARTER_DATABASE_URL=postgres://charter_ws:$wspw@127.0.0.1:55439/$db?sslmode=require" \
  -e "CHARTER_EVIDENCE_DATABASE_URL=postgres://charter_ev:$evpw@127.0.0.1:55439/$db?sslmode=require" \
  -e "CHARTER_BUDGET_DATABASE_URL=postgres://charter_budget:$bpw@127.0.0.1:55439/$db?sslmode=require" \
