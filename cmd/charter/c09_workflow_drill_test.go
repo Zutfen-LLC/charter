@@ -415,8 +415,24 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	otherReviewerDelivery := do("GET", path+"/package", "other-reviewer", "", nil, 404)
 	unrelatedAudit := assertDenialAudit(tenant, users["other-reviewer"], "retrieve", otherReviewerDelivery.Status, exportID)
 	do("GET", "/v1/exports/"+exportID+"/package", "foreign", "", nil, 401)
+	must(pilotStop())
+	pilotStop = nil
+	foreignStop, err = startC09Pilot(ctx, foreignCfg, connector, client, foreignAddr, observe, func(w routing.ProviderWitness) {
+		witnessMu.Lock()
+		defer witnessMu.Unlock()
+		witnesses = append(witnesses, w)
+	})
+	must(err)
 	foreignDenied := foreignDo("/v1/exports/"+exportID+"/package", http.StatusForbidden)
 	foreignAudit := assertDenialAudit(foreignTenant, foreignUser, "retrieve", foreignDenied.Status, exportID)
+	must(foreignStop())
+	foreignStop = nil
+	pilotStop, err = startC09Pilot(ctx, c, connector, client, addr, observe, func(w routing.ProviderWitness) {
+		witnessMu.Lock()
+		defer witnessMu.Unlock()
+		witnesses = append(witnesses, w)
+	})
+	must(err)
 	matterB := ""
 	must(owner.QueryRow(ctx, `SELECT matter_id::text FROM projects WHERE id=$1`, projectB).Scan(&matterB))
 	projectBReq := map[string]any{"project_id": projectB, "matter_id": matterB, "custodian_ids": []string{users["member-b"]}, "window_start": start.Format(time.RFC3339Nano), "window_end": end.Format(time.RFC3339Nano), "reason": "synthetic C09 other-project scope control"}
