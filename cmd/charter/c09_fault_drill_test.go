@@ -976,7 +976,13 @@ CREATE TRIGGER c09_reservation_fault BEFORE INSERT ON evidence_budget_reservatio
 			calls.Add(1)
 			return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("never")}, nil
 		}, func(context.Context) error { return nil })
-		replayRes, replayErr := replayTurn(r, q)
+		// The ungoverned recorder requires a model function even for a
+		// replay; this one must never be reached.
+		replayRes, replayErr := r.Process(ctx, q, func(context.Context, []byte) (evidence.ModelOutcome, error) {
+			calls.Add(1)
+			return evidence.ModelOutcome{}, errors.New("c09 P06 replay dispatched")
+		}, func(context.Context) error { return nil })
+		readbackIsFault := errors.Is(replayErr, readFault) && strings.Contains(replayErr.Error(), "replay")
 		verifyErr := retained.VerifyRetainedTurn(ctx, tenant, res.TurnID, seedEvents)
 		var faultedErr error
 		var eventRef *evidence.VersionRef
@@ -1002,9 +1008,9 @@ CREATE TRIGGER c09_reservation_fault BEFORE INSERT ON evidence_budget_reservatio
 				recovered = false
 			}
 		}
-		ok := runErr != nil && len(res2.Output) == 0 && errors.Is(runErr, evidence.ErrFailClosed) && replayErr != nil && len(replayRes.Output) == 0 && verifyErr != nil && calls.Load() == 1 && faultIsDistinct && recovered
+		ok := runErr != nil && len(res2.Output) == 0 && errors.Is(runErr, evidence.ErrFailClosed) && replayErr != nil && readbackIsFault && len(replayRes.Output) == 0 && verifyErr != nil && calls.Load() == 1 && faultIsDistinct && recovered
 		if ok {
-			return "PASS", map[string]any{"inflight_error": fmt.Sprint(runErr), "replay_error": fmt.Sprint(replayErr), "verify_error": fmt.Sprint(verifyErr), "provider_calls": calls.Load(), "note": "read error treated as failure, never as absence"}
+			return "PASS", map[string]any{"inflight_error": fmt.Sprint(runErr), "replay_error": fmt.Sprint(replayErr), "replay_fails_on_the_read_fault": readbackIsFault, "verify_error": fmt.Sprint(verifyErr), "provider_calls": calls.Load(), "fault_vs_absence_distinct": faultIsDistinct, "seed_versions_readable_after_fault_cleared": recovered, "note": "read error treated as failure, never as absence"}
 		}
 		return "FAIL", map[string]any{"inflight_error": fmt.Sprint(runErr), "replay_error": fmt.Sprint(replayErr), "verify_error": fmt.Sprint(verifyErr), "provider_calls": calls.Load()}
 	})
