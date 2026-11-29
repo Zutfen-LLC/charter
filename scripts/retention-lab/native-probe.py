@@ -27,6 +27,13 @@ PROT = 'charter-c04-protected-' + RUN
 PLAIN = 'charter-c04-plain-' + RUN
 CONTROL = 'charter-c04-control-' + RUN
 OUT = pathlib.Path('/mnt/rgw-evidence/run/native-'+RUN+'.json')
+# Receipt identity: the candidate this probe ran against (from the runner
+# environment) and this script's own digest, so the reconciler can bind the
+# receipt to the exact candidate and payload.
+IDENTITY = dict(
+    repo_head=os.environ.get('C09_REPO_HEAD',''),
+    probe_sha256=hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest(),
+)
 NOW = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
 brief = lambda value: value.strftime('%Y-%m-%dT%H:%M:%SZ')
 until = brief(NOW + dt.timedelta(hours=2))
@@ -100,7 +107,7 @@ def field(raw, tag):
 checks=[]
 def checkpoint(name, ok, **data):
     checks.append(dict(name=name,passed=ok,**data))
-    OUT.write_text(json.dumps(dict(run=RUN,endpoint=ORIGIN,protected=PROT,unprotected=PLAIN,control=CONTROL,retention=until,checks=checks), indent=2)+'\n')
+    OUT.write_text(json.dumps(dict(run=RUN,endpoint=ORIGIN,protected=PROT,unprotected=PLAIN,control=CONTROL,retention=until,identity=IDENTITY,checks=checks), indent=2)+'\n')
     print('pass' if ok else 'FAIL',name,flush=True)
     return ok
 

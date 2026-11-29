@@ -139,3 +139,29 @@ if has_records:
 (public/'serving.env').write_text('\n'.join(f'export {k}={v}' for k,v in dict(
     CHARTER_S3_ENDPOINT=p['ORIGIN'],CHARTER_S3_REGION='us-east-1',CHARTER_S3_BUCKET=protected,CHARTER_S3_DEPLOYMENT=run,CHARTER_S3_RUNTIME_ACCESS_KEY=rt.access,CHARTER_S3_RUNTIME_SECRET_FILE=base/'s3.secret',CHARTER_S3_COMMIT_SEED_FILE=base/'commit.seed',CHARTER_S3_COMMIT_PUBLIC_KEY=cpub,CHARTER_S3_QUALIFICATION_FILE=base/'qualification.json',CHARTER_S3_QUALIFICATION_PUBLIC_KEY=qpub,CHARTER_S3_RETENTION_SECONDS='600',CHARTER_S3_SYNTHETIC_OPT_IN='I_OWN_THIS_SYNTHETIC_CHARTER_C04_LAB',CHARTER_S3_RECORDS_ACCESS_KEY=(rc.access if has_records else ''),CHARTER_S3_RECORDS_SECRET_FILE=(base/'records.secret' if has_records else '')).items())+'\n')
 (rd.parent / ('qualification-' + p['RUN'] + '.json')).write_text(json.dumps(dict(certificate=json.loads(envelope),qualification_public_key=qpub,commit_public_key=cpub,canary_readback=obs),indent=2)+'\n')
+# A separately provisioned foreign coordination database (C09 B03's second pilot instance)
+# needs its own signed statement: its own compliance-locked authority object, its own
+# canary readback, signed with the same qualification key.
+foreign = os.environ.get('C04_FOREIGN_COORDINATION_DATABASE')
+if foreign:
+    assert re.fullmatch(r'[1-9][0-9]{0,19}:[1-9][0-9]{0,9}:sha256:[0-9a-f]{64}', foreign)
+    # The runtime pins the canary key to charter/v1/<deployment>/authority and the database
+    # binding to <profile>:<deployment>, so the foreign instance is its own deployment.
+    fdeployment = run + '-foreign'
+    fkey = 'charter/v1/' + fdeployment + '/authority'
+    fbody = f'Charter C04 synthetic coordination authority v2\n{fdeployment}\n{foreign}\n'.encode()
+    fmade = ad.call('PUT', protected, fkey, headers={'if-none-match':'*','x-amz-object-lock-mode':'COMPLIANCE','x-amz-object-lock-retain-until-date':p['brief'](retain)},data=fbody)
+    assert fmade.status==200 and fmade.version not in ('',None,'null')
+    fok, fobs = p['verify_version'](rt, protected, fkey, fmade.version, fbody, p['brief'](retain))
+    assert fok
+    fcert = dict(cert, coordination_database=foreign, deployment=fdeployment, canary=dict(key=fkey,version=fmade.version,sha256=sha(fbody),length=len(fbody),mode='COMPLIANCE',retain_until=p['brief'](retain)))
+    fpayload = json.dumps(fcert, separators=(',',':'))
+    fmessage = public/'signature-input-foreign'
+    fmessage.write_bytes(b'CHARTER-S3-LAB-QUALIFICATION-v2\0'+fpayload.encode())
+    fsig=sh('openssl','pkeyutl','-sign','-inkey',str(qual),'-rawin','-in',str(fmessage))
+    fenvelope = json.dumps(dict(payload=fpayload,signature=fsig.hex()))+'\n'
+    ffile = base/'qualification-foreign.json'
+    ffile.write_text(fenvelope)
+    os.chown(ffile,65534,65534)
+    (public/'serving-foreign.env').write_text(f'export CHARTER_DRILL_FOREIGN_QUALIFICATION_FILE={ffile}\nexport CHARTER_DRILL_FOREIGN_DEPLOYMENT={fdeployment}\n')
+    (rd.parent / ('qualification-foreign-' + p['RUN'] + '.json')).write_text(json.dumps(dict(certificate=json.loads(fenvelope),qualification_public_key=qpub,commit_public_key=cpub,canary_readback=fobs),indent=2)+'\n')

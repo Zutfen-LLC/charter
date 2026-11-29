@@ -256,7 +256,15 @@ func runC08NativeHistory(t *testing.T, ctx context.Context, c config.Config, own
 		}
 	}
 	must(os.WriteFile(filepath.Join(root, "c08-history-transport.json"), p.DirectoryJSON, 0600))
-	receipt, err := json.Marshal(map[string]any{"export_id": req.ID, "trusted_manifest_digest": p.ManifestDigest, "profile": evidence.RetentionProfile, "result": result, "native_physical_loss": true})
+	report := map[string]any{"export_id": req.ID, "trusted_manifest_digest": p.ManifestDigest, "profile": evidence.RetentionProfile, "result": result, "native_physical_loss": true}
+	// C09 consumes this native receipt for V13. Leave standalone C08 unchanged.
+	if mode := os.Getenv("C09_MODE"); mode == "full" || mode == "lane:history" {
+		binding, err := c09ReceiptBinding(root)
+		must(err)
+		report["binding"] = binding
+		report["transport_sha256"] = evidence.SHA256(p.DirectoryJSON)
+	}
+	receipt, err := json.Marshal(report)
 	must(err)
 	must(os.WriteFile(filepath.Join(root, "c08-history-export.json"), append(receipt, '\n'), 0600))
 }

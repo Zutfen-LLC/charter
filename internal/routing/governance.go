@@ -2,7 +2,10 @@ package routing
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"time"
 
 	"github.com/Zutfen-LLC/charter/internal/evidence"
 	"github.com/jackc/pgx/v5"
@@ -20,9 +23,23 @@ type Budget interface {
 	HoldBudgetExposure(context.Context, string) error
 }
 
+// ProviderWitness records the adapter-bound route and exact sealed request bytes.
+type ProviderWitness struct {
+	RouteID       string    `json:"route_id"`
+	RouteClass    Class     `json:"route_class"`
+	RequestSHA256 string    `json:"request_sha256"`
+	Attempt       int       `json:"attempt"`
+	ObservedAt    time.Time `json:"observed_at"`
+}
+
 // Governance pins one resolved model for this turn. Configuration is immutable
 // across serving; project authorization is read again before invocation.
 func Governance(cfg Config, budget Budget, syntheticRetention bool, countSynthetic func()) evidence.Governance {
+	return GovernanceWithWitness(cfg, budget, syntheticRetention, countSynthetic, nil)
+}
+
+// GovernanceWithWitness is additive: nil preserves the original behavior.
+func GovernanceWithWitness(cfg Config, budget Budget, syntheticRetention bool, countSynthetic func(), witness func(ProviderWitness)) evidence.Governance {
 	return func(ctx context.Context, r evidence.Request) (evidence.GovernedPlan, error) {
 		id := r.ModelID
 		if id == "" {
@@ -107,6 +124,10 @@ func Governance(cfg Config, budget Budget, syntheticRetention bool, countSynthet
 				}
 				if syntheticRetention && countSynthetic != nil {
 					countSynthetic()
+				}
+				if witness != nil {
+					digest := sha256.Sum256(sent)
+					witness(ProviderWitness{RouteID: m.ID, RouteClass: m.Class, RequestSHA256: hex.EncodeToString(digest[:]), Attempt: 1, ObservedAt: time.Now().UTC()})
 				}
 				o, err := adapter.Invoke(ctx, m, sent)
 				out := o.ModelOutcome

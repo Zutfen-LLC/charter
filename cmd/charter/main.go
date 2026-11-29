@@ -182,6 +182,10 @@ func serve(ctx context.Context, cfg config.Config) error {
 // choose, instantiate or configure it. Synthetic retained serving refuses any
 // connector other than the in-memory deterministic implementation.
 func serveWithSharePoint(ctx context.Context, cfg config.Config, connector *sharepoint.Connector) error {
+	return serveWithComposition(ctx, cfg, connector, false, nil)
+}
+
+func serveWithComposition(ctx context.Context, cfg config.Config, connector *sharepoint.Connector, c09Pilot bool, observe func(), witness ...func(routing.ProviderWitness)) error {
 	if connector != nil && cfg.EvidenceBackend == config.EvidenceBackendRetentionS3 && !connector.Synthetic() {
 		return errors.New("retained synthetic profile does not admit external source transports")
 	}
@@ -245,12 +249,23 @@ func serveWithSharePoint(ctx context.Context, cfg config.Config, connector *shar
 	ledger := evidence.PG{DB: deps.Budget}
 	if deps.Budget != nil {
 		modelCfg := routing.DefaultConfig()
+		if c09Pilot {
+			modelCfg = routing.EnableC09SyntheticHosted(modelCfg)
+		}
 		modelCfg.Endpoint = cfg.LocalModelURL
 		retained := cfg.EvidenceBackend == config.EvidenceBackendRetentionS3
 		if retained && cfg.LocalModelURL != "" {
 			return errors.New("retained synthetic profile does not admit HTTP model endpoints")
 		}
-		rec.Governance = routing.Governance(modelCfg, ledger, retained, func() { log.Print("synthetic retention provider invoked") })
+		observeSynthetic := func() { log.Print("synthetic retention provider invoked") }
+		if c09Pilot {
+			observeSynthetic = observe
+		}
+		if c09Pilot && len(witness) > 0 && witness[0] != nil {
+			rec.Governance = routing.GovernanceWithWitness(modelCfg, ledger, retained, observeSynthetic, witness[0])
+		} else {
+			rec.Governance = routing.Governance(modelCfg, ledger, retained, observeSynthetic)
+		}
 		rec.Accounting = ledger.ReconcileBudget
 		depsReady = append(depsReady, deps.Budget)
 	}
