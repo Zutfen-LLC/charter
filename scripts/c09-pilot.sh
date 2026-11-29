@@ -82,7 +82,7 @@ docker run --name "$runner" --cap-add SYS_PTRACE --pull=never --network "contain
  -e "CHARTER_DRILL_FOREIGN_BUDGET_DSN=postgres://charter_budget:$bpw@127.0.0.1:55439/$foreign?sslmode=require" \
  -e "CHARTER_DRILL_FOREIGN_WORKSPACE_DSN=postgres://charter_ws:$wspw@127.0.0.1:55439/$foreign?sslmode=require" \
  -e "CHARTER_DRILL_FOREIGN_EVIDENCE_DSN=postgres://charter_ev:$evpw@127.0.0.1:55439/$foreign?sslmode=require" \
- -e C09_MODE="$mode" -e C09_REPO_HEAD="$repo_head" "$runnerimg" bash /mnt/rgw-payload/run.sh >"$out/guest-$run.log" 2>&1
+ -e C09_MODE="$mode" -e C09_REPO_HEAD="$repo_head" -e C09_DRILL_SUBTEST="${C09_DRILL_SUBTEST:-}" "$runnerimg" bash /mnt/rgw-payload/run.sh >"$out/guest-$run.log" 2>&1
 rc=$?; set -e
 # The runner writes its receipts as the container root under umask 077; some
 # host-side copies of those receipts failed with "Permission denied" (race and
