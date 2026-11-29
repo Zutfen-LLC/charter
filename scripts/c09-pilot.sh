@@ -78,6 +78,13 @@ docker run --name "$runner" --cap-add SYS_PTRACE --pull=never --network "contain
  -e "CHARTER_DRILL_FOREIGN_EVIDENCE_DSN=postgres://charter_ev:$evpw@127.0.0.1:55439/$foreign?sslmode=require" \
  -e C09_MODE="$mode" -e C09_REPO_HEAD="$repo_head" "$runnerimg" bash /mnt/rgw-payload/run.sh >"$out/guest-$run.log" 2>&1
 rc=$?; set -e
+# The runner writes its receipts as the container root under umask 077; some
+# host-side copies of those receipts failed with "Permission denied" (race and
+# workflow lane attempts on 2026-11-28). Make every receipt readable to the
+# driver before anything is copied so a failed attempt never loses its
+# disposition record. The scratch root stays 0700, so nothing becomes
+# reachable to other host users.
+docker run --rm --pull=never --network none -v "$root/results:/r" "$runnerimg" chmod -R a+rX /r >>"$out/events-$run.log" 2>&1 || echo 'receipt chmod failed' >>"$out/events-$run.log"
 python3 - "$out/guest-$run.log" "$POSTGRES_PASSWORD" "$wspw" "$evpw" "$bpw" <<'PY'
 import pathlib,sys
 p=pathlib.Path(sys.argv[1]); s=p.read_text(errors='replace')
