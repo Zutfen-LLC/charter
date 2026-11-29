@@ -25,6 +25,7 @@ import (
 	"github.com/Zutfen-LLC/charter/internal/routing"
 	"github.com/Zutfen-LLC/charter/internal/sharepoint"
 	"github.com/Zutfen-LLC/charter/internal/store"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -412,27 +413,42 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		Unknown  bool   `json:"unknown"`
 	}
 	// readBudget is the ledger's own read path (Summary, through the budget
-	// credential) plus the owner's row read for the exact reservation.
-	readBudget := func(turn string) budgetState {
+	// credential) plus the owner's row read for the exact reservation. A read
+	// error is returned to the caller and must fail the scenario: an error
+	// must never be mistaken for the absence of a reservation.
+	readBudget := func(turn string) (budgetState, error) {
 		var s budgetState
 		if turn == "" {
-			return s
+			return s, nil
 		}
 		err := owner.QueryRow(ctx, `SELECT status,dispatch_possible,reserved_amount,COALESCE(actual_amount,-1),unknown FROM evidence_budget_reservations WHERE turn_id=$1::uuid`, turn).Scan(&s.Status, &s.Dispatch, &s.Reserved, &s.Actual, &s.Unknown)
-		if err == nil {
+		switch {
+		case err == nil:
 			s.Found = true
+			return s, nil
+		case errors.Is(err, pgx.ErrNoRows):
+			return s, nil // the reservation genuinely never persisted
+		default:
+			return s, fmt.Errorf("budget reservation read for %s: %w", turn, err)
 		}
-		return s
 	}
-	budgetSummary := func() map[string]int64 {
+	// budgetSummary reports the ledger summary; the read error is returned so
+	// a failed read fails the check instead of reading as zero outstanding.
+	budgetSummary := func() (map[string]int64, error) {
 		out := map[string]int64{}
 		s, err := ledger.Summary(ctx, tenant, project)
 		if err != nil {
 			out["error"] = -1
-			return out
+			return out, fmt.Errorf("ledger summary: %w", err)
 		}
 		out["outstanding"], out["settled"], out["unknown"] = s.Outstanding, s.Settled, s.Unknown
-		return out
+		return out, nil
+	}
+	// budgetSummaryRecorded wraps the summary for receipt inclusion; the
+	// scenario-level failure handling lives at each check site.
+	budgetSummaryRecorded := func() map[string]any {
+		m, err := budgetSummary()
+		return map[string]any{"summary": m, "read_error": fmt.Sprint(err)}
 	}
 	chain := func(turn string) []evidence.Event {
 		evs, err := reader.Load(ctx, tenant, turn)
@@ -533,16 +549,16 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		}))
 		turn := turnOf(q.IdempotencyKey)
 		evs := chain(turn)
-		bs := readBudget(turn)
+		bs, bsErr := readBudget(turn)
 		nw := witnessCount()
 		members := membershipRows()
 		set := settlement(evs)
 		ok := revokeErr == nil && errors.Is(runErr, store.ErrForbidden) && len(res.Output) == 0 && nw == 0 && members == 0 && turn != "" &&
 			lastOf(evs) == evidence.TypeTurnInterrupted && reasonOf(evs) == "dispatch_denied" && evidence.DeriveDisclosure(evs) != evidence.DisclosureDisclosed &&
 			has(evs, "disclosure_intent") && !has(evs, "provider_accepted") && !has(evs, "response_released") && !has(evs, "output_recorded") &&
-			set["confirmed_no_dispatch"] == "dispatch_denied" && bs.Found && bs.Dispatch && bs.Status == "settled" && bs.Actual == 0 && !bs.Unknown
+			set["confirmed_no_dispatch"] == "dispatch_denied" && bsErr == nil && bs.Found && bs.Dispatch && bs.Status == "settled" && bs.Actual == 0 && !bs.Unknown
 		actual := map[string]any{"error": fmt.Sprint(runErr), "revoke_err": fmt.Sprint(revokeErr), "turn_id": turn, "provider_witnesses": nw, "provider_calls": providerCalls.Load(), "output_bytes": len(res.Output), "membership_rows": members,
-			"terminal": lastOf(evs), "reason": reasonOf(evs), "derived_disclosure": evidence.DeriveDisclosure(evs), "events": types(evs), "usage_settled": set, "budget": bs, "budget_summary": budgetSummary(),
+			"terminal": lastOf(evs), "reason": reasonOf(evs), "derived_disclosure": evidence.DeriveDisclosure(evs), "events": types(evs), "usage_settled": set, "budget": bs, "budget_read_error": fmt.Sprint(bsErr), "budget_summary": budgetSummaryRecorded(),
 			"boundary": "persisted project membership removed at the final delegated authorization before the single outbound call"}
 		if ok {
 			return "PASS", actual
@@ -583,17 +599,17 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 				}
 			}
 		}
-		bs := readBudget(turn)
+		bs, bsErr := readBudget(turn)
 		set := settlement(evs)
 		units, _ := asInt(set["units"])
 		members := membershipRows()
 		ok := revokeErr == nil && errors.Is(runErr, store.ErrForbidden) && len(res.Output) == 0 && nw == 1 && nwAfter == 1 && interrupted != nil && interrupted.Reason == "release_denied" &&
 			interrupted.Disclosure == evidence.DisclosureDisclosed && len(replayRes.Output) == 0 && captured && verified && objsErr == nil && refsErr == nil && len(refs) > 0 && members == 0 &&
 			lastOf(evs) == evidence.TypeTurnInterrupted && has(evs, "provider_accepted") && has(evs, "output_recorded") && !has(evs, "response_released") && set["basis"] == "provider_reported" &&
-			bs.Found && bs.Status == "settled" && !bs.Unknown && bs.Actual > 0 && bs.Actual == int64(units)
+			bsErr == nil && bs.Found && bs.Status == "settled" && !bs.Unknown && bs.Actual > 0 && bs.Actual == int64(units)
 		actual := map[string]any{"error": fmt.Sprint(runErr), "turn_id": turn, "provider_witnesses": nw, "provider_witnesses_after_replay": nwAfter, "output_bytes": len(res.Output), "replay_error": fmt.Sprint(replayErr), "replay_output_bytes": len(replayRes.Output),
 			"replay_reason": interruptedReason(interrupted), "captured": captured, "capture_verified_by_digest": verified, "native_version_refs": len(refs), "membership_rows": members, "terminal": lastOf(evs), "reason": reasonOf(evs),
-			"derived_disclosure": evidence.DeriveDisclosure(evs), "events": types(evs), "usage_settled": set, "budget": bs, "budget_summary": budgetSummary(),
+			"derived_disclosure": evidence.DeriveDisclosure(evs), "events": types(evs), "usage_settled": set, "budget": bs, "budget_read_error": fmt.Sprint(bsErr), "budget_summary": budgetSummaryRecorded(),
 			"boundary": "persisted project membership removed at the release gate after the acknowledged capture"}
 		if ok {
 			return "PASS", actual
@@ -620,10 +636,10 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		ledgerFault.mu.Unlock()
 		turn := turnOf(q.IdempotencyKey)
 		evs := chain(turn)
-		bs := readBudget(turn)
-		okA := errors.Is(runErr, evidence.ErrFailClosed) && len(res.Output) == 0 && witnessCount() == nw0 && committed != "" && bs.Found && bs.Status == "released" && !bs.Dispatch && bs.Actual == 0 &&
+		bs, bsErr := readBudget(turn)
+		okA := errors.Is(runErr, evidence.ErrFailClosed) && len(res.Output) == 0 && witnessCount() == nw0 && committed != "" && bsErr == nil && bs.Found && bs.Status == "released" && !bs.Dispatch && bs.Actual == 0 &&
 			lastOf(evs) == evidence.TypeTurnInterrupted && reasonOf(evs) == "reservation_unconfirmed" && evidence.DeriveDisclosure(evs) == evidence.DisclosureNone && !has(evs, "usage_reserved")
-		results["lost_ack"] = map[string]any{"ok": okA, "error": fmt.Sprint(runErr), "turn_id": turn, "committed_reservation": committed != "", "budget": bs, "terminal": lastOf(evs), "reason": reasonOf(evs), "derived_disclosure": evidence.DeriveDisclosure(evs), "events": types(evs), "provider_witnesses": witnessCount() - nw0}
+		results["lost_ack"] = map[string]any{"ok": okA, "error": fmt.Sprint(runErr), "turn_id": turn, "committed_reservation": committed != "", "budget": bs, "budget_read_error": fmt.Sprint(bsErr), "terminal": lastOf(evs), "reason": reasonOf(evs), "derived_disclosure": evidence.DeriveDisclosure(evs), "events": types(evs), "provider_witnesses": witnessCount() - nw0}
 		pass = pass && okA
 		// (b) the database refuses the reservation write itself: a trigger on
 		// the reservation table raises a constraint-class error for this
@@ -642,21 +658,24 @@ CREATE TRIGGER c09_reservation_fault BEFORE INSERT ON evidence_budget_reservatio
 			replayRes, replayErr := replayTurn(r, q)
 			turn := turnOf(q.IdempotencyKey)
 			evs := chain(turn)
-			bs := readBudget(turn)
+			bs, bsErr := readBudget(turn)
 			interrupted := interruptedOf(replayErr)
-			ok := len(res.Output) == 0 && len(replayRes.Output) == 0 && witnessCount() == nw0 && !bs.Found
+			ok := len(res.Output) == 0 && len(replayRes.Output) == 0 && witnessCount() == nw0 && bsErr == nil && !bs.Found
 			if variant.want == "denied" {
 				ok = ok && errors.Is(runErr, evidence.ErrDenied) && errors.Is(replayErr, evidence.ErrDenied) && lastOf(evs) == evidence.TypeTurnCompleted && payloadOf(evs, "policy_decision")["reason"] == "policy_evaluation_failed"
 			} else {
 				ok = ok && errors.Is(runErr, evidence.ErrFailClosed) && interrupted != nil && interrupted.Reason == "reservation_unconfirmed" && lastOf(evs) == evidence.TypeTurnInterrupted && reasonOf(evs) == "reservation_unconfirmed"
 			}
 			ok = ok && evidence.DeriveDisclosure(evs) == evidence.DisclosureNone && !has(evs, "usage_reserved") && !has(evs, "disclosure_intent")
-			results[variant.key] = map[string]any{"ok": ok, "error": fmt.Sprint(runErr), "replay_error": fmt.Sprint(replayErr), "turn_id": turn, "reservation_rows": bs.Found, "terminal": lastOf(evs), "reason": reasonOf(evs), "derived_disclosure": evidence.DeriveDisclosure(evs), "events": types(evs), "provider_witnesses": witnessCount() - nw0}
+			results[variant.key] = map[string]any{"ok": ok, "error": fmt.Sprint(runErr), "replay_error": fmt.Sprint(replayErr), "turn_id": turn, "reservation_rows": bs.Found, "budget_read_error": fmt.Sprint(bsErr), "terminal": lastOf(evs), "reason": reasonOf(evs), "derived_disclosure": evidence.DeriveDisclosure(evs), "events": types(evs), "provider_witnesses": witnessCount() - nw0}
 			pass = pass && ok
 		}
-		summary := budgetSummary()
+		summary, summaryErr := budgetSummary()
 		results["budget_summary"] = summary
-		if summary["outstanding"] != 0 {
+		if summaryErr != nil {
+			results["budget_summary_error"] = summaryErr.Error()
+		}
+		if summaryErr != nil || summary["outstanding"] != 0 {
 			pass = false
 		}
 		results["boundary"] = "production evidence.PG ledger behind routing.Governance: committed-but-unacknowledged Reserve, database-refused Reserve, privilege-refused Reserve"
@@ -749,14 +768,14 @@ CREATE TRIGGER c09_reservation_fault BEFORE INSERT ON evidence_budget_reservatio
 		refs, refsErr := reader.TurnVersionRefs(ctx, tenant, turn)
 		nw1 := witnessCount()
 		legitUnchanged := reader.VerifyRetainedTurn(ctx, tenant, legitTurn, legitEvs) == nil
-		legitBs := readBudget(legitTurn)
-		bs := readBudget(turn)
+		legitBs, legitBsErr := readBudget(legitTurn)
+		bs, bsErr := readBudget(turn)
 		ok := err1 == nil && len(res1.Output) > 0 && sealedCanary && nw0 == 1 && revokedErr == nil && errors.Is(runErr2, store.ErrForbidden) && len(res2.Output) == 0 && nw1 == nw0 &&
 			lastOf(evs) == evidence.TypeTurnInterrupted && reasonOf(evs) == "context_eligibility_denied" && !has(evs, "context_sealed") && !has(evs, "disclosure_intent") && !has(evs, "provider_accepted") &&
-			objsErr == nil && !canaryStored && refsErr == nil && legitUnchanged && !bs.Found && legitBs.Status == "settled" && !legitBs.Unknown
+			objsErr == nil && !canaryStored && refsErr == nil && legitUnchanged && bsErr == nil && !bs.Found && legitBsErr == nil && legitBs.Status == "settled" && !legitBs.Unknown
 		actual := map[string]any{"legitimate_turn": legitTurn, "legitimate_error": fmt.Sprint(err1), "legitimate_output_bytes": len(res1.Output), "legitimate_canary_sealed": sealedCanary, "legitimate_capture_unchanged": legitUnchanged, "legitimate_budget": legitBs,
 			"error": fmt.Sprint(runErr2), "turn_id": turn, "source_authorization_reads": gateReads.Load(), "provider_witnesses": nw1, "output_bytes": len(res2.Output), "context_sealed": has(evs, "context_sealed"), "forbidden_bytes_stored": canaryStored, "objects_err": fmt.Sprint(objsErr),
-			"native_version_refs": len(refs), "terminal": lastOf(evs), "reason": reasonOf(evs), "derived_disclosure": evidence.DeriveDisclosure(evs), "events": types(evs), "budget": bs,
+			"native_version_refs": len(refs), "terminal": lastOf(evs), "reason": reasonOf(evs), "derived_disclosure": evidence.DeriveDisclosure(evs), "events": types(evs), "budget": bs, "budget_read_error": fmt.Sprint(bsErr),
 			"boundary": "connector ACL revoked (Grant=false) at the first fresh delegated source authorization of the second turn"}
 		if ok {
 			return "PASS", actual
@@ -804,12 +823,12 @@ CREATE TRIGGER c09_reservation_fault BEFORE INSERT ON evidence_budget_reservatio
 				inInventory = true
 			}
 		}
-		bs := readBudget(turn)
-		ok := errors.Is(runErr, evidence.ErrFailClosed) && len(res.Output) == 0 && faulted > 0 && witnessCount() == nw0 && turn != "" && errors.Is(loadErr, evidence.ErrNotFound) && openErr == nil && !openHas && !bs.Found &&
+		bs, bsErr := readBudget(turn)
+		ok := errors.Is(runErr, evidence.ErrFailClosed) && len(res.Output) == 0 && faulted > 0 && witnessCount() == nw0 && turn != "" && errors.Is(loadErr, evidence.ErrNotFound) && openErr == nil && !openHas && bsErr == nil && !bs.Found &&
 			slotsBeforeErr == nil && slotsAfterErr == nil && len(slotsAfter) == len(slotsBefore) && invErr == nil && !inInventory
 		actual := map[string]any{"error": fmt.Sprint(runErr), "turn_id": turn, "refused_admission_writes": faulted, "provider_witnesses": witnessCount() - nw0, "output_bytes": len(res.Output), "chain_load": fmt.Sprint(loadErr), "open_turns_err": fmt.Sprint(openErr), "open_turn_contains": openHas,
 			"admission_slots_before": len(slotsBefore), "admission_slots_after": len(slotsAfter), "inventory_turns": len(inventory), "turn_in_inventory": inInventory,
-			"uncommitted_event_versions": keys, "budget": bs, "boundary": "native create of the admission slot (the commit marker) under /admissions/"}
+			"uncommitted_event_versions": keys, "budget": bs, "budget_read_error": fmt.Sprint(bsErr), "boundary": "native create of the admission slot (the commit marker) under /admissions/"}
 		if ok {
 			return "PASS", actual
 		}
@@ -856,14 +875,14 @@ CREATE TRIGGER c09_reservation_fault BEFORE INSERT ON evidence_budget_reservatio
 				}
 			}
 		}
-		bs := readBudget(turn)
+		bs, bsErr := readBudget(turn)
 		set := settlement(evs)
 		ok := errors.Is(runErr, evidence.ErrFailClosed) && len(res.Output) == 0 && refused > 0 && nw == 1 && nwAfter == 1 && interrupted != nil && interrupted.Reason == "evidence_write_failed" && len(replayRes.Output) == 0 &&
 			captured && !acked && verified && objsErr == nil && has(evs, "provider_accepted") && lastOf(evs) == evidence.TypeTurnInterrupted && !has(evs, "response_released") &&
-			evidence.DeriveDisclosure(evs) == evidence.DisclosureDisclosed && set["basis"] == "reserved_max" && bs.Found && bs.Status == "settled" && bs.Unknown && bs.Actual == bs.Reserved
+			evidence.DeriveDisclosure(evs) == evidence.DisclosureDisclosed && set["basis"] == "reserved_max" && bsErr == nil && bs.Found && bs.Status == "settled" && bs.Unknown && bs.Actual == bs.Reserved
 		actual := map[string]any{"error": fmt.Sprint(runErr), "turn_id": turn, "refused_ack_appends": refused, "provider_witnesses": nw, "provider_witnesses_after_replay": nwAfter, "output_bytes": len(res.Output), "replay_error": fmt.Sprint(replayErr), "replay_output_bytes": len(replayRes.Output),
 			"replay_reason": interruptedReason(interrupted), "captured": captured, "capture_acknowledged": acked, "capture_verified_by_digest": verified, "terminal": lastOf(evs), "reason": reasonOf(evs), "derived_disclosure": evidence.DeriveDisclosure(evs), "events": types(evs),
-			"usage_settled": set, "budget": bs, "boundary": "Append of the evidence_ack that follows output_recorded"}
+			"usage_settled": set, "budget": bs, "budget_read_error": fmt.Sprint(bsErr), "boundary": "Append of the evidence_ack that follows output_recorded"}
 		if ok {
 			return "PASS", actual
 		}
@@ -893,13 +912,13 @@ CREATE TRIGGER c09_reservation_fault BEFORE INSERT ON evidence_budget_reservatio
 		interrupted := interruptedOf(replayErr)
 		evs := chain(turn)
 		refs, refsErr := reader.TurnVersionRefs(ctx, tenant, turn)
-		bs := readBudget(turn)
+		bs, bsErr := readBudget(turn)
 		set := settlement(evs)
 		ok := evidence.IsProviderError(runErr) && len(res.Output) == 0 && simulated.Load() == 1 && len(replayRes.Output) == 0 && interrupted != nil && interrupted.Reason == "provider_error" && interrupted.Disclosure == evidence.DisclosureUnknown && !interrupted.SafeToResubmit() &&
 			simulated.Load() == 1 && has(evs, "disclosure_intent") && !has(evs, "provider_accepted") && !has(evs, "output_recorded") && !has(evs, "response_released") && lastOf(evs) == evidence.TypeTurnInterrupted && reasonOf(evs) == "provider_error" &&
-			set["basis"] == "reserved_max" && bs.Found && bs.Dispatch && bs.Status == "settled" && bs.Unknown && refsErr == nil && len(refs) > 0
+			set["basis"] == "reserved_max" && bsErr == nil && bs.Found && bs.Dispatch && bs.Status == "settled" && bs.Unknown && refsErr == nil && len(refs) > 0
 		actual := map[string]any{"error": fmt.Sprint(runErr), "provider_error": evidence.IsProviderError(runErr), "turn_id": turn, "provider_calls": simulated.Load(), "output_bytes": len(res.Output), "replay_error": fmt.Sprint(replayErr), "replay_output_bytes": len(replayRes.Output),
-			"replay_reason": interruptedReason(interrupted), "replay_safe_to_resubmit": interrupted != nil && interrupted.SafeToResubmit(), "terminal": lastOf(evs), "reason": reasonOf(evs), "derived_disclosure": evidence.DeriveDisclosure(evs), "events": types(evs), "usage_settled": set, "budget": bs, "native_version_refs": len(refs),
+			"replay_reason": interruptedReason(interrupted), "replay_safe_to_resubmit": interrupted != nil && interrupted.SafeToResubmit(), "terminal": lastOf(evs), "reason": reasonOf(evs), "derived_disclosure": evidence.DeriveDisclosure(evs), "events": types(evs), "usage_settled": set, "budget": bs, "budget_read_error": fmt.Sprint(bsErr), "native_version_refs": len(refs),
 			"boundary": "adapter Invoke returns no acceptance and no buffered bytes"}
 		if ok {
 			return "PASS", actual
@@ -929,13 +948,13 @@ CREATE TRIGGER c09_reservation_fault BEFORE INSERT ON evidence_budget_reservatio
 		replayRes, replayErr := replayTurn(r, q)
 		interrupted := interruptedOf(replayErr)
 		evs := chain(turn)
-		bs := readBudget(turn)
+		bs, bsErr := readBudget(turn)
 		set := settlement(evs)
 		ok := evidence.IsProviderError(runErr) && len(res.Output) == 0 && simulated.Load() == 1 && len(replayRes.Output) == 0 && interrupted != nil && interrupted.Reason == "provider_acceptance_unconfirmed" && interrupted.Disclosure == evidence.DisclosureUnknown && !interrupted.SafeToResubmit() &&
 			simulated.Load() == 1 && !has(evs, "provider_accepted") && !has(evs, "response_released") && lastOf(evs) == evidence.TypeTurnInterrupted && reasonOf(evs) == "provider_acceptance_unconfirmed" &&
-			set["basis"] == "reserved_max" && bs.Found && bs.Status == "settled" && bs.Unknown
+			set["basis"] == "reserved_max" && bsErr == nil && bs.Found && bs.Status == "settled" && bs.Unknown
 		actual := map[string]any{"error": fmt.Sprint(runErr), "provider_error": evidence.IsProviderError(runErr), "turn_id": turn, "provider_calls": simulated.Load(), "output_bytes": len(res.Output), "replay_error": fmt.Sprint(replayErr), "replay_output_bytes": len(replayRes.Output),
-			"replay_reason": interruptedReason(interrupted), "replay_safe_to_resubmit": interrupted != nil && interrupted.SafeToResubmit(), "terminal": lastOf(evs), "reason": reasonOf(evs), "derived_disclosure": evidence.DeriveDisclosure(evs), "events": types(evs), "usage_settled": set, "budget": bs,
+			"replay_reason": interruptedReason(interrupted), "replay_safe_to_resubmit": interrupted != nil && interrupted.SafeToResubmit(), "terminal": lastOf(evs), "reason": reasonOf(evs), "derived_disclosure": evidence.DeriveDisclosure(evs), "events": types(evs), "usage_settled": set, "budget": bs, "budget_read_error": fmt.Sprint(bsErr),
 			"boundary": "adapter Invoke returns buffered bytes without confirmed acceptance"}
 		if ok {
 			return "PASS", actual
@@ -1210,7 +1229,7 @@ CREATE TRIGGER c09_reservation_fault BEFORE INSERT ON evidence_budget_reservatio
 	if len(outstanding) != 0 {
 		t.Errorf("C09 fault drill left %d budget reservations outstanding", len(outstanding))
 	}
-	data, err := json.MarshalIndent(map[string]any{"candidate": os.Getenv("C09_REPO_HEAD"), "started_at": started.UTC().Format(time.RFC3339Nano), "scenarios": receipts, "budget_outstanding": map[string]any{"outstanding": len(outstanding), "summary": budgetSummary()}}, "", "  ")
+	data, err := json.MarshalIndent(map[string]any{"candidate": os.Getenv("C09_REPO_HEAD"), "started_at": started.UTC().Format(time.RFC3339Nano), "scenarios": receipts, "budget_outstanding": map[string]any{"outstanding": len(outstanding), "summary": budgetSummaryRecorded()}}, "", "  ")
 	must(err)
 	must(os.WriteFile(filepath.Join(root, "c09-faults.json"), append(data, '\n'), 0600))
 }
