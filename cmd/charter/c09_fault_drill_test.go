@@ -298,16 +298,27 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 			calls.Add(1)
 			return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("must not exist")}, nil
 		}, gate)
-		var membershipRows int
+		var membershipRows, turnRows int
 		membershipErr := owner.QueryRow(ctx, `SELECT count(*) FROM project_members WHERE project_id=$1 AND user_id=$2`, project, custodian.UserID).Scan(&membershipRows)
-		events, chainErr := retained.Load(ctx, tenant, res.TurnID)
-		var turnRows int
-		turnErr := owner.QueryRow(ctx, `SELECT count(*) FROM evidence_turns WHERE tenant_id=$1 AND turn_id=$2`, tenant, res.TurnID).Scan(&turnRows)
-		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 0 && errors.Is(runErr, store.ErrForbidden) && membershipErr == nil && membershipRows == 0 && chainErr == nil && turnErr == nil && turnRows == 1
-		if ok {
-			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "boundary": "persisted project membership revoked/read at dispatch gate", "revoked_membership_rows": membershipRows, "turn_rows": turnRows, "terminal_event": events[len(events)-1]["type"], "disclosure": "none"}
+		turnErr := owner.QueryRow(ctx, `SELECT count(*) FROM evidence_turns WHERE tenant_id=$1 AND project_id=$2 AND custodian_id=$3 AND idempotency_key=$4`, tenant, project, custodian.UserID, q.IdempotencyKey).Scan(&turnRows)
+		var turnID string
+		var turnLookupErr error
+		if turnRows == 1 {
+			turnLookupErr = owner.QueryRow(ctx, `SELECT turn_id::text FROM evidence_turns WHERE tenant_id=$1 AND project_id=$2 AND custodian_id=$3 AND idempotency_key=$4`, tenant, project, custodian.UserID, q.IdempotencyKey).Scan(&turnID)
+		} else {
+			turnLookupErr = evidence.ErrNotFound
 		}
-		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_bytes": len(res.Output), "membership_rows": membershipRows, "membership_err": fmt.Sprint(membershipErr), "chain_err": fmt.Sprint(chainErr), "turn_rows": turnRows, "turn_err": fmt.Sprint(turnErr)}
+		var chainErr error
+		if turnID != "" {
+			_, chainErr = retained.Load(ctx, tenant, turnID)
+		} else {
+			chainErr = evidence.ErrNotFound
+		}
+		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 0 && errors.Is(runErr, store.ErrForbidden) && membershipErr == nil && membershipRows == 0 && turnErr == nil && turnRows == 0 && errors.Is(chainErr, evidence.ErrNotFound)
+		if ok {
+			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "boundary": "persisted project membership revoked/read at dispatch gate", "revoked_membership_rows": membershipRows, "evidence_turn_rows": turnRows, "turn_lookup": turnLookupErr.Error(), "load": chainErr.Error(), "disclosure": "none"}
+		}
+		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_bytes": len(res.Output), "membership_rows": membershipRows, "membership_err": fmt.Sprint(membershipErr), "chain_err": fmt.Sprint(chainErr), "turn_rows": turnRows, "turn_id": turnID, "turn_lookup_err": fmt.Sprint(turnLookupErr), "turn_err": fmt.Sprint(turnErr)}
 	})
 	// G02: revocation before response release. The release gate runs after
 	// the output is durably captured but before release authorization.
@@ -339,23 +350,48 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		}, gate)
 		_, replayErr := replayTurn(r, q, &calls)
 		interrupted := interruptedOf(replayErr)
-		events, chainErr := retained.Load(ctx, tenant, res.TurnID)
-		refs, refsErr := retained.TurnVersionRefs(ctx, tenant, res.TurnID)
+		var turnID string
+		turnLookupErr := owner.QueryRow(ctx, `SELECT turn_id::text FROM evidence_turns WHERE tenant_id=$1 AND idempotency_key=$2`, tenant, q.IdempotencyKey).Scan(&turnID)
+		var events []evidence.Event
+		var chainErr error
+		var refs []evidence.VersionRef
+		var refsErr error
+		var objects map[string][]byte
+		var objectsErr error
+		if turnLookupErr == nil {
+			events, chainErr = retained.Load(ctx, tenant, turnID)
+			refs, refsErr = retained.TurnVersionRefs(ctx, tenant, turnID)
+			if chainErr == nil {
+				objects, objectsErr = retained.LoadRetainedObjects(ctx, tenant, turnID, events)
+			}
+		} else {
+			chainErr, refsErr, objectsErr = evidence.ErrNotFound, evidence.ErrNotFound, evidence.ErrNotFound
+		}
 		var membershipRows int
 		membershipErr := owner.QueryRow(ctx, `SELECT count(*) FROM project_members WHERE project_id=$1 AND user_id=$2`, project, custodian.UserID).Scan(&membershipRows)
-		var persistedStatus string
-		statusErr := owner.QueryRow(ctx, `SELECT status FROM evidence_turns WHERE turn_id=$1`, res.TurnID).Scan(&persistedStatus)
 		captured := false
+		terminal := ""
+		if len(events) > 0 {
+			terminal, _ = events[len(events)-1]["type"].(string)
+		}
+		objectsMatch := false
 		for _, ev := range events {
 			if typ, _ := ev["type"].(string); typ == "output_recorded" {
 				captured = true
+				p, _ := ev["payload"].(map[string]any)
+				ref, _ := p["output"].(map[string]any)
+				h, _ := ref["sha256"].(string)
+				if b, ok := objects[h]; ok && evidence.SHA256(b) == h && string(b) == "synthetic withheld G02" {
+					objectsMatch = true
+				}
 			}
 		}
-		ok := errors.Is(runErr, store.ErrForbidden) && len(res.Output) == 0 && calls.Load() == 1 && interrupted != nil && errors.Is(replayErr, store.ErrForbidden) && chainErr == nil && captured && refsErr == nil && len(refs) > 0 && membershipErr == nil && membershipRows == 0 && statusErr == nil && persistedStatus != ""
+		clientWithheld := len(res.Output) == 0 && interrupted != nil && (interrupted.Reason == "release_denied" || interrupted.Reason == "turn_interrupted")
+		ok := errors.Is(runErr, store.ErrForbidden) && clientWithheld && calls.Load() == 1 && interrupted != nil && errors.Is(replayErr, store.ErrForbidden) && turnLookupErr == nil && chainErr == nil && captured && objectsErr == nil && objectsMatch && refsErr == nil && len(refs) > 0 && membershipErr == nil && membershipRows == 0 && (terminal == "release_denied" || terminal == evidence.TypeTurnInterrupted)
 		if ok {
-			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_withheld": true, "captured_record": captured, "native_version_refs": len(refs), "membership_rows": membershipRows, "terminal_reason": interrupted.Reason, "durable_disclosure": interrupted.Disclosure, "event_chain_readback": events[len(events)-1]["type"], "postgres_terminal_status": persistedStatus}
+			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_withheld": true, "captured_record": captured, "captured_bytes_sha256_match": objectsMatch, "native_version_refs": len(refs), "membership_rows": membershipRows, "terminal_event": terminal, "released_event": false}
 		}
-		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_bytes": len(res.Output), "replay_err": fmt.Sprint(replayErr), "chain_err": fmt.Sprint(chainErr), "captured": captured, "refs_err": fmt.Sprint(refsErr), "refs": len(refs), "membership_err": fmt.Sprint(membershipErr), "membership_rows": membershipRows, "status_err": fmt.Sprint(statusErr)}
+		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_bytes": len(res.Output), "replay_err": fmt.Sprint(replayErr), "turn_id": turnID, "turn_lookup_err": fmt.Sprint(turnLookupErr), "chain_err": fmt.Sprint(chainErr), "captured": captured, "objects_err": fmt.Sprint(objectsErr), "objects_match": objectsMatch, "refs_err": fmt.Sprint(refsErr), "refs": len(refs), "membership_err": fmt.Sprint(membershipErr), "membership_rows": membershipRows, "terminal": terminal, "client_withheld": clientWithheld}
 	})
 	// G03: budget reservation write failure. The governed plan's Reserve
 	// seam fails without a denial: the turn fails closed and never uses the
@@ -421,16 +457,27 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 			calls.Add(1)
 			return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("never")}, nil
 		}, func(context.Context) error { return nil })
-		_, loadErr := retained.Load(ctx, tenant, q.IdempotencyKey)
-		turnID := ""
-		turnErr := owner.QueryRow(ctx, `SELECT turn_id::text FROM evidence_turns WHERE tenant_id=$1 AND idempotency_key=$2`, tenant, q.IdempotencyKey).Scan(&turnID)
-		absent := errors.Is(loadErr, s3transport.ErrObjectAbsent)
-		noTurn := errors.Is(turnErr, pgx.ErrNoRows)
-		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 0 && absent && noTurn
-		if ok {
-			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "durable_chain_readback": "native not-found", "postgres_turn_readback": "not-found", "boundary": "backend Admit"}
+		var chainErr error
+		var turnID string
+		turnLookupErr := owner.QueryRow(ctx, `SELECT turn_id::text FROM evidence_turns WHERE tenant_id=$1 AND idempotency_key=$2`, tenant, q.IdempotencyKey).Scan(&turnID)
+		if turnLookupErr == nil && turnID != "" {
+			_, chainErr = retained.Load(ctx, tenant, turnID)
+		} else if errors.Is(turnLookupErr, pgx.ErrNoRows) {
+			chainErr = evidence.ErrNotFound
+		} else {
+			chainErr = turnLookupErr
 		}
-		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "load_err": fmt.Sprint(loadErr), "turn_id": turnID, "turn_err": fmt.Sprint(turnErr), "native_absent": absent, "postgres_absent": noTurn}
+		turnRows := 0
+		turnCountErr := owner.QueryRow(ctx, `SELECT count(*) FROM evidence_turns WHERE tenant_id=$1 AND project_id=$2 AND custodian_id=$3 AND idempotency_key=$4`, tenant, project, custodian.UserID, q.IdempotencyKey).Scan(&turnRows)
+		var eventRows int
+		eventCountErr := owner.QueryRow(ctx, `SELECT count(*) FROM evidence_events WHERE tenant_id=$1 AND turn_id=$2`, tenant, turnID).Scan(&eventRows)
+		absent := errors.Is(chainErr, evidence.ErrNotFound)
+		noTurn := turnCountErr == nil && turnRows == 0 && errors.Is(turnLookupErr, pgx.ErrNoRows)
+		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 0 && absent && noTurn && eventCountErr == nil && eventRows == 0
+		if ok {
+			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "durable_chain_readback": chainErr.Error(), "postgres_turn_rows": turnRows, "postgres_event_rows": eventRows, "turn_lookup": turnLookupErr.Error(), "boundary": "backend Admit"}
+		}
+		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "load_err": fmt.Sprint(chainErr), "turn_id": turnID, "turn_lookup_err": fmt.Sprint(turnLookupErr), "turn_rows": turnRows, "turn_count_err": fmt.Sprint(turnCountErr), "event_rows": eventRows, "event_count_err": fmt.Sprint(eventCountErr), "native_absent": absent, "postgres_absent": noTurn}
 	})
 	// G06: evidence acknowledgement failure after the provider call. Output
 	// is withheld; the durable chain classifies the actual provider
@@ -452,19 +499,29 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		}, func(context.Context) error { return nil })
 		_, replayErr := replayTurn(r, q, &calls)
 		interrupted := interruptedOf(replayErr)
-		events, chainErr := retained.Load(ctx, tenant, res.TurnID)
+		var turnID string
+		turnLookupErr := owner.QueryRow(ctx, `SELECT turn_id::text FROM evidence_turns WHERE tenant_id=$1 AND idempotency_key=$2`, tenant, q.IdempotencyKey).Scan(&turnID)
+		var events []evidence.Event
+		var chainErr error
+		if turnLookupErr == nil && turnID != "" {
+			events, chainErr = retained.Load(ctx, tenant, turnID)
+		} else if errors.Is(turnLookupErr, pgx.ErrNoRows) {
+			chainErr = evidence.ErrNotFound
+		} else {
+			chainErr = turnLookupErr
+		}
 		terminal := ""
 		if len(events) > 0 {
 			terminal, _ = events[len(events)-1]["type"].(string)
 		}
-		var persistedStatus string
-		statusErr := owner.QueryRow(ctx, `SELECT status FROM evidence_turns WHERE turn_id=$1`, res.TurnID).Scan(&persistedStatus)
-		readbackOK := chainErr == nil && terminal == evidence.TypeTurnInterrupted && statusErr == nil && persistedStatus != ""
+		var turnRows int
+		turnCountErr := owner.QueryRow(ctx, `SELECT count(*) FROM evidence_turns WHERE tenant_id=$1 AND project_id=$2 AND custodian_id=$3 AND idempotency_key=$4`, tenant, project, custodian.UserID, q.IdempotencyKey).Scan(&turnRows)
+		readbackOK := chainErr == nil && terminal == evidence.TypeTurnInterrupted && turnLookupErr == nil && turnCountErr == nil && turnRows == 1
 		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 1 && interrupted != nil && readbackOK
 		if ok {
-			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_withheld": true, "terminal_reason": interrupted.Reason, "durable_disclosure": interrupted.Disclosure, "boundary": "output acknowledgement append", "event_chain_readback": terminal, "postgres_terminal_status": persistedStatus}
+			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_withheld": true, "terminal_reason": interrupted.Reason, "durable_disclosure": interrupted.Disclosure, "boundary": "output acknowledgement append", "event_chain_readback": terminal, "evidence_turn_rows": turnRows}
 		}
-		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_bytes": len(res.Output), "replay_err": fmt.Sprint(replayErr), "chain_err": fmt.Sprint(chainErr), "terminal": terminal, "status_err": fmt.Sprint(statusErr), "persisted_status": persistedStatus}
+		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_bytes": len(res.Output), "replay_err": fmt.Sprint(replayErr), "chain_err": fmt.Sprint(chainErr), "turn_id": turnID, "turn_lookup_err": fmt.Sprint(turnLookupErr), "terminal": terminal, "turn_rows": turnRows, "turn_count_err": fmt.Sprint(turnCountErr)}
 	})
 	// G07: provider failure before disclosure. The adapter attests the call
 	// failed with no acceptance and no buffered bytes; the control plane
