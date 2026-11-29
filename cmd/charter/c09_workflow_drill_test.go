@@ -212,12 +212,16 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 		}
 		return detail
 	}
-	// C09's process fence permits one serving instance at a time. Stop the
-	// primary instance while the foreign-tenant instance exercises its own
-	// isolated records, then restart the same primary composition.
-	must(pilotStop())
-	pilotStop = nil
+	// The foreign composition uses the pilot-provisioned, separate workspace
+	// and evidence databases so its evidence fence is independent of the main
+	// instance. Keep both serving instances alive throughout the controls.
 	foreignCfg := c
+	foreignCfg.DatabaseURL = os.Getenv("CHARTER_DRILL_FOREIGN_WORKSPACE_DSN")
+	foreignCfg.EvidenceDatabaseURL = os.Getenv("CHARTER_DRILL_FOREIGN_EVIDENCE_DSN")
+	if foreignCfg.DatabaseURL == "" || foreignCfg.EvidenceDatabaseURL == "" {
+		t.Fatal("C09 requires pilot-provisioned foreign workspace and evidence DSNs")
+	}
+	must(validateSyntheticDatabases(foreignCfg))
 	foreignCfg.OIDC.TenantID = "synthetic-c09-foreign"
 	foreignListener, err := net.Listen("tcp", "127.0.0.1:0")
 	must(err)
@@ -425,14 +429,6 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	must(err)
 	foreignDenied := foreignDo("/v1/exports/"+exportID+"/package", http.StatusForbidden)
 	foreignAudit := assertDenialAudit(foreignTenant, foreignUser, "retrieve", foreignDenied.Status, exportID)
-	must(foreignStop())
-	foreignStop = nil
-	pilotStop, err = startC09Pilot(ctx, c, connector, client, addr, observe, func(w routing.ProviderWitness) {
-		witnessMu.Lock()
-		defer witnessMu.Unlock()
-		witnesses = append(witnesses, w)
-	})
-	must(err)
 	matterB := ""
 	must(owner.QueryRow(ctx, `SELECT matter_id::text FROM projects WHERE id=$1`, projectB).Scan(&matterB))
 	projectBReq := map[string]any{"project_id": projectB, "matter_id": matterB, "custodian_ids": []string{users["member-b"]}, "window_start": start.Format(time.RFC3339Nano), "window_end": end.Format(time.RFC3339Nano), "reason": "synthetic C09 other-project scope control"}
