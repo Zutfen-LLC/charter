@@ -224,44 +224,61 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 	// hold release, scope change and purge fence takes through lockEpoch.
 	// The readback runs on the administrator pool so it cannot starve the
 	// racing workers of workspace connections.
-	// waitBlockedOnLifecycleChain waits until `want` sessions are blocked on
-	// the production lifecycle serialization chain. beginTx locks the
-	// tenant's row in tenants (FOR NO KEY UPDATE) before every other lock,
-	// lockProtection then takes tenant_protection, and the matter epoch row
-	// comes last, so a second contender queues on the tenants stage behind
-	// the first contender's still-open transaction. Every stage of that
-	// chain is proof the contender entered its production transaction and
-	// is blocked behind the current holder.
-	waitBlockedOnLifecycleChain := func(t *testing.T, want int) map[string]int {
+	// waitLifecycleBlockChain proves the P04 contenders are queued on the
+	// production lifecycle serialization chain by identity, not by counting
+	// pattern matches: the release that reached the epoch stage is blocked
+	// DIRECTLY on this test transaction's held lifecycle row, and the second
+	// release is blocked on that first release's held chain lock (beginTx
+	// locks the tenant's row in tenants before every other lock, so the
+	// second contender queues there; it has no transaction id yet, so the
+	// observation must not require one). Unrelated waiters satisfy neither
+	// condition, and both stages are classified from the blocked statements'
+	// exact text.
+	waitLifecycleBlockChain := func(t *testing.T, txPid int) map[string]any {
 		t.Helper()
+		stage := func(q string) string {
+			switch {
+			case strings.Contains(q, "matter_hold_epochs"):
+				return "matter_hold_epochs"
+			case strings.Contains(q, "tenant_protection"):
+				return "tenant_protection"
+			case strings.Contains(q, "FROM tenants WHERE id=$1 FOR NO KEY UPDATE"):
+				return "tenants"
+			default:
+				return "other"
+			}
+		}
 		deadline := time.Now().Add(20 * time.Second)
 		for {
-			stages := map[string]int{}
-			rows, err := owner.Query(ctx, `SELECT CASE WHEN query ILIKE '%matter_hold_epochs%' THEN 'matter_hold_epochs' WHEN query ILIKE '%tenant_protection%' THEN 'tenant_protection' ELSE 'tenants' END AS stage, count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND (query ILIKE '%matter_hold_epochs%' OR query ILIKE '%tenant_protection%' OR query ILIKE '%FROM tenants WHERE id=$1 FOR NO KEY UPDATE%') GROUP BY 1`)
-			if err != nil {
-				t.Fatalf("pg_stat_activity readback: %v", err)
+			var firstN, secondN int
+			var firstPid int
+			if err := owner.QueryRow(ctx, `SELECT count(*), COALESCE(min(a.pid),0) FROM pg_stat_activity a WHERE a.wait_event_type='Lock' AND pg_blocking_pids(a.pid) @> ARRAY[$1::int]`, txPid).Scan(&firstN, &firstPid); err != nil {
+				t.Fatalf("P04 first contender poll: %v", err)
 			}
-			for rows.Next() {
-				var stage string
-				var n int
-				if err := rows.Scan(&stage, &n); err != nil {
-					t.Fatalf("pg_stat_activity row: %v", err)
+			if firstN == 1 {
+				if err := owner.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity a WHERE a.wait_event_type='Lock' AND pg_blocking_pids(a.pid) @> ARRAY[$1::int]`, firstPid).Scan(&secondN); err != nil {
+					t.Fatalf("P04 second contender poll: %v", err)
 				}
-				stages[stage] = n
-			}
-			if err := rows.Err(); err != nil {
-				t.Fatalf("pg_stat_activity rows: %v", err)
-			}
-			rows.Close()
-			total := 0
-			for _, n := range stages {
-				total += n
-			}
-			if total >= want {
-				return stages
+				if secondN == 1 {
+					var firstQuery, secondQuery string
+					if err := owner.QueryRow(ctx, `SELECT a.query FROM pg_stat_activity a WHERE a.wait_event_type='Lock' AND pg_blocking_pids(a.pid) @> ARRAY[$1::int] LIMIT 1`, txPid).Scan(&firstQuery); err != nil {
+						t.Fatalf("P04 first contender statement: %v", err)
+					}
+					if err := owner.QueryRow(ctx, `SELECT a.query FROM pg_stat_activity a WHERE a.wait_event_type='Lock' AND pg_blocking_pids(a.pid) @> ARRAY[$1::int] LIMIT 1`, firstPid).Scan(&secondQuery); err != nil {
+						t.Fatalf("P04 second contender statement: %v", err)
+					}
+					return map[string]any{
+						"test_tx_pid":       txPid,
+						"first_pid":         firstPid,
+						"first_stage":       stage(firstQuery),
+						"second_stage":      stage(secondQuery),
+						"first_blocked_by":  "the test transaction's held lifecycle row",
+						"second_blocked_by": "the first release's held chain lock",
+					}
+				}
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("%d of %d releases reached the lifecycle serialization chain (stages %v)", total, want, stages)
+				t.Fatalf("P04: the lifecycle chain never showed exactly the two contenders (first=%d second=%d, test tx pid %d)", firstN, secondN, txPid)
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
@@ -987,6 +1004,10 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		if e := tx.QueryRow(ctx, `SELECT epoch FROM matter_hold_epochs WHERE tenant_id=$1 AND matter_id=$2 FOR UPDATE`, tenant, f.matter).Scan(&held); e != nil {
 			t.Fatal(e)
 		}
+		var txPid int
+		if e := tx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&txPid); e != nil {
+			t.Fatal(e)
+		}
 		type released struct {
 			hold *records.Hold
 			err  error
@@ -1001,7 +1022,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 			}(id)
 		}
 		close(start)
-		stages := waitBlockedOnLifecycleChain(t, 2)
+		chainObs := waitLifecycleBlockChain(t, txPid)
 		if e := tx.Commit(ctx); e != nil {
 			t.Fatal(e)
 		}
@@ -1039,7 +1060,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 				t.Fatalf("version lost across the release race: %v", e)
 			}
 		}
-		record("P04", map[string]any{"status": "PASS", "intermediate": "after the first lawful release the other hold stays authoritative and every exact version keeps legal hold ON", "legal_hold_before": before, "legal_hold_after_first_release": mid, "concurrent_release_blocked_stages": stages, "release_epochs": epochs, "winner": "the release that took the lifecycle lock first (lower epoch)", "loser": "the release that waited on it (next epoch)", "hold_release_audits": audits, "lifecycle_epoch": final, "legal_hold_after_final_release": after})
+		record("P04", map[string]any{"status": "PASS", "intermediate": "after the first lawful release the other hold stays authoritative and every exact version keeps legal hold ON", "legal_hold_before": before, "legal_hold_after_first_release": mid, "concurrent_release_block_chain": chainObs, "release_epochs": epochs, "winner": "the release that took the lifecycle lock first (lower epoch)", "loser": "the release that waited on it (next epoch)", "hold_release_audits": audits, "lifecycle_epoch": final, "legal_hold_after_final_release": after})
 	})
 	run("CONC-12-cross-matter-shared-version-disposal", func(t *testing.T) {
 		a := fresh("12a")
