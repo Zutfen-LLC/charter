@@ -46,6 +46,11 @@ if [[ $C09_MODE == c08 ]]; then
   ./c09-pilot.test -test.v -test.run '^TestC08Native(History|SharedDisposition|RecoveryMatrix|Concurrency)Drill$' -test.timeout 15m
   exit 0
 fi
+if [[ $C09_MODE == disposal ]]; then
+  export CHARTER_DRILL_OUTPUT="$E/run/c09-$C04_RUN"
+  ./c09-pilot.test -test.v -test.run '^TestC09NativeDisposalDrill$' -test.timeout 10m
+  exit 0
+fi
 export CHARTER_DRILL_OUTPUT="$E/run/c09-$C04_RUN"
 ./c09-pilot.test -test.v -test.run '^TestC09IntegratedGovernancePilot$' -test.timeout 30m
 

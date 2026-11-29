@@ -10,9 +10,10 @@ go= weed= mode=full
 while (($#)); do case "$1" in
  --probe-only) mode=probe; shift;;
  --c08-regressions) mode=c08; shift;;
+ --disposal-only) mode=disposal; shift;;
  --go) (($# >= 2)) || exit 64; go=$2; shift 2;;
  --weed) (($# >= 2)) || exit 64; weed=$2; shift 2;;
- *) echo 'usage: c09-pilot.sh [--probe-only|--c08-regressions] --go /pinned/go --weed /pinned/weed' >&2; exit 64;; esac; done
+ *) echo 'usage: c09-pilot.sh [--probe-only|--c08-regressions|--disposal-only] --go /pinned/go --weed /pinned/weed' >&2; exit 64;; esac; done
 [[ -x $go && -x $weed && -d $out && -z $(find "$out" -mindepth 1 -maxdepth 1 -print -quit) ]] || { echo 'require executable pinned tools and a new empty evidence directory' >&2; exit 1; }
 [[ $(sha256sum "$weed" | cut -d' ' -f1) == b0e48a0d0bd26d206cc4e96b3edcfebded8086b47d77f619b9a676f4f51abd36 ]] || { echo 'weed digest mismatch' >&2; exit 1; }
 [[ $($go version) == 'go version go1.24.7 linux/amd64' ]] || { echo 'Go version mismatch' >&2; exit 1; }
@@ -76,8 +77,24 @@ for x in sys.argv[2:]: s=s.replace(x,'[REDACTED]')
 p.write_text(s)
 PY
 for f in "$root/results/run"/native-*.json "$root/results/run"/qualification-*.json; do [[ -f $f ]] && cp "$f" "$out/"; done
-if [[ $rc != 0 ]]; then printf 'guest_exit=%s\nintegrated_test=NOT_PASS\noffline=NOT_RUN\nqualification=NOT_QUALIFIED\n' "$rc" >"$out/full-scope-status.txt"; exit "$rc"; fi
+# A failed guest run keeps every receipt it managed to write (scenario
+# dispositions for the lanes that completed and the partial state of the
+# lane that failed); without this the scratch teardown erased them and the
+# failed attempt had no disposition record beyond the guest log.
+if [[ $rc != 0 ]]; then
+  if [[ -n $(find "$root/results/run" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) ]]; then
+    cp -a -- "$root/results/run" "$out/failed-guest-receipts"
+  fi
+  printf 'guest_exit=%s\nintegrated_test=NOT_PASS\noffline=NOT_RUN\nqualification=NOT_QUALIFIED\n' "$rc" >"$out/full-scope-status.txt"; exit "$rc"
+fi
 if [[ $mode == probe ]]; then echo 'probe-only completed; integrated C09 test/offline matrix not claimed' >"$out/status.txt"; exit 0; fi
+if [[ $mode == disposal ]]; then
+  fixture_dir="$root/results/run/c09-$runshort"
+  [[ -s "$fixture_dir/c09-disposal.json" ]] || { echo 'missing disposal receipt' >&2; exit 2; }
+  cp -- "$fixture_dir/c09-disposal.json" "$out/c09-disposal.json"
+  printf 'Disposal drill only completed; NOT a C09 qualification run (no workflow, fault, race, history or offline lanes ran).\n' >"$out/status.txt"
+  exit 0
+fi
 if [[ $mode == c08 ]]; then
   cp -a -- "$root/results/run/c08-$runshort" "$out/c08-regression"
   printf 'C08 native regressions complete; not a C09 qualification run\n' >"$out/status.txt"
