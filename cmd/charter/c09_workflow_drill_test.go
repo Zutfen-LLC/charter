@@ -90,13 +90,23 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	foreignCfg.DatabaseURL = os.Getenv("CHARTER_DRILL_FOREIGN_WORKSPACE_DSN")
 	foreignCfg.EvidenceDatabaseURL = os.Getenv("CHARTER_DRILL_FOREIGN_EVIDENCE_DSN")
 	foreignCfg.BudgetDatabaseURL = os.Getenv("CHARTER_DRILL_FOREIGN_BUDGET_DSN")
-	if foreignCfg.DatabaseURL == "" || foreignCfg.EvidenceDatabaseURL == "" || foreignCfg.BudgetDatabaseURL == "" {
-		t.Fatal("C09 requires pilot-provisioned foreign workspace, evidence, and budget DSNs")
+	foreignCfg.RetentionS3.Deployment = os.Getenv("CHARTER_DRILL_FOREIGN_DEPLOYMENT")
+	foreignCfg.RetentionS3.QualificationFile = os.Getenv("CHARTER_DRILL_FOREIGN_QUALIFICATION_FILE")
+	if foreignCfg.DatabaseURL == "" || foreignCfg.EvidenceDatabaseURL == "" || foreignCfg.BudgetDatabaseURL == "" || foreignCfg.RetentionS3.Deployment == "" || foreignCfg.RetentionS3.QualificationFile == "" {
+		t.Fatal("C09 requires pilot-provisioned foreign workspace, evidence, budget, deployment, and qualification")
 	}
 	must(validateSyntheticDatabases(foreignCfg))
 	foreignWorkspace, err := pgxpool.New(ctx, foreignCfg.DatabaseURL)
 	must(err)
 	defer foreignWorkspace.Close()
+	foreignOwnerDSN := os.Getenv("CHARTER_DRILL_FOREIGN_OWNER_DSN")
+	if _, err := labDSN(foreignOwnerDSN); err != nil {
+		t.Fatal(err)
+	}
+	foreignOwner, err := pgxpool.New(ctx, foreignOwnerDSN)
+	must(err)
+	defer foreignOwner.Close()
+	must(foreignOwner.Ping(ctx))
 	var invocationCount atomic.Int64
 	var witnessMu sync.Mutex
 	var witnesses []routing.ProviderWitness
@@ -122,7 +132,7 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	must(err)
 	projectBudget, err := st.CreateProject(ctx, tenant, "synthetic C09 exhausted budget control")
 	must(err)
-	foreignStore := store.Store{DB: foreignWorkspace}
+	foreignStore := store.Store{DB: foreignOwner}
 	foreignTenant, err := foreignStore.CreateTenant(ctx, idp.Issuer, "synthetic-c09-foreign", "foreign control")
 	must(err)
 	foreignUser, err := foreignStore.CreateUser(ctx, foreignTenant, "foreign", "synthetic foreign control")
@@ -130,6 +140,8 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	foreignProject, err := foreignStore.CreateProject(ctx, foreignTenant, "foreign project")
 	must(err)
 	must(foreignStore.SeedMember(ctx, foreignTenant, foreignProject, foreignUser))
+	must(foreignStore.SeedRole(ctx, foreignTenant, foreignUser, store.RoleTenantAdmin))
+	must((evidence.PG{DB: foreignOwner}).SetPolicy(ctx, evidence.BudgetPolicy{TenantID: foreignTenant, ProjectID: foreignProject, LocalOnly: false, AllowedModels: []string{"det-a", "hosted-test"}, ProjectCap: 10000000}))
 	foreignArtifact, err := foreignStore.CreateArtifact(ctx, foreignTenant, foreignProject, "foreign synthetic artifact", "foreign-only-c09-canary")
 	must(err)
 	crossArtifact, err := st.CreateArtifact(ctx, tenant, projectA, "primary synthetic artifact", "primary-only-c09-canary")
@@ -269,13 +281,17 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	missingID := foreignDo("/v1/artifacts/00000000-0000-4000-8000-000000000000", http.StatusNotFound)
 	crossListing := foreignDo("/v1/projects/"+projectA+"/artifacts", http.StatusNotFound)
 	missingListing := foreignDo("/v1/projects/00000000-0000-4000-8000-000000000000/artifacts", http.StatusNotFound)
+	mainCrossID := do("GET", "/v1/artifacts/"+foreignArtifact, "custodian", "", nil, http.StatusNotFound)
+	mainMissingID := do("GET", "/v1/artifacts/00000000-0000-4000-8000-000000000000", "custodian", "", nil, http.StatusNotFound)
+	mainCrossListing := do("GET", "/v1/projects/"+foreignProject+"/artifacts", "custodian", "", nil, http.StatusNotFound)
+	mainMissingListing := do("GET", "/v1/projects/00000000-0000-4000-8000-000000000000/artifacts", "custodian", "", nil, http.StatusNotFound)
 	if !bytes.Contains(foreignListing.Body, []byte(foreignArtifact)) || !bytes.Contains(foreignRead.Body, []byte("foreign-only-c09-canary")) {
 		t.Fatal("foreign own-project positive control failed")
 	}
-	if !bytes.Equal(crossID.Body, missingID.Body) || !bytes.Equal(crossListing.Body, missingListing.Body) {
-		t.Fatalf("cross-scope response differs from same-shape missing control: id=%q/%q listing=%q/%q", crossID.Body, missingID.Body, crossListing.Body, missingListing.Body)
+	if !bytes.Equal(crossID.Body, missingID.Body) || !bytes.Equal(crossListing.Body, missingListing.Body) || !bytes.Equal(mainCrossID.Body, mainMissingID.Body) || !bytes.Equal(mainCrossListing.Body, mainMissingListing.Body) {
+		t.Fatalf("cross-scope response differs from same-shape missing control: foreign id=%q/%q listing=%q/%q main id=%q/%q listing=%q/%q", crossID.Body, missingID.Body, crossListing.Body, missingListing.Body, mainCrossID.Body, mainMissingID.Body, mainCrossListing.Body, mainMissingListing.Body)
 	}
-	for _, denied := range []c09HTTPResult{crossID, crossListing} {
+	for _, denied := range []c09HTTPResult{crossID, crossListing, mainCrossID, mainCrossListing} {
 		if len(denied.Body) > 128 || bytes.Contains(denied.Body, []byte("foreign-only-c09-canary")) || bytes.Contains(denied.Body, []byte("c09-canary")) || bytes.Contains(denied.Body, []byte(projectA)) {
 			t.Fatalf("cross-scope denial disclosed protected data: status=%d body=%q", denied.Status, denied.Body)
 		}
