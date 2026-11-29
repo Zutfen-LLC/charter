@@ -89,6 +89,9 @@ func c09RaceWriteReceipts(root string, results map[string]map[string]any) error 
 		var actual any = "Not established: required C09 row-specific assertions have not run in the isolated lab."
 		if got, ok := results[d.id]; ok {
 			status = "PASS"
+			if declared, ok := got["status"].(string); ok && declared != "" {
+				status = declared
+			}
 			actual = got
 		}
 		rows = append(rows, row{ID: d.id, Status: status, Operation: d.operation,
@@ -1177,33 +1180,53 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 				t.Fatalf("P05 version not physically deleted after recovery: %v", e)
 			}
 		}
-		record("P05", map[string]any{"interrupted_outcome": outcome, "interruption_durable": true, "item_state_during_interruption": itemState, "recovery": recovered, "physical_absence_after_recovery": true})
+		record("P05", map[string]any{"status": "PARTIAL", "interruption": "native protection refusal before first successful exact-version deletion; no child-process termination", "interruption_durable": true, "item_state_during_interruption": itemState, "recovery": recovered, "physical_absence_after_recovery": true})
 	})
 	t.Run("E03-revocation-before-publication", func(t *testing.T) {
 		f := fresh("e03")
 		place(f, "e03-hold")
 		r := request(f, "e03-export")
 		approved(r)
-		// Controlled revocation at the authorization boundary: the records
-		// role row is removed directly (fixture provisioning); the refusal
-		// itself is adjudicated by the production role check inside
-		// BeginExport's transaction.
-		if _, e := ws.Exec(ctx, `DELETE FROM tenant_roles WHERE tenant_id=$1 AND user_id=$2 AND role=$3`, tenant, requester.UserID, store.RoleRecordsOfficer); e != nil {
+		// Drive the real publication boundary with a staged synthetic package.
+		// PublishExport invokes verify before opening the authorization
+		// transaction; pause there, revoke the persisted grant, and let its
+		// production role gate decide the result.
+		_, check := rs.ExportSnapshotCallbacks(tenant, requester.UserID)
+		s, token, e := rs.Store.BeginExport(ctx, requester, tenant, r.ID, time.Minute, check)
+		if e != nil {
 			t.Fatal(e)
 		}
-		restored := false
-		restore := func() {
-			if !restored {
-				restored = true
-				must(auth.SeedRole(ctx, tenant, requester.UserID, store.RoleRecordsOfficer))
-			}
+		entered, resume := make(chan struct{}), make(chan struct{})
+		publishDone := make(chan error, 1)
+		go func() {
+			_, e := rs.Store.PublishExport(ctx, requester, tenant, r.ID, token, s.SnapshotDigest, strings.Repeat("c", 64), []byte("staged synthetic export"), func([]byte, string, string) error {
+				close(entered)
+				<-resume
+				return nil
+			}, check)
+			publishDone <- e
+		}()
+		<-entered
+		if _, e := ws.Exec(ctx, `DELETE FROM tenant_roles WHERE tenant_id=$1 AND user_id=$2 AND role=$3`, tenant, requester.UserID, store.RoleRecordsOfficer); e != nil {
+			close(resume)
+			t.Fatal(e)
 		}
-		defer restore()
-		if _, e := h.ex.Generate(ctx, requester, r.ID); e == nil {
-			t.Fatal("E03: generation succeeded after records-role revocation")
+		if _, e := ws.Exec(ctx, `SELECT count(*) FROM tenant_roles WHERE tenant_id=$1 AND user_id=$2 AND role=$3`, tenant, requester.UserID, store.RoleRecordsOfficer); e != nil {
+			close(resume)
+			t.Fatal(e)
+		}
+		close(resume)
+		if e := <-publishDone; !errors.Is(e, store.ErrForbidden) {
+			t.Fatalf("E03 publication after staged revocation: expected forbidden, got %v", e)
+		}
+		if _, e := ws.Exec(ctx, `INSERT INTO tenant_roles(tenant_id,user_id,role) VALUES($1,$2,$3) ON CONFLICT DO NOTHING`, tenant, requester.UserID, store.RoleRecordsOfficer); e != nil {
+			t.Fatal(e)
 		}
 		assertNoPackage(t, r.ID)
-		restore()
+		var readyAudits int
+		if e := ws.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE tenant_id=$1 AND action='export.ready' AND detail->>'export_id'=$2`, tenant, r.ID).Scan(&readyAudits); e != nil || readyAudits != 0 {
+			t.Fatalf("E03 publication audit rows=%d err=%v", readyAudits, e)
+		}
 		g := fresh("e03b")
 		place(g, "e03b-hold")
 		r2 := request(g, "e03b-export")
@@ -1212,7 +1235,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 			t.Fatalf("E03: authorized generation refused after restore: %v", e)
 		}
 		cancelExport(r2.ID)
-		record("E03", map[string]any{"revoked_generate": "refused at BeginExport authorization", "no_durable_package": true, "positive_control_after_restore": "published"})
+		record("E03", map[string]any{"barrier": "PublishExport verify after package staging", "revoked_publication": "ErrForbidden", "ready_audit_rows": readyAudits, "durable_package": "absent", "authorized_control": "Generate published after grant restoration"})
 	})
 	t.Run("E04-revocation-before-retrieval", func(t *testing.T) {
 		f := fresh("e04")
@@ -1350,36 +1373,68 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		place(f, "e07-hold")
 		r := request(f, "e07-export")
 		approved(r)
-		_, check := rs.ExportSnapshotCallbacks(requester.TenantID, requester.UserID)
-		s, token, e := rs.Store.BeginExport(ctx, requester, requester.TenantID, r.ID, 100*time.Millisecond, check)
+		_, check := rs.ExportSnapshotCallbacks(tenant, requester.UserID)
+		first, staleToken, e := rs.Store.BeginExport(ctx, requester, tenant, r.ID, 100*time.Millisecond, check)
 		if e != nil {
 			t.Fatal(e)
 		}
 		time.Sleep(300 * time.Millisecond)
-		// The stale worker publishes with an expired attempt token.
-		if _, e := rs.Store.PublishExport(ctx, requester, requester.TenantID, r.ID, token, s.SnapshotDigest, strings.Repeat("a", 64), []byte("stale synthetic package"), func([]byte, string, string) error { return nil }, check); e == nil {
-			t.Fatal("E07: stale attempt token published a package")
-		}
-		var state string
-		var pkg *string
-		if e := ws.QueryRow(ctx, `SELECT state, package_bytes::text FROM scoped_exports WHERE tenant_id=$1 AND id=$2`, tenant, r.ID).Scan(&state, &pkg); e != nil {
-			t.Fatal(e)
-		}
-		if state == records.ExportReady || (pkg != nil && *pkg != "") {
-			t.Fatalf("E07: stale publication left deliverable bytes (state=%s)", state)
-		}
-		// The production reconciliation returns the abandoned attempt.
 		if _, e := rs.Store.CleanupExports(ctx, tenant); e != nil {
 			t.Fatal(e)
 		}
-		if _, e := h.ex.Generate(ctx, requester, r.ID); e != nil {
-			t.Fatalf("E07: fresh generation refused after stale worker: %v", e)
+		second, currentToken, e := rs.Store.BeginExport(ctx, requester, tenant, r.ID, time.Minute, check)
+		if e != nil {
+			t.Fatalf("E07 second generation lease: %v", e)
 		}
-		if p, e := h.ex.Retrieve(ctx, reviewer, r.ID); e != nil || len(p.DirectoryJSON) == 0 {
-			t.Fatalf("E07: recovered package not deliverable: %v", e)
+		entered, resume := make(chan struct{}), make(chan struct{})
+		secondDone := make(chan error, 1)
+		go func() {
+			_, e := rs.Store.PublishExport(ctx, requester, tenant, r.ID, currentToken, second.SnapshotDigest, strings.Repeat("b", 64), []byte("complete current generation"), func([]byte, string, string) error {
+				close(entered)
+				<-resume
+				return nil
+			}, check)
+			secondDone <- e
+		}()
+		<-entered
+		// The old worker reaches the same publication boundary while the new
+		// worker is paused after staging. Its stale token must lose to the
+		// current generation.
+		_, staleErr := rs.Store.PublishExport(ctx, requester, tenant, r.ID, staleToken, first.SnapshotDigest, strings.Repeat("a", 64), []byte("stale generation"), func([]byte, string, string) error { return nil }, check)
+		if !errors.Is(staleErr, records.ErrExportConflict) {
+			close(resume)
+			t.Fatalf("E07 stale attempt error=%v", staleErr)
+		}
+		var state string
+		var currentDBToken *string
+		var pkg []byte
+		if e := ws.QueryRow(ctx, `SELECT state, attempt_token, package_bytes FROM scoped_exports WHERE tenant_id=$1 AND id=$2`, tenant, r.ID).Scan(&state, &currentDBToken, &pkg); e != nil {
+			close(resume)
+			t.Fatal(e)
+		}
+		if state != records.ExportGenerating || currentDBToken == nil || *currentDBToken != currentToken || len(pkg) != 0 {
+			close(resume)
+			t.Fatalf("E07 while second paused: state=%s current-token=%v package-bytes=%d", state, currentDBToken != nil && *currentDBToken == currentToken, len(pkg))
+		}
+		close(resume)
+		if e := <-secondDone; e != nil {
+			t.Fatalf("E07 current publication: %v", e)
+		}
+		if e := ws.QueryRow(ctx, `SELECT state, attempt_token, package_bytes FROM scoped_exports WHERE tenant_id=$1 AND id=$2`, tenant, r.ID).Scan(&state, &currentDBToken, &pkg); e != nil {
+			t.Fatal(e)
+		}
+		if state != records.ExportReady || currentDBToken != nil || string(pkg) != "complete current generation" {
+			t.Fatalf("E07 winner readback: state=%s token-cleared=%v package=%q", state, currentDBToken == nil, string(pkg))
+		}
+		var readyAudits int
+		if e := ws.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE tenant_id=$1 AND action='export.ready' AND detail->>'export_id'=$2`, tenant, r.ID).Scan(&readyAudits); e != nil || readyAudits != 1 {
+			t.Fatalf("E07 ready audit rows=%d err=%v", readyAudits, e)
+		}
+		if p, e := h.ex.Retrieve(ctx, reviewer, r.ID); e != nil || string(p.DirectoryJSON) != "complete current generation" {
+			t.Fatalf("E07 only current package retrievable: bytes=%q err=%v", string(p.DirectoryJSON), e)
 		}
 		cancelExport(r.ID)
-		record("E07", map[string]any{"stale_token_publication": "refused", "state_after_stale_publish": state, "superseded_snapshot_cases": "CONC-07 scope-change-vs-generation (sequential and concurrent) also refused", "recovery": "fresh generation published after CleanupExports"})
+		record("E07", map[string]any{"expired_first_lease_reconciled": true, "first_token": staleToken, "second_current_token": currentToken, "stale_attempt": "ErrExportConflict", "attempt_token_state_readbacks": "generating/current then ready/cleared", "ready_audit_rows": readyAudits, "retrievable_package": "second complete generation only"})
 	})
 	t.Run("E08-expired-and-cancelled-retrieval", func(t *testing.T) {
 		f := fresh("e08")
@@ -1428,7 +1483,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 	})
 	// Receipt rows for the matrix operations covered by the ported CONC
 	// machinery above (each PASS is gated by that case's assertions).
-	record("P04", map[string]any{"case": "CONC-11 overlapping holds", "outcome": "the remaining effective hold stays authoritative after the first release"})
+	record("P04", map[string]any{"status": "PARTIAL", "case": "CONC-11 overlapping holds", "outcome": "the remaining effective hold stays authoritative after the first release", "limitation": "overlap release operations were not concurrently locked; winner/loser transitions and native exact-version holds not independently captured"})
 	record("E01", map[string]any{"cases": "CONC-06 scope-change-vs-approval (sequential and concurrent)", "boundary": "approval transaction vs concurrent scope revision, block observed", "outcome": "stale-scope approval refused; no durable package"})
 	record("E02", map[string]any{"cases": "CONC-03 release-vs-generation (sequential and concurrent)", "boundary": "generation publication vs concurrent hold release", "outcome": "generation refused under a no-longer-authoritative scope; no package"})
 	return results
