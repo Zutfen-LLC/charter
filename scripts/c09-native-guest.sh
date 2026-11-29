@@ -14,6 +14,9 @@ cd "$P"
 sha256sum --quiet -c MANIFEST.sha256
 source "$P/source.txt"
 [[ ${C09_REPO_HEAD:?} == "$repo_head" && "$payload_source" == "git-archive:$repo_head" ]] || { echo 'candidate identity mismatch' >&2; exit 1; }
+suffix=${C09_RUN_UUID//-/}
+[[ ${C09_RUN_UUID:?} == "$run_uuid" && "$C04_RUN" == "${suffix:0:16}" && $(hostname) == "$guest_hostname" && "$guest_hostname" == "c09-run-$suffix" ]] || { echo 'guest run identity mismatch' >&2; exit 1; }
+export C09_REPO_TREE=$repo_tree
 ./weed version
 export C04_STORAGE=seaweed C04_BUCKET_DEFAULT_ONLY=1 C04_PRIVATE="$PRIVATE" C04_SERVING_FILES=/run/charter-c09-serving
 mkdir -m 0711 "$C04_SERVING_FILES"; mkdir -m 0700 "$PRIVATE/data"
@@ -37,11 +40,12 @@ export CHARTER_DRILL_STORAGE_PID=$pid
 # Bind the exact executables this guest runs (hashes of the verified payload)
 # to the candidate identity into the evidence root before any lane starts.
 python3 - "$E/run" <<'PY'
-import hashlib,json,os,pathlib,sys
+import hashlib,json,os,pathlib,socket,sys
 out=pathlib.Path(sys.argv[1]); out.mkdir(parents=True,exist_ok=True)
 P=pathlib.Path('/mnt/rgw-payload')
 def sha(n): return hashlib.sha256((P/n).read_bytes()).hexdigest()
 binding={'repo_head':os.environ['C09_REPO_HEAD'],'payload_source':'git-archive:'+os.environ['C09_REPO_HEAD'],
+ 'repo_tree':os.environ['C09_REPO_TREE'],'run_uuid':os.environ['C09_RUN_UUID'],'guest_hostname':socket.gethostname(),
  'manifest_sha256':sha('MANIFEST.sha256'),'weed_sha256':sha('weed'),'charter_sha256':sha('charter'),
  'c09_pilot_test_sha256':sha('c09-pilot.test') if (P/'c09-pilot.test').exists() else None,
  'native_probe_sha256':sha('native-probe.py'),'lab_qualification_sha256':sha('lab-qualification.py'),'guest_script_sha256':sha('run.sh')}

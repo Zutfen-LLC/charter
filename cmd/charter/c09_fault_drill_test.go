@@ -1229,7 +1229,9 @@ CREATE TRIGGER c09_reservation_fault BEFORE INSERT ON evidence_budget_reservatio
 	if len(outstanding) != 0 {
 		t.Errorf("C09 fault drill left %d budget reservations outstanding", len(outstanding))
 	}
-	data, err := json.MarshalIndent(map[string]any{"candidate": os.Getenv("C09_REPO_HEAD"), "started_at": started.UTC().Format(time.RFC3339Nano), "scenarios": receipts, "budget_outstanding": map[string]any{"outstanding": len(outstanding), "summary": budgetSummaryRecorded()}}, "", "  ")
+	binding, err := c09ReceiptBinding(root)
+	must(err)
+	data, err := json.MarshalIndent(map[string]any{"binding": binding, "candidate": binding.CandidateSHA, "started_at": started.UTC().Format(time.RFC3339Nano), "scenarios": receipts, "budget_outstanding": map[string]any{"outstanding": len(outstanding), "summary": budgetSummaryRecorded()}}, "", "  ")
 	must(err)
 	must(os.WriteFile(filepath.Join(root, "c09-faults.json"), append(data, '\n'), 0600))
 }

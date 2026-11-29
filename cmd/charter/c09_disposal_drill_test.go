@@ -419,6 +419,9 @@ func c09DisposeRun(t *testing.T, ctx context.Context, c config.Config, owner *pg
 		{"id": "H03", "status": "PASS", "operation": "unheld Project B sweep and disposal", "expected": "different actor approves disposal; explicit disposition survives; exact physical version deleted only after eligibility", "actual": map[string]any{"sweeper": sweeper.UserID, "disposer": disposer.UserID, "different_actors": sweeper.UserID != disposer.UserID, "plan_rows": c09DisposePlans["H03"]}, "evidence_paths": []string{"c09-disposal.json"}},
 		{"id": "H04", "status": "PASS", "operation": "cross-matter shared exact-version dispose A then final B", "expected": "A records retained_shared; B survives; A does not resurrect; final disposition after B", "actual": map[string]any{"matter_a": c09DisposeSharedA.matter, "matter_b": c09DisposeSharedB.matter, "key": c09DisposeShared.Key, "version": c09DisposeShared.Version, "retained_shared_rows": c09DisposeSharedRows, "survived_a": true, "absent_after_b": true}, "evidence_paths": []string{"c09-disposal.json"}},
 	}}
+	binding, err := c09ReceiptBinding(root)
+	must(err)
+	c09DisposeReceipt["binding"] = binding
 	out, err := json.MarshalIndent(c09DisposeReceipt, "", "  ")
 	must(err)
 	must(os.WriteFile(filepath.Join(root, "c09-disposal.json"), append(out, '\n'), 0600))

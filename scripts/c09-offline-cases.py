@@ -64,7 +64,7 @@ def verify(name, directory, expected, trusted=ANCHOR):
         raise RuntimeError(f'{name}: verifier did not emit structured JSON') from None
     if proc.returncode != expected or value.get('exit_code') != expected:
         raise RuntimeError(f'{name}: expected {expected}, got {proc.returncode}: {value}')
-    if name == 'V01-intact-positive-control' and value.get('result', {}).get('status') != 'complete':
+    if name in ('V01-intact-positive-control', 'V12-replacement-own-anchor') and value.get('result', {}).get('status') != 'complete':
         raise RuntimeError(f'{name}: expected complete positive result')
     if name == 'V13-historical-gap' and value.get('result', {}).get('status') != 'declared_gap':
         raise RuntimeError(f'{name}: expected declared_gap result')

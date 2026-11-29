@@ -145,7 +145,11 @@ func TestC09NativeRestartDrill(t *testing.T) {
 		}
 		rows = append(rows, c09RestartRow{ID: tc.id, Status: "PASS", Operation: tc.point, Expected: map[string]string{"durable": "normal restart terminalizes conservatively; no provider retry", "physical": "independently read exact retained versions", "disclosure": "provider witness classified independently; response withheld"}, Actual: got, Evidence: []string{"provider-witness.jsonl", "recovery.json", filepath.Base(redPath), "crash.json"}})
 	}
-	b, err := json.MarshalIndent(map[string]any{"candidate": os.Getenv("C09_REPO_HEAD"), "recovery_mode": "fresh test-binary process; production RetentionBackend and Recorder.Recover", "scenarios": rows}, "", "  ")
+	binding, err := c09ReceiptBinding(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.MarshalIndent(map[string]any{"binding": binding, "candidate": binding.CandidateSHA, "recovery_mode": "fresh test-binary process; production RetentionBackend and Recorder.Recover", "scenarios": rows}, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}

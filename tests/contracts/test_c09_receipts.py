@@ -1,0 +1,231 @@
+"""Exercise the integrated receipt adjudicator without Docker or product fixtures."""
+import copy
+import csv
+import hashlib
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+MATRIX = ROOT / 'docs/c09-qualification-matrix-v1.tsv'
+SCRIPT = ROOT / 'scripts/c09-matrix-status.py'
+CASES = {
+    'V01-intact-positive-control': (0, 'complete'),
+    **dict.fromkeys(('V02-remove-object', 'V03-modify-object', 'V04-substitute-object',
+                     'V05-modify-event', 'V06-truncate-event-chain',
+                     'V07-changed-scope-original-anchor', 'V07-changed-scope-semantic-control',
+                     'V08-change-manifest', 'V09-unsafe-path-original-anchor',
+                     'V09-unsafe-path-authenticated-semantic-control', 'V10-hardlink-member',
+                     'V10-symlink-member', 'V11-wrong-anchor',
+                     'V12-replacement-original-anchor-refusal',
+                     'V13-historical-tamper-reaches-verifier'), (3, None)),
+    'V12-replacement-own-anchor': (0, 'complete'),
+    'V13-historical-gap': (2, 'declared_gap'),
+}
+LANES = {'c09-faults.json': 'scenarios', 'c09-restart.json': 'scenarios',
+         'c09-races.json': 'rows', 'c09-disposal.json': 'rows',
+         'c09-workflow.json': 'receipts', 'c08-history-export.json': None}
+UUID = 'aabbccdd-eeff-4411-8811-123456789abc'
+SHORT = UUID.replace('-', '')[:16]
+HOST = 'c09-run-' + UUID.replace('-', '')
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class C09ReceiptTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tmp.cleanup)
+        cls.repo = Path(cls.tmp.name) / 'repo'
+        cls.repo.mkdir()
+        cls.matrix = cls.repo / 'docs' / MATRIX.name
+        cls.matrix.parent.mkdir()
+        shutil.copyfile(MATRIX, cls.matrix)
+        cls.git('init', '-q')
+        cls.git('add', '.')
+        cls.git('-c', 'user.name=C09 fixture', '-c', 'user.email=c09@example.invalid',
+                '-c', 'commit.gpgsign=false', 'commit', '-qm', 'qualification fixture')
+        cls.head = cls.git('rev-parse', 'HEAD').decode().strip()
+        cls.tree = cls.git('rev-parse', 'HEAD^{tree}').decode().strip()
+        cls.snapshot = sha(cls.git('archive', cls.head))
+
+    @classmethod
+    def git(cls, *args):
+        return subprocess.check_output(['git', '-C', str(cls.repo), *args])
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory(dir=self.tmp.name)
+        self.addCleanup(td.cleanup)
+        self.run_dir = Path(td.name)
+        self.off = self.run_dir / 'offline-output'
+        self.off.mkdir()
+        source = (f'repo_head={self.head}\nrepo_tree={self.tree}\npayload_source=git-archive:{self.head}\n'
+                  f'run_uuid={UUID}\nguest_hostname={HOST}\n')
+        self.text(f'source-{UUID}.txt', source)
+        self.digests = {n: sha(n.encode()) for n in
+                        ('c09-pilot.test', 'charter', 'weed', 'native-probe.py', 'lab-qualification.py', 'run.sh')}
+        self.digests['source.txt'] = sha(source.encode())
+        manifest = ''.join(f'{d}  {n}\n' for n, d in self.digests.items())
+        self.text(f'payload-{UUID}.sha256', manifest)
+        m = sha(manifest.encode())
+        self.text(f'inputs-{UUID}.txt', source + f'run={UUID}\nmode=full\nrepo_status=clean\nmanifest_sha256={m}\n')
+        self.identity = dict(candidate_sha=self.head, source_tree=self.tree, run_uuid=UUID,
+                             payload_manifest_sha256=m, binary_sha256=self.digests['c09-pilot.test'], guest_hostname=HOST)
+        self.put('binary-binding.json', dict(repo_head=self.head, payload_source='git-archive:'+self.head,
+                  manifest_sha256=m, repo_tree=self.tree, run_uuid=UUID, guest_hostname=HOST, c09_pilot_test_sha256=self.digests['c09-pilot.test'],
+                  charter_sha256=self.digests['charter'], weed_sha256=self.digests['weed'],
+                  native_probe_sha256=self.digests['native-probe.py'], lab_qualification_sha256=self.digests['lab-qualification.py'],
+                  guest_script_sha256=self.digests['run.sh']))
+        groups = [([f'G{i:02}' for i in range(1, 9)] + ['P06', 'P07', 'P08']), ['G09', 'G10', 'G11'],
+                  [f'P{i:02}' for i in range(1, 6)] + [f'E{i:02}' for i in range(1, 9)],
+                  [f'H{i:02}' for i in range(1, 5)],
+                  [r['id'] for r in csv.DictReader(self.matrix.read_text().splitlines(), delimiter='\t') if r['id'][0] in 'ABC']]
+        for (name, key), ids in zip(LANES.items(), groups):
+            rows = [dict(id=i, status='PASS') for i in ids]
+            doc = {key: rows, 'binding': self.identity}
+            if name in ('c09-faults.json', 'c09-restart.json'):
+                doc['candidate'] = self.head
+            elif name == 'c09-workflow.json':
+                doc.update(scenarios=rows, candidate_head=self.head, source_tree=self.tree,
+                           payload_manifest_sha256=m, binary_sha256=self.identity['binary_sha256'])
+            self.put(name, doc)
+        self.put('c08-history-export.json', {'binding': self.identity})
+        self.put('c08-history-transport.json', {})
+        self.text('c09-historical-anchor.txt', 'unused synthetic anchor\n')
+        checks = ('configure_compliance_default', 'default_applied_by_storage', 'protected_initial_readback',
+                  'legal_hold_set_and_readback', 'legal_hold_blocks_delete', 'legal_hold_release_allows_delete')
+        self.put(f'native-{SHORT}.json', dict(run=SHORT, identity=dict(repo_head=self.head, probe_sha256=self.digests['native-probe.py']),
+                 checks=[dict(name=n, passed=True) for n in checks]))
+        self.text('offline-output/inputs.sha256', 'offline inputs\n')
+        self.ob = dict(repo_head=self.head, source_tree=self.tree, payload_source='git-archive:'+self.head,
+                       manifest_sha256=sha(b'offline inputs\n'), source_snapshot_sha256=self.snapshot)
+        self.put('offline-output/candidate-binding.json', self.ob)
+        self.text('offline-output/binding.sha256', sha((self.off/'candidate-binding.json').read_bytes())+'  candidate-binding.json\n')
+        for case, (rc, status) in CASES.items():
+            result = dict(exit_code=rc)
+            if status:
+                result['result'] = dict(status=status)
+            self.put(self.filename(case), dict(case=case, status='PASS', expected_exit=rc, actual_exit=rc,
+                                               result=result, candidate_identity=self.ob))
+
+    def filename(self, case):
+        return f'offline-output/{case}.json'
+
+    def text(self, name, text):
+        (self.run_dir / name).write_text(text)
+
+    def put(self, name, data):
+        self.text(name, json.dumps(data))
+
+    def get(self, name):
+        return json.loads((self.run_dir / name).read_text())
+
+    def call(self, legacy=False):
+        if legacy:
+            self.put('c09-races.json', self.get('c09-races.json')['rows'])
+        p = subprocess.run([sys.executable, str(SCRIPT), str(self.run_dir), str(self.matrix)],
+                           capture_output=True, text=True)
+        self.assertIn(p.returncode, (0, 2), p.stderr)
+        result = json.loads(p.stdout)
+        self.assertEqual(p.returncode, 0 if result['complete'] else 2)
+        return result
+
+    def refusal(self, message):
+        result = self.call()
+        self.assertFalse(result['complete'])
+        self.assertTrue(any(message in p for p in result['problems']), result['problems'])
+
+    def test_complete_matrix_reports_cases_separately(self):
+        result = self.call()
+        self.assertTrue(result['complete'], result['problems'])
+        self.assertEqual((result['receipt_rows'], result['offline_rows'], result['offline_cases']), (44, 13, 18))
+
+    def test_every_variant_is_required(self):
+        for case in CASES:
+            with self.subTest(case=case):
+                path = self.run_dir / self.filename(case)
+                raw = path.read_bytes()
+                path.unlink()
+                try:
+                    self.refusal(f'missing offline case {case}')
+                finally:
+                    path.write_bytes(raw)
+
+    def test_duplicate_unexpected_and_filename_mismatch(self):
+        name = self.filename('V01-intact-positive-control')
+        doc = self.get(name)
+        for alt, changes, expected in [
+            ('duplicate', {}, 'duplicate offline case'),
+            ('V01-unexpected', {'case': 'V01-unexpected'}, 'unexpected offline case'),
+            ('V01-rename', {}, 'does not match offline case filename'),
+        ]:
+            with self.subTest(alt=alt):
+                self.put(self.filename(alt), dict(doc, **changes))
+                if alt == 'V01-rename':
+                    (self.run_dir / name).unlink()
+                try:
+                    self.refusal(expected)
+                finally:
+                    (self.run_dir / self.filename(alt)).unlink()
+                    self.put(name, doc)
+
+    def test_expected_actual_structured_exits_and_candidate_are_independent(self):
+        name = self.filename('V01-intact-positive-control')
+        doc = self.get(name)
+        for changes, expected in [({'expected_exit': 3}, 'expected_exit'), ({'actual_exit': 3}, 'actual_exit'),
+                                  ({'actual_exit': False}, 'actual_exit'),
+                                  ({'result': dict(doc['result'], exit_code=3)}, 'structured exit'),
+                                  ({'candidate_identity': dict(self.ob, repo_head='0'*40)}, 'candidate identity'),
+                                  ({'candidate_identity': dict(self.ob, manifest_sha256='0'*64)}, 'candidate identity'),
+                                  ({'status': 'FAIL'}, 'not PASS')]:
+            with self.subTest(changes=changes):
+                self.put(name, dict(doc, **changes))
+                self.refusal(expected)
+
+    def test_required_result_semantics(self):
+        for case, (rc, status) in CASES.items():
+            if status is not None:
+                with self.subTest(case=case):
+                    name = self.filename(case)
+                    doc = self.get(name)
+                    self.put(name, dict(doc, result=dict(exit_code=rc, result=dict(status='wrong'))))
+                    self.refusal('structured status')
+                    self.put(name, doc)
+
+    def test_all_mandatory_lanes_reject_missing_and_conflicting_binding_fields(self):
+        for name in LANES:
+            original = self.get(name)
+            for field in self.identity:
+                for remove in (False, True):
+                    with self.subTest(lane=name, field=field, remove=remove):
+                        doc = copy.deepcopy(original)
+                        if remove:
+                            del doc['binding'][field]
+                        else:
+                            doc['binding'][field] = {'candidate_sha': 'b'*40, 'source_tree': 'c'*40,
+                                'run_uuid': 'aabbccdd-eeff-4411-8811-123456789abd',
+                                'payload_manifest_sha256': 'd'*64, 'binary_sha256': 'e'*64,
+                                'guest_hostname': HOST[:-1]+'d'}[field]
+                        self.put(name, doc)
+                        self.refusal(f'{name}: binding {field}')
+            self.put(name, original)
+
+    def test_guest_binary_binding_must_match_payload_manifest(self):
+        name = 'binary-binding.json'
+        doc = self.get(name)
+        self.put(name, dict(doc, c09_pilot_test_sha256='a'*64))
+        self.refusal('binary binding c09_pilot_test_sha256')
+
+    def test_manifest_covered_source_binds_run_and_guest(self):
+        self.text(f'source-{UUID}.txt', 'unbound source\n')
+        self.refusal('payload source record')
+
+    def test_unbound_legacy_race_shape_cannot_pass(self):
+        self.assertFalse(self.call(legacy=True)['complete'])

@@ -820,37 +820,8 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 		purge, purge, path+"/package", freshPackage)
 	// Bind the receipt to the exact guest source, verified payload manifest and
 	// executing drill binary. These inputs are independent of the HTTP workflow.
-	sourceFile, err := os.ReadFile("source.txt")
+	binding, err := c09ReceiptBinding(root)
 	must(err)
-	sourceFields := map[string]string{}
-	for _, line := range strings.Split(string(sourceFile), "\n") {
-		parts := strings.SplitN(line, "=", 2)
-		if len(parts) == 2 {
-			sourceFields[parts[0]] = parts[1]
-		}
-	}
-	manifestBytes, err := os.ReadFile("MANIFEST.sha256")
-	must(err)
-	manifestSum := sha256.Sum256(manifestBytes)
-	manifestSHA := hex.EncodeToString(manifestSum[:])
-	bindingBytes, err := os.ReadFile(filepath.Join(filepath.Dir(root), "binary-binding.json"))
-	must(err)
-	var binding map[string]any
-	must(json.Unmarshal(bindingBytes, &binding))
-	binaryBytes, err := os.ReadFile(os.Args[0])
-	must(err)
-	binarySum := sha256.Sum256(binaryBytes)
-	binarySHA := hex.EncodeToString(binarySum[:])
-	manifestBinarySHA := ""
-	for _, line := range strings.Split(string(manifestBytes), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 2 && strings.TrimPrefix(fields[1], "*") == "c09-pilot.test" {
-			manifestBinarySHA = fields[0]
-		}
-	}
-	if sourceFields["repo_head"] != os.Getenv("C09_REPO_HEAD") || sourceFields["payload_source"] != "git-archive:"+os.Getenv("C09_REPO_HEAD") || sourceFields["repo_tree"] == "" || binding["repo_head"] != os.Getenv("C09_REPO_HEAD") || binding["manifest_sha256"] != manifestSHA || manifestBinarySHA != binarySHA {
-		t.Fatalf("guest candidate/payload/binary identity mismatch: source=%v binding=%v manifest=%s binary=%s manifest_binary=%s", sourceFields, binding, manifestSHA, binarySHA, manifestBinarySHA)
-	}
 	denialAudits := map[string]any{
 		"unapproved_retrieval": map[string]any{"actor_id": users["reviewer"], "correlation": exportID, "denial_class": "unapproved_retrieval", "audit_detail": unapprovedAudit},
 		"unrelated_reviewer":   map[string]any{"actor_id": users["other-reviewer"], "correlation": exportID, "denial_class": "unrelated_reviewer", "audit_detail": unrelatedAudit},
@@ -882,7 +853,7 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	accountingBytes, err := json.Marshal(placement)
 	must(err)
 	category["budget_reservation_settlement"] = map[string]any{"pass": bytes.Contains(got.Body, []byte("usage_reserved")) && bytes.Contains(got.Body, []byte("usage_settled")) && len(placement) == 3, "database_rows": placement, "database_rows_sha256": evidence.SHA256(accountingBytes), "package_sha256": got.Digest}
-	output := map[string]any{"started_at": started.Format(time.RFC3339Nano), "candidate_head": os.Getenv("C09_REPO_HEAD"), "source_tree": sourceFields["repo_tree"], "payload_manifest_sha256": manifestSHA, "binary_sha256": binarySHA, "denial_audit_readbacks": denialAudits, "native_policy_readbacks": policyReadbacks, "scenarios": []map[string]any{{"id": "A01", "status": "EXERCISED", "turn_id": localA["turn_id"], "hold_id": hold["id"], "native_versions": len(refs)}, {"id": "A02", "status": "EXERCISED", "turn_id": hosted["turn_id"], "route": "hosted-test", "native_invocations": invocationCount.Load()}, {"id": "A03", "status": "EXERCISED", "local_turn_id": bLocal["turn_id"], "hosted_refusal": 403, "provider_count_unchanged": true}, {"id": "B01", "status": "EXERCISED", "source_edit_and_delete": true, "captured_source_bytes_verified": true}, {"id": "B02", "status": "EXERCISED", "chat_project_deleted_and_custodian_revoked": true}, {"id": "B03", "status": "EXERCISED", "foreign_retrieval_denied": true, "foreign_listing_denied": true, "foreign_positive_on_own_instance": foreignListing.Status}, {"id": "C01", "status": "EXERCISED", "export_id": exportID, "anchor": anchor, "package_bytes": len(got.Body), "reviewer": "reviewer"}, {"id": "C02", "status": "EXERCISED", "unauthorized_and_foreign_retrieval_denied": true, "unbound_and_other_project_controls": bScope.Status}}, "durable_audit_rows": auditRows, "budget_remaining_before_control": usage.Remaining, "accounting": placement, "trusted_anchor_sha256": evidence.SHA256(anchorBytes), "package_wire_sha256": got.Digest, "pre_capture_expected_digests": expectedDigests, "source_lineage": sourceLineage, "c01_categories": category, "provider_witnesses": witnesses,
+	output := map[string]any{"started_at": started.Format(time.RFC3339Nano), "binding": binding, "candidate_head": binding.CandidateSHA, "source_tree": binding.SourceTree, "payload_manifest_sha256": binding.ManifestSHA, "binary_sha256": binding.BinarySHA, "denial_audit_readbacks": denialAudits, "native_policy_readbacks": policyReadbacks, "scenarios": []map[string]any{{"id": "A01", "status": "EXERCISED", "turn_id": localA["turn_id"], "hold_id": hold["id"], "native_versions": len(refs)}, {"id": "A02", "status": "EXERCISED", "turn_id": hosted["turn_id"], "route": "hosted-test", "native_invocations": invocationCount.Load()}, {"id": "A03", "status": "EXERCISED", "local_turn_id": bLocal["turn_id"], "hosted_refusal": 403, "provider_count_unchanged": true}, {"id": "B01", "status": "EXERCISED", "source_edit_and_delete": true, "captured_source_bytes_verified": true}, {"id": "B02", "status": "EXERCISED", "chat_project_deleted_and_custodian_revoked": true}, {"id": "B03", "status": "EXERCISED", "foreign_retrieval_denied": true, "foreign_listing_denied": true, "foreign_positive_on_own_instance": foreignListing.Status}, {"id": "C01", "status": "EXERCISED", "export_id": exportID, "anchor": anchor, "package_bytes": len(got.Body), "reviewer": "reviewer"}, {"id": "C02", "status": "EXERCISED", "unauthorized_and_foreign_retrieval_denied": true, "unbound_and_other_project_controls": bScope.Status}}, "durable_audit_rows": auditRows, "budget_remaining_before_control": usage.Remaining, "accounting": placement, "trusted_anchor_sha256": evidence.SHA256(anchorBytes), "package_wire_sha256": got.Digest, "pre_capture_expected_digests": expectedDigests, "source_lineage": sourceLineage, "c01_categories": category, "provider_witnesses": witnesses,
 		"receipts": []map[string]any{{"id": "A01", "status": "PASS", "actual": map[string]any{"turn": localA["turn_id"], "pre_capture_digests": expectedDigests, "native_policy": policyReadbacks[0]}}, {"id": "A02", "status": "PASS", "actual": map[string]any{"witnesses": witnessSnapshot, "native_policy": policyReadbacks[1]}}, {"id": "A03", "status": "PASS", "actual": map[string]any{"local_turn_id": bLocal["turn_id"], "native_policy": policyReadbacks[2], "local_provider_count": before - 2, "hosted_refusal_status": 403, "denial_policy": "local-only; allowlisted hosted-test refused", "provider_count_after_denial": before, "native_project_b_record_bytes_sha256": evidence.SHA256(bRecordBytes), "forbidden_project_a_context_absent": true}}, {"id": "A04", "status": "PASS", "actual": map[string]any{"refusal_status": 403, "project_reservations": budgetReservations, "provider_count_before_after": []int64{before, invocationCount.Load()}, "usage_rows": map[string]any{"remaining": usage.Remaining, "settled": usage.Settled, "outstanding": usage.Outstanding}, "no_admissible_reservation": budgetReservations == 0}}, {"id": "A05", "status": "PASS", "actual": map[string]any{"authorized_call_turn": localA["turn_id"], "authorized_source_canary_read_back": true, "revoked_call_status": sourceDenied.Status, "fixture_acl_log": fixtureACLLog, "provider_count_unchanged": true, "source_read_count_unchanged": true, "canary_absent_from_denied_response": !bytes.Contains(sourceDenied.Body, []byte("exact retained source"))}}, {"id": "B01", "status": "PASS", "actual": sourceLineage}, {"id": "B02", "status": "PASS", "actual": map[string]any{"workspace_deleted": true, "custodian_disabled": true}}, {"id": "B03", "status": "PASS", "actual": map[string]any{"foreign_own_project_listing": foreignListing.Status, "foreign_own_artifact": foreignRead.Status, "cross_scope_id": map[string]any{"status": crossID.Status, "response_sha256": crossID.Digest, "matches_missing_control": bytes.Equal(crossID.Body, missingID.Body)}, "cross_scope_listing": map[string]any{"status": crossListing.Status, "response_sha256": crossListing.Digest, "matches_missing_control": bytes.Equal(crossListing.Body, missingListing.Body)}, "foreign_artifact_rows": foreignTenantRows, "primary_tenant_foreign_artifact_rows": primaryTenantRows}}, {"id": "C01", "status": "PASS", "actual": category}, {"id": "C02", "status": "PASS", "actual": map[string]any{"denial_audit_readbacks": denialAudits, "positive_retrieval_count": successfulRetrievals, "positive_reject_count": successfulRejects, "project_b_refusal": bScope.Status}}, {"id": "C03", "status": "PASS", "actual": map[string]any{"stale_approval": 409, "revoked_reviewer_delivery": revokedDelivery.Status, "positive_path_after_revocation": true, "audit_failure": failedDelivery.Status, "delivery_audits_before": deliveryAuditsBefore, "delivery_audits_after": deliveryAuditsAfter, "state_after_audit_failure": failedExportState}}}, "C03": map[string]any{"stale_approval_rejected": true, "revocation_before_delivery_denied": true, "audit_failure_withheld": true}}
 	b, e := json.MarshalIndent(output, "", "  ")
 	must(e)

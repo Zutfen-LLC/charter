@@ -105,7 +105,11 @@ func c09RaceWriteReceipts(root string, results map[string]map[string]any) error 
 			Expected: map[string]string{"durable": d.durable, "physical": d.physical, "disclosure": d.disclosure},
 			Actual:   actual, Evidence: []string{"c09-races.json", "guest drill log"}})
 	}
-	b, err := json.MarshalIndent(rows, "", "  ")
+	binding, err := c09ReceiptBinding(root)
+	if err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(map[string]any{"binding": binding, "rows": rows}, "", "  ")
 	if err != nil {
 		return err
 	}

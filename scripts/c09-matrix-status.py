@@ -25,7 +25,7 @@ RUN_UUID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a
 LANES = {
     'c09-faults.json': ('scenarios', [f'G{n:02}' for n in range(1, 9)] + ['P06', 'P07', 'P08']),
     'c09-restart.json': ('scenarios', ['G09', 'G10', 'G11']),
-    'c09-races.json': (None, ['P01', 'P02', 'P03', 'P04', 'P05'] + [f'E{n:02}' for n in range(1, 9)]),
+    'c09-races.json': ('rows', ['P01', 'P02', 'P03', 'P04', 'P05'] + [f'E{n:02}' for n in range(1, 9)]),
     'c09-disposal.json': ('rows', ['H01', 'H02', 'H03', 'H04']),
 }
 WORKFLOW = ['A01', 'A02', 'A03', 'A04', 'A05', 'B01', 'B02', 'B03', 'C01', 'C02', 'C03']
@@ -35,25 +35,177 @@ PROBE_ROWS = {
     'N01': ('configure_compliance_default', 'default_applied_by_storage', 'protected_initial_readback'),
     'N02': ('legal_hold_set_and_readback', 'legal_hold_blocks_delete', 'legal_hold_release_allows_delete'),
 }
-# Binding fields the workflow receipt must carry and what each must equal.
-WORKFLOW_BINDING = (('source_tree', 'repo_tree'), ('payload_manifest_sha256', 'manifest_sha256'))
+# Trusted expectations, from the frozen matrix and the pinned case driver's
+# calls. Never derive expected exits or membership from submitted receipts.
+OFFLINE_CASES = {
+    'V01-intact-positive-control': (0, 'complete'),
+    'V02-remove-object': (3, None),
+    'V03-modify-object': (3, None),
+    'V04-substitute-object': (3, None),
+    'V05-modify-event': (3, None),
+    'V06-truncate-event-chain': (3, None),
+    'V07-changed-scope-original-anchor': (3, None),
+    'V07-changed-scope-semantic-control': (3, None),
+    'V08-change-manifest': (3, None),
+    'V09-unsafe-path-original-anchor': (3, None),
+    'V09-unsafe-path-authenticated-semantic-control': (3, None),
+    'V10-symlink-member': (3, None),
+    'V10-hardlink-member': (3, None),
+    'V11-wrong-anchor': (3, None),
+    'V12-replacement-own-anchor': (0, 'complete'),
+    'V12-replacement-original-anchor-refusal': (3, None),
+    'V13-historical-gap': (2, 'declared_gap'),
+    'V13-historical-tamper-reaches-verifier': (3, None),
+}
+OFFLINE_INPUT_JSON = {'candidate-binding.json', 'transport.json', 'replacement-transport.json',
+                      'historical-transport.json', 'unsafe-manifest.json'}
+OFFLINE_METADATA = {'anchor.txt', 'binding.sha256', 'cleanup.txt', 'exit', 'historical-anchor.txt',
+                    'identity.txt', 'input-readback.txt', 'inputs.sha256', 'invocation.txt',
+                    'qualification-status.txt', 'replacement-anchor.txt', 'run.log',
+                    'source-binding.txt', 'unsafe-anchor.txt'}
+PAYLOAD_MEMBERS = {
+    'c09_pilot_test_sha256': 'c09-pilot.test', 'charter_sha256': 'charter', 'weed_sha256': 'weed',
+    'native_probe_sha256': 'native-probe.py', 'lab_qualification_sha256': 'lab-qualification.py',
+    'guest_script_sha256': 'run.sh',
+}
+
+
+def object_json(path, problems):
+    def unique(pairs):
+        out = {}
+        for key, value in pairs:
+            if key in out:
+                raise ValueError(f'duplicate JSON key {key!r}')
+            out[key] = value
+        return out
+
+    try:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError('not a regular receipt file')
+        doc = json.loads(path.read_text(), object_pairs_hook=unique)
+        if not isinstance(doc, dict):
+            raise ValueError('expected a JSON object')
+        return doc
+    except (OSError, ValueError) as exc:
+        problems.append(f'{path.name}: unreadable receipt ({exc})')
+        return {}
 
 
 def lane_rows(doc, fname, key):
-    rows = doc if key is None else (doc.get(key) if isinstance(doc, dict) else None)
+    rows = doc.get(key)
     if not isinstance(rows, list) or not rows:
-        return [], f'{fname}: no {key or "top-level"} list'
-    bad = [r for r in rows if not isinstance(r, dict) or not r.get('id')]
-    if bad:
-        return [], f'{fname}: {key or "rows"} row without id'
+        return [], f'{fname}: no {key} list'
+    if any(not isinstance(r, dict) or not isinstance(r.get('id'), str) or not r['id'] for r in rows):
+        return [], f'{fname}: {key} row without id'
     return rows, None
 
 
+def offline_receipts(directory, binding, offline_required, problems):
+    by_row = {rid: {case for case in OFFLINE_CASES if case.split('-', 1)[0] == rid}
+              for rid in offline_required}
+    if {case.split('-', 1)[0] for case in OFFLINE_CASES} != set(offline_required):
+        problems.append('offline contract membership differs from frozen matrix')
+    seen, passed = set(), {}
+    for path in sorted(directory.iterdir()):
+        # Only known metadata and bundle directories are exempt from the
+        # receipt census; a copy renamed outside the V*.json pattern fails.
+        if path.name in OFFLINE_METADATA:
+            continue
+        if path.is_dir() and not path.is_symlink() and path.name.endswith('-bundle'):
+            continue
+        if path.name in OFFLINE_INPUT_JSON:
+            if 'case' in object_json(path, problems):
+                problems.append(f'{path.name}: unexpected offline case in input file')
+            continue
+        rec = object_json(path, problems)
+        case = rec.get('case')
+        if not isinstance(case, str) or case not in OFFLINE_CASES:
+            problems.append(f'{path.name}: unexpected offline case {case!r}')
+            continue
+        before = len(problems)
+        if case in seen:
+            problems.append(f'{path.name}: duplicate offline case {case}')
+            passed.pop(case, None)
+        seen.add(case)
+        if path.name != case + '.json':
+            problems.append(f'{path.name}: does not match offline case filename {case}.json')
+        if rec.get('status') != 'PASS':
+            problems.append(f'{path.name}: receipt status is not PASS')
+        if not binding or rec.get('candidate_identity') != binding:
+            problems.append(f'{path.name}: candidate identity differs from the offline candidate binding')
+        expected_exit, expected_status = OFFLINE_CASES[case]
+        result = rec.get('result')
+        result = result if isinstance(result, dict) else {}
+        for field, value in (('expected_exit', rec.get('expected_exit')), ('actual_exit', rec.get('actual_exit')),
+                             ('structured exit', result.get('exit_code'))):
+            if type(value) is not int or value != expected_exit:
+                problems.append(f'{path.name}: {field} {value!r} must be {expected_exit}')
+        if expected_status is not None:
+            semantic = result.get('result')
+            if not isinstance(semantic, dict) or semantic.get('status') != expected_status:
+                problems.append(f'{path.name}: structured status must be {expected_status}')
+        if len(problems) == before:
+            passed[case] = path.name
+    problems.extend(f'missing offline case {case}' for case in sorted(OFFLINE_CASES.keys() - seen))
+    rows = {rid: [passed[case] for case in sorted(cases)] for rid, cases in sorted(by_row.items())
+            if cases and cases.issubset(passed)}
+    return rows, passed
+
+
+def payload_identity(run_dir, kv, binding, problems):
+    run = kv.get('run', '')
+    head, tree = kv.get('repo_head'), kv.get('repo_tree')
+    guest = 'c09-run-' + run.replace('-', '')
+    manifest_path = run_dir / f'payload-{run}.sha256'
+    manifests = list(run_dir.glob('payload-*.sha256'))
+    if manifests != [manifest_path] or not manifest_path.is_file():
+        problems.append('expected one payload manifest named for the recorded run')
+        return {}
+    raw = manifest_path.read_bytes()
+    manifest_sha = hashlib.sha256(raw).hexdigest()
+    if manifest_sha != kv.get('manifest_sha256') or manifest_sha != binding.get('manifest_sha256'):
+        problems.append('recorded payload manifest digest differs from host/guest evidence')
+    members = {}
+    for line in raw.decode('utf-8', errors='replace').splitlines():
+        m = re.fullmatch(r'([0-9a-f]{64})  ([a-zA-Z0-9_.-]+)', line)
+        if not m or m[2] in members:
+            problems.append('malformed or duplicate payload manifest member')
+        else:
+            members[m[2]] = m[1]
+    sources = list(run_dir.glob('source-*.txt'))
+    source = run_dir / f'source-{run}.txt'
+    expected_source = (f'repo_head={head}\nrepo_tree={tree}\npayload_source=git-archive:{head}\n'
+                       f'run_uuid={run}\nguest_hostname={guest}\n').encode()
+    if (sources != [source] or not source.is_file() or source.read_bytes() != expected_source or
+            members.get('source.txt') != hashlib.sha256(expected_source).hexdigest()):
+        problems.append('payload source record does not bind the manifest to the recorded candidate and run')
+    for field, member in PAYLOAD_MEMBERS.items():
+        if member not in members or binding.get(field) != members[member]:
+            problems.append(f'binary binding {field} does not match payload member {member}')
+    for field, expected in (('repo_tree', tree), ('run_uuid', run), ('guest_hostname', guest)):
+        if binding.get(field) != expected:
+            problems.append(f'binary binding {field} differs from recorded payload identity')
+    return dict(candidate_sha=head, source_tree=tree, run_uuid=run, payload_manifest_sha256=manifest_sha,
+                binary_sha256=members.get('c09-pilot.test'), guest_hostname=guest)
+
+
+def check_lane_binding(fname, doc, identity, problems):
+    binding = doc.get('binding')
+    binding = binding if isinstance(binding, dict) else {}
+    for field in ('candidate_sha', 'source_tree', 'run_uuid', 'payload_manifest_sha256', 'binary_sha256', 'guest_hostname'):
+        if not identity.get(field) or binding.get(field) != identity[field]:
+            problems.append(f'{fname}: binding {field} is missing or differs from recorded payload identity')
+    if binding.keys() - identity.keys():
+        problems.append(f'{fname}: unexpected receipt binding fields')
+
+
 def main(run_dir, matrix_path):
-    problems, seen, claimed = [], {}, {}
+    problems, seen, lane_docs = [], {}, {}
     matrix = {}
     with open(matrix_path, newline='') as handle:
         for row in csv.DictReader(handle, delimiter='\t'):
+            if row['id'] in matrix:
+                problems.append(f'duplicate frozen matrix row {row["id"]}')
             matrix[row['id']] = row
     required = sorted(rid for rid, row in matrix.items() if row['backend'] == 'NATIVE')
     offline_required = sorted(rid for rid, row in matrix.items() if row['backend'] in ('OFFLINE', 'NATIVE+OFFLINE') and rid != 'Q01')
@@ -70,11 +222,8 @@ def main(run_dir, matrix_path):
         if not path.is_file():
             problems.append(f'missing {fname}')
             continue
-        doc = json.loads(path.read_text())
-        if isinstance(doc, dict):
-            for claim in ('candidate', 'candidate_head'):
-                if doc.get(claim):
-                    claimed[f'{fname}:{claim}'] = doc[claim]
+        doc = object_json(path, problems)
+        lane_docs[fname] = doc
         rows, err = lane_rows(doc, fname, key)
         if err:
             problems.append(err)
@@ -100,14 +249,10 @@ def main(run_dir, matrix_path):
     if not workflow_path.is_file():
         problems.append('missing c09-workflow.json')
     else:
-        doc = json.loads(workflow_path.read_text())
+        doc = object_json(workflow_path, problems)
+        lane_docs[workflow_path.name] = doc
         workflow_doc = doc
         candidate = doc.get('candidate_head')
-        # D-2: the receipt itself is bound to the exact source tree, the staged
-        # payload manifest and the executing drill binary.
-        for field, _ in WORKFLOW_BINDING + (('binary_sha256', ''),):
-            if not doc.get(field):
-                problems.append(f'c09-workflow.json lacks binding field {field}')
         rows, err = lane_rows(doc, 'c09-workflow.json', 'scenarios')
         if err:
             problems.append(err)
@@ -150,8 +295,15 @@ def main(run_dir, matrix_path):
     if len(inputs) != 1:
         problems.append('expected exactly one inputs-*.txt')
     else:
-        kv = dict(line.split('=', 1) for line in inputs[0].read_text().splitlines() if '=' in line)
+        for line in inputs[0].read_text().splitlines():
+            key, has_equals, value = line.partition('=')
+            if has_equals:
+                if key in kv:
+                    problems.append(f'duplicate inputs field {key}')
+                kv[key] = value
         head = kv.get('repo_head')
+        if not re.fullmatch(r'[0-9a-f]{40}', head or '') or not re.fullmatch(r'[0-9a-f]{40}', kv.get('repo_tree', '')):
+            problems.append('inputs lack an exact candidate SHA or source tree')
         # The run identifier must be a well-formed UUID and the inputs file
         # must carry exactly that id in its name; the probe receipt's run
         # binding is derived from it, so a malformed or renamed identifier
@@ -167,43 +319,32 @@ def main(run_dir, matrix_path):
             problems.append('inputs do not record an immutable git-archive payload source')
         if kv.get('mode') != 'full':
             problems.append(f'inputs mode {kv.get("mode")!r} is not a full integrated run')
-        manifest = sorted(run_dir.glob('payload-*.sha256'))
-        if len(manifest) != 1 or manifest_sha256(manifest[0]) != kv.get('manifest_sha256'):
-            problems.append('recorded payload manifest digest does not match the evidence copy')
     if not binding_path.is_file():
         problems.append('missing binary-binding.json')
     else:
-        binding = json.loads(binding_path.read_text())
+        binding = object_json(binding_path, problems)
         if binding.get('repo_head') != head or binding.get('payload_source') != f'git-archive:{head}':
             problems.append('binary binding does not name the recorded candidate')
-        if inputs and binding.get('manifest_sha256') != kv.get('manifest_sha256'):
-            problems.append('binary binding manifest digest differs from the recorded manifest')
-        if not binding.get('c09_pilot_test_sha256') or not binding.get('charter_sha256'):
-            problems.append('binary binding lacks executable digests')
+    identity = payload_identity(run_dir, kv, binding, problems)
     if candidate != head:
         problems.append(f'workflow candidate_head {candidate!r} differs from recorded head {head!r}')
-    # Lane receipts that carry a candidate identity must name the recorded head.
     for fname in ('c09-faults.json', 'c09-restart.json'):
-        lane_path = run_dir / fname
-        if lane_path.is_file():
-            lane_doc = json.loads(lane_path.read_text())
-            if lane_doc.get('candidate') != head:
-                problems.append(f'{fname}: receipt candidate {lane_doc.get("candidate")!r} differs from recorded head {head!r}')
-    problems.extend(f'{where} names {value!r}, not the recorded head' for where, value in sorted(claimed.items()) if value != head)
-    # Workflow receipt binding against the independently recorded inputs and binary.
+        if fname in lane_docs and (not head or lane_docs[fname].get('candidate') != head):
+            problems.append(f'{fname}: legacy candidate claim differs from the recorded head')
     if workflow_doc is not None:
-        for field, source in WORKFLOW_BINDING:
-            if workflow_doc.get(field) and kv.get(source) and workflow_doc[field] != kv[source]:
-                problems.append(f'c09-workflow.json {field} differs from the recorded {source}')
-        if workflow_doc.get('binary_sha256') and binding.get('c09_pilot_test_sha256') and \
-                workflow_doc['binary_sha256'] != binding['c09_pilot_test_sha256']:
-            problems.append('c09-workflow.json binary_sha256 differs from the guest binary binding')
+        for field in ('source_tree', 'payload_manifest_sha256', 'binary_sha256'):
+            if not identity.get(field) or workflow_doc.get(field) != identity[field]:
+                problems.append(f'c09-workflow.json legacy {field} differs from recorded payload identity')
+    history_name = 'c08-history-export.json'
+    lane_docs[history_name] = object_json(run_dir / history_name, problems)
+    for fname, doc in lane_docs.items():
+        check_lane_binding(fname, doc, identity, problems)
     # N rows: the native probe receipt, one named check set per row.
     probes = sorted(run_dir.glob('native-*.json'))
     if len(probes) != 1:
         problems.append(f'expected exactly one native-*.json probe receipt, found {len(probes)}')
     else:
-        probe_doc = json.loads(probes[0].read_text())
+        probe_doc = object_json(probes[0], problems)
         # Named checks must be unique: a duplicate name silently overwriting
         # could hide a failed or missing check.
         checks = {}
@@ -243,7 +384,7 @@ def main(run_dir, matrix_path):
         problems.extend(f'native probe check {name} did not pass'
                         for name, c in checks.items() if c.get('passed') is not True)
     # Offline rows: the offline driver's own strict receipts, bound to the same candidate.
-    offline_rows = 0
+    offline_pass, offline_cases = {}, {}
     offline_dir = run_dir / 'offline-output'
     if not offline_dir.is_dir():
         problems.append('missing offline-output directory')
@@ -253,7 +394,7 @@ def main(run_dir, matrix_path):
         if not ob_path.is_file():
             problems.append('offline-output lacks candidate-binding.json')
         else:
-            ob = json.loads(ob_path.read_text())
+            ob = object_json(ob_path, problems)
             if ob.get('repo_head') != head or ob.get('payload_source') != f'git-archive:{head}':
                 problems.append('offline candidate binding does not name the recorded candidate')
             if kv.get('repo_tree') and ob.get('source_tree') != kv['repo_tree']:
@@ -271,8 +412,8 @@ def main(run_dir, matrix_path):
             if not binding_sha.is_file():
                 problems.append('offline-output lacks the candidate binding digest record')
             else:
-                want = binding_sha.read_text().split()[0]
-                if manifest_sha256(offline_dir / 'candidate-binding.json') != want:
+                want = f'{manifest_sha256(ob_path)}  candidate-binding.json\n'
+                if binding_sha.read_text() != want:
                     problems.append('offline candidate binding digest differs from the recorded binding digest')
             # The binding's source identity is anchored to the repository the
             # matrix TSV lives in, not merely to adjacent recorded files: the
@@ -288,39 +429,13 @@ def main(run_dir, matrix_path):
                 if git_out('rev-parse', 'HEAD') != head:
                     problems.append('repository checkout is not at the recorded candidate; cannot re-derive the offline source snapshot')
                 else:
-                    if git_out('rev-parse', head + '^{tree}') != ob.get('source_tree'):
+                    git_tree = git_out('rev-parse', head + '^{tree}')
+                    if not git_tree or git_tree != ob.get('source_tree') or git_tree != kv.get('repo_tree'):
                         problems.append('offline candidate binding source tree does not re-derive from the candidate')
                     archive = subprocess.run(['git', '-C', str(repo_dir), 'archive', head], capture_output=True)
-                    if hashlib.sha256(archive.stdout).hexdigest() != ob.get('source_snapshot_sha256'):
+                    if archive.returncode or hashlib.sha256(archive.stdout).hexdigest() != ob.get('source_snapshot_sha256'):
                         problems.append('offline candidate binding source snapshot does not re-derive from the candidate')
-        offline_pass = set()
-        for path in sorted(offline_dir.glob('V*.json')):
-            try:
-                rec = json.loads(path.read_text())
-            except (OSError, ValueError) as exc:
-                problems.append(f'{path.name}: unreadable offline receipt ({exc})')
-                continue
-            rid = str(rec.get('case', '')).split('-')[0]
-            if rid not in offline_required:
-                problems.append(f'{path.name}: offline receipt for unexpected row {rid!r}')
-                continue
-            if rec.get('status') != 'PASS':
-                problems.append(f'{path.name}: offline receipt status {rec.get("status")!r} is not PASS')
-                continue
-            if (rec.get('candidate_identity') or {}).get('repo_head') != head:
-                problems.append(f'{path.name}: offline receipt is not bound to the recorded candidate')
-                continue
-            # The receipts embed the binding the docker cases actually
-            # consumed; it must equal the recorded binding byte-for-structure,
-            # so a post-run binding edit (with its digest record recomputed)
-            # is caught by the docker-produced receipts disagreeing.
-            if ob is not None and rec.get('candidate_identity') != ob:
-                problems.append(f'{path.name}: candidate identity differs from the offline candidate binding')
-                continue
-            offline_pass.add(rid)
-        problems.extend(f'no PASS offline receipt for required matrix row {rid}'
-                        for rid in sorted(set(offline_required) - offline_pass))
-        offline_rows = len(offline_pass)
+        offline_pass, offline_cases = offline_receipts(offline_dir, ob, offline_required, problems)
     # V13's native half: the history-lane artifacts that the offline driver verified.
     problems.extend(f'missing history-lane artifact {name} for V13'
                     for name in HISTORY_ARTIFACTS if not (run_dir / name).is_file())
@@ -328,7 +443,10 @@ def main(run_dir, matrix_path):
     problems.extend(f'no receipt for required matrix row {rid}' for rid in missing)
     problems.extend(f'scenario {rid} has no PASS receipt' for rid in sorted(scenarios - set(seen)))
     result = {'complete': not problems, 'lane_rows': {fname: len(ids) for fname, (_, ids) in LANES.items()},
-              'missing': missing, 'offline_rows': offline_rows, 'offline_required_rows': len(offline_required),
+              'missing': missing, 'offline_rows': len(offline_pass), 'offline_required_rows': len(offline_required),
+              'offline_cases': len(offline_cases), 'offline_required_cases': len(OFFLINE_CASES),
+              'offline_receipts_by_row': offline_pass,
+              'native_receipts_by_row': {rid: seen[rid] for rid in required if rid in seen},
               'review_rows': review_rows,
               'problems': problems, 'receipt_rows': len(set(seen) & set(required)), 'required_rows': len(required), 'candidate': head}
     print(json.dumps(result, indent=2))
@@ -336,7 +454,6 @@ def main(run_dir, matrix_path):
 
 
 def manifest_sha256(path):
-    import hashlib
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
