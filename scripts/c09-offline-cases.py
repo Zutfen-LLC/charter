@@ -18,6 +18,9 @@ REPLACEMENT = json.loads((ROOT / 'replacement-transport.json').read_text()) if (
 REPLACEMENT_ANCHOR = (ROOT / 'replacement-anchor.txt').read_text().strip() if REPLACEMENT else None
 HISTORICAL = json.loads((ROOT / 'historical-transport.json').read_text()) if (ROOT / 'historical-transport.json').exists() else None
 HISTORICAL_ANCHOR = (ROOT / 'historical-anchor.txt').read_text().strip() if HISTORICAL else None
+CANDIDATE_BINDING = json.loads((ROOT / 'candidate-binding.json').read_text())
+UNSAFE_MANIFEST = (ROOT / 'unsafe-manifest.json').read_bytes()
+UNSAFE_ANCHOR = (ROOT / 'unsafe-anchor.txt').read_text().strip()
 
 
 def digest(data):
@@ -59,11 +62,15 @@ def verify(name, directory, expected, trusted=ANCHOR):
         value = json.loads(proc.stdout)
     except Exception:
         raise RuntimeError(f'{name}: verifier did not emit structured JSON') from None
-    row = {'case': name, 'expected_exit': expected, 'actual_exit': proc.returncode, 'result': value, 'verified_input_members': before, 'trusted_manifest_sha256': trusted, 'argv': ['/input/verify','-bundle',str(directory),'-profile',PROFILE,'-manifest-sha256',trusted]}
-    (RESULT / (name + '.json')).write_text(json.dumps(row, sort_keys=True, indent=2) + '\n')
-    print(f'{name}: expected={expected} actual={proc.returncode}', flush=True)
     if proc.returncode != expected or value.get('exit_code') != expected:
         raise RuntimeError(f'{name}: expected {expected}, got {proc.returncode}: {value}')
+    if name == 'V01-intact-positive-control' and value.get('result', {}).get('status') != 'complete':
+        raise RuntimeError(f'{name}: expected complete positive result')
+    if name == 'V13-historical-gap' and value.get('result', {}).get('status') != 'declared_gap':
+        raise RuntimeError(f'{name}: expected declared_gap result')
+    row = {'case': name, 'status': 'PASS', 'candidate_identity': CANDIDATE_BINDING, 'expected_exit': expected, 'actual_exit': proc.returncode, 'result': value, 'verified_input_members': before, 'trusted_manifest_sha256': trusted, 'argv': ['/input/verify','-bundle',str(directory),'-profile',PROFILE,'-manifest-sha256',trusted]}
+    (RESULT / (name + '.json')).write_text(json.dumps(row, sort_keys=True, indent=2) + '\n')
+    print(f'{name}: PASS expected={expected} actual={proc.returncode}', flush=True)
     return value
 
 
@@ -111,18 +118,15 @@ with tempfile.TemporaryDirectory(prefix='c09-offline-', dir='/tmp') as temporary
     verify('V07-changed-scope-semantic-control', target, 3, changed_anchor)
     mutate_case('V08-change-manifest', base, lambda d: (d / 'manifest.json').write_bytes(b'{}'))
 
-    # A coherent malicious manifest with an independently recomputed test anchor reaches path validation.
-    def unsafe_path(d):
-        m = json.loads((d / 'manifest.json').read_bytes())
-        m['turns'][0]['event_path'] = '../unsafe.jsonl'
-        raw = canonical(m)
-        (d / 'manifest.json').write_bytes(raw)
-        return digest(raw)
+    # The trusted V09 manifest/anchor pair is supplied and authenticated outside this verifier harness.
     target = RESULT / 'V09-unsafe-member-path-bundle'
     shutil.copytree(base, target)
-    unsafe_anchor = unsafe_path(target)
+    authenticated_unsafe = json.loads(UNSAFE_MANIFEST)
+    if authenticated_unsafe['turns'][0]['event_path'] != '../unsafe.jsonl':
+        raise RuntimeError('independently prepared V09 manifest lacks the unsafe path')
+    (target / 'manifest.json').write_bytes(UNSAFE_MANIFEST)
     verify('V09-unsafe-path-original-anchor', target, 3)
-    verify('V09-unsafe-path-semantic-control', target, 3, unsafe_anchor)
+    verify('V09-unsafe-path-authenticated-semantic-control', target, 3, UNSAFE_ANCHOR)
 
     def symlink_member(d):
         p = d / event_rel
@@ -137,11 +141,7 @@ with tempfile.TemporaryDirectory(prefix='c09-offline-', dir='/tmp') as temporary
     verify('V11-wrong-anchor', base, 3, 'sha256:' + '0' * 64)
 
     if REPLACEMENT is None or HISTORICAL is None:
-        (RESULT / 'V12-status.json').write_text(json.dumps({'case': 'V12-authentic-replacement', 'status': 'UNEXERCISED', 'reason': 'optional authentic pair not supplied'}) + '\n')
-        (RESULT / 'V13-status.json').write_text(json.dumps({'case': 'V13-authentic-historical-gap', 'status': 'UNEXERCISED', 'reason': 'optional authentic pair not supplied'}) + '\n')
-        (RESULT / 'qualification-status.txt').write_text('PARTIAL_SMOKE_ONLY; V12/V13 UNEXERCISED; NOT QUALIFICATION\n')
-        print('V01-V11 offline smoke completed; V12/V13 UNEXERCISED; NOT QUALIFICATION', flush=True)
-        raise SystemExit(0)
+        raise RuntimeError('V12 and V13 require authentic replacement and historical fixture pairs')
     assert REPLACEMENT_ANCHOR is not None and HISTORICAL_ANCHOR is not None
 
     replacement = WORK / 'replacement'
