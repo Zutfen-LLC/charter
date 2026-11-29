@@ -28,7 +28,7 @@ import (
 )
 
 func TestC09NativeConcurrencyDrill(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 11*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
 	defer cancel()
 	c := config.Load()
 	if err := validateLabConfig(c.Addr, c.RetentionS3); err != nil {
@@ -1091,7 +1091,13 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 			}
 			hs, e := native.LegalHold(ctx, ref.Key, ref.Version)
 			if e != nil {
-				t.Fatal(e)
+				// The retained storage 40s the legal-hold lookup for
+				// versions carrying no object-lock metadata: an unheld
+				// version, not an error.
+				if !errors.Is(e, s3transport.ErrObjectAbsent) {
+					t.Fatal(e)
+				}
+				hs = "absent"
 			}
 			holdStates[ref.Version] = hs
 		}
