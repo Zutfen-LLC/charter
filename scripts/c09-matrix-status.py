@@ -182,7 +182,24 @@ def main(run_dir, matrix_path):
     if len(probes) != 1:
         problems.append(f'expected exactly one native-*.json probe receipt, found {len(probes)}')
     else:
-        checks = {c.get('name'): c for c in json.loads(probes[0].read_text()).get('checks', []) if isinstance(c, dict)}
+        probe_doc = json.loads(probes[0].read_text())
+        # Named checks must be unique: a duplicate name silently overwriting
+        # could hide a failed or missing check.
+        checks = {}
+        for c in probe_doc.get('checks', []):
+            if not isinstance(c, dict):
+                continue
+            name = c.get('name')
+            if name in checks:
+                problems.append(f'native probe has duplicate check name {name!r}')
+            checks[name] = c
+        # The probe receipt must name the recorded candidate, and the probe
+        # script digest must match the payload binding the guest recorded.
+        probe_ident = probe_doc.get('identity') or {}
+        if probe_ident.get('repo_head') != head:
+            problems.append('native probe receipt does not name the recorded candidate')
+        if binding.get('native_probe_sha256') and probe_ident.get('probe_sha256') != binding['native_probe_sha256']:
+            problems.append('native probe script digest differs from the payload binding')
         for rid, names in PROBE_ROWS.items():
             ok = True
             for name in names:
