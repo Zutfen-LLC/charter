@@ -69,6 +69,13 @@ OFFLINE_METADATA = {'anchor.txt', 'binding.sha256', 'cleanup.txt', 'exit', 'hist
                     'identity.txt', 'input-readback.txt', 'inputs.sha256', 'invocation.txt',
                     'qualification-status.txt', 'replacement-anchor.txt', 'run.log',
                     'source-binding.txt', 'unsafe-anchor.txt'}
+OFFLINE_BUNDLES = {
+    'positive-bundle', 'replacement-bundle', 'historical-bundle',
+    'V02-remove-object-bundle', 'V03-modify-object-bundle', 'V04-substitute-object-bundle',
+    'V05-modify-event-bundle', 'V06-truncate-event-chain-bundle', 'V07-change-scope-bundle',
+    'V08-change-manifest-bundle', 'V09-unsafe-member-path-bundle', 'V10-symlink-member-bundle',
+    'V10-hardlink-member-bundle', 'V13-historical-tampered-bundle',
+}
 PAYLOAD_MEMBERS = {
     'c09_pilot_test_sha256': 'c09-pilot.test', 'charter_sha256': 'charter', 'weed_sha256': 'weed',
     'native_probe_sha256': 'native-probe.py', 'lab_qualification_sha256': 'lab-qualification.py',
@@ -106,6 +113,27 @@ def lane_rows(doc, fname, key):
     return rows, None
 
 
+def nested_offline_receipts(bundle):
+    # Preserve V10's deliberate member link and do not follow it. A retained
+    # fixture may contain arbitrary data; only receipt-shaped JSON is forbidden
+    # anywhere below the driver's top-level receipt namespace.
+    required = {'case', 'expected_exit', 'actual_exit', 'candidate_identity', 'result'}
+    for member in sorted(bundle.rglob('*')):
+        if member.is_symlink() or not member.is_file():
+            continue
+        try:
+            with member.open('rb') as handle:
+                prefix = handle.read(256).lstrip()
+                if prefix and not prefix.startswith(b'{'):
+                    continue
+                handle.seek(0)
+                data = json.load(handle)
+        except ValueError:
+            continue
+        if isinstance(data, dict) and required <= data.keys():
+            yield member.relative_to(bundle.parent)
+
+
 def offline_receipts(directory, binding, offline_required, problems):
     by_row = {rid: {case for case in OFFLINE_CASES if case.split('-', 1)[0] == rid}
               for rid in offline_required}
@@ -122,7 +150,12 @@ def offline_receipts(directory, binding, offline_required, problems):
                 if 'case' in object_json(path, problems):
                     problems.append(f'{path.name}: offline receipt under metadata filename')
             continue
-        if path.is_dir() and not path.is_symlink() and path.name.endswith('-bundle'):
+        if path.is_dir() and not path.is_symlink():
+            if path.name not in OFFLINE_BUNDLES:
+                problems.append(f'{path.name}: unexpected offline artifact directory')
+            else:
+                problems.extend(f'{member}: offline receipt nested in fixture bundle'
+                                for member in nested_offline_receipts(path))
             continue
         if path.name in OFFLINE_INPUT_JSON:
             if 'case' in object_json(path, problems):

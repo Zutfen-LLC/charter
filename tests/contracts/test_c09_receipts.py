@@ -244,6 +244,17 @@ class C09ReceiptTests(unittest.TestCase):
         self.put('offline-output/run.log', self.get(self.filename('V01-intact-positive-control')))
         self.refusal('offline receipt under metadata filename')
 
+    def test_bundle_directories_cannot_hide_a_duplicate_receipt(self):
+        doc = self.get(self.filename('V01-intact-positive-control'))
+        for name, problem in [('positive-bundle', 'offline receipt nested in fixture bundle'),
+                              ('unlisted-bundle', 'unexpected offline artifact directory')]:
+            with self.subTest(bundle=name):
+                target = self.off / name
+                target.mkdir()
+                self.put(f'offline-output/{name}/hidden-copy', doc)
+                self.refusal(problem)
+                shutil.rmtree(target)
+
     def test_legacy_candidate_claims_cannot_conflict_with_binding(self):
         name = 'c09-races.json'
         self.put(name, dict(self.get(name), candidate_head='0'*40))
