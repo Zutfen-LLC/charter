@@ -564,7 +564,7 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 			res2, runErr2 := rec.Process(ctx, q2, func(context.Context, []byte) (evidence.ModelOutcome, error) {
 				return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("synthetic output P07-recovered")}, nil
 			}, func(context.Context) error { return nil })
-			refs, refsErr := retained.TurnVersionRefs(ctx, tenant, q2.IdempotencyKey)
+			refs, refsErr := retained.TurnVersionRefs(ctx, tenant, res2.TurnID)
 			protected := refsErr == nil && len(refs) > 0
 			if protected {
 				for _, ref := range refs {
