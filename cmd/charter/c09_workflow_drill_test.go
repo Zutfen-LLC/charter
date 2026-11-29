@@ -97,9 +97,6 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	foreignWorkspace, err := pgxpool.New(ctx, foreignCfg.DatabaseURL)
 	must(err)
 	defer foreignWorkspace.Close()
-	foreignBudget, err := pgxpool.New(ctx, foreignCfg.BudgetDatabaseURL)
-	must(err)
-	defer foreignBudget.Close()
 	var invocationCount atomic.Int64
 	var witnessMu sync.Mutex
 	var witnesses []routing.ProviderWitness
@@ -135,7 +132,6 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	must(foreignStore.SeedMember(ctx, foreignTenant, foreignProject, foreignUser))
 	foreignArtifact, err := foreignStore.CreateArtifact(ctx, foreignTenant, foreignProject, "foreign synthetic artifact", "foreign-only-c09-canary")
 	must(err)
-	must((evidence.PG{DB: foreignBudget}).SetPolicy(ctx, evidence.BudgetPolicy{TenantID: foreignTenant, ProjectID: foreignProject, LocalOnly: true, AllowedModels: []string{"det-a"}, ProjectCap: 10000000}))
 	crossArtifact, err := st.CreateArtifact(ctx, tenant, projectA, "primary synthetic artifact", "primary-only-c09-canary")
 	must(err)
 	var matterA string
