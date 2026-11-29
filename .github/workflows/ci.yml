@@ -32,6 +32,10 @@ jobs:
         run: test -z "$(gofmt -l .)"
       - name: Vet
         run: go vet ./...
+      - name: Vet tagged drills
+        run: go vet -tags retention_drill ./...
+      - name: Compile tagged drills
+        run: go test -tags retention_drill -count=1 -run '^$' ./cmd/charter/
       - name: Static check
         run: go run honnef.co/go/tools/cmd/staticcheck@v0.6.1 ./...
       - name: Go tests
