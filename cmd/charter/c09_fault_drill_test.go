@@ -195,19 +195,10 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 			return evidence.Decision{Allow: true, PolicyVersion: "c09-fault", Destination: evidence.Destination{Provider: "synthetic", EndpointID: "fault", ModelID: "det-a"}}, nil
 		}}
 	}
-	terminalDisclosure := func(turnID string) (reason, disclosure string) {
-		evs, e := retained.Load(ctx, tenant, turnID)
-		if e != nil || len(evs) == 0 {
-			return "unreadable", "unreadable"
-		}
-		lastEv := evs[len(evs)-1]
-		if str, ok := lastEv["type"].(string); ok && str == "turn_interrupted" {
-			p := lastEv["payload"].(map[string]any)
-			r, _ := p["reason"].(string)
-			d, _ := p["disclosure"].(string)
-			return r, d
-		}
-		return "not_interrupted", "n/a"
+	interruptedOf := func(err error) *evidence.InterruptedError {
+		var interrupted *evidence.InterruptedError
+		errors.As(err, &interrupted)
+		return interrupted
 	}
 	// replayTurn re-submits the exact request under the same idempotency key
 	// and reports whether a second provider call happened.
@@ -266,12 +257,13 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 			calls.Add(1)
 			return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("synthetic withheld G02")}, nil
 		}, gate)
-		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 1
+		_, replayErr := replayTurn(r, q, &calls)
+		interrupted := interruptedOf(replayErr)
+		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 1 && interrupted != nil
 		if ok {
-			_, disclosure := terminalDisclosure(q.IdempotencyKey)
-			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_withheld": true, "boundary": "release gate after durable capture", "durable_disclosure": disclosure}
+			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_withheld": true, "boundary": "release gate after durable capture", "terminal_reason": interrupted.Reason, "durable_disclosure": interrupted.Disclosure}
 		}
-		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_bytes": len(res.Output)}
+		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_bytes": len(res.Output), "replay_err": fmt.Sprint(replayErr)}
 	})
 	// G03: budget reservation write failure. The governed plan's Reserve
 	// seam fails without a denial: the turn fails closed and never uses the
@@ -362,12 +354,13 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 			calls.Add(1)
 			return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("synthetic withheld G06")}, nil
 		}, func(context.Context) error { return nil })
-		_, disclosure := terminalDisclosure(q.IdempotencyKey)
-		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 1
+		_, replayErr := replayTurn(r, q, &calls)
+		interrupted := interruptedOf(replayErr)
+		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 1 && interrupted != nil
 		if ok {
-			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_withheld": true, "durable_disclosure": disclosure, "boundary": "output acknowledgement append"}
+			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_withheld": true, "terminal_reason": interrupted.Reason, "durable_disclosure": interrupted.Disclosure, "boundary": "output acknowledgement append"}
 		}
-		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_bytes": len(res.Output), "durable_disclosure": disclosure}
+		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_bytes": len(res.Output), "replay_err": fmt.Sprint(replayErr)}
 	})
 	// G07: provider failure before disclosure. The adapter attests the call
 	// failed with no acceptance and no buffered bytes; the control plane
@@ -383,14 +376,13 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 			return evidence.ModelOutcome{}, fault
 		}, func(context.Context) error { return nil })
 		replayRes, replayErr := replayTurn(r, q, &calls)
-		_, disclosure := terminalDisclosure(q.IdempotencyKey)
-		var interrupted *evidence.InterruptedError
-		interruptedOK := errors.As(replayErr, &interrupted) && interrupted.Disclosure != evidence.DisclosureDisclosed && !interrupted.SafeToResubmit()
+		interrupted := interruptedOf(replayErr)
+		interruptedOK := interrupted != nil && interrupted.Disclosure != evidence.DisclosureDisclosed && !interrupted.SafeToResubmit()
 		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 1 && len(replayRes.Output) == 0 && interruptedOK
 		if ok {
-			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "provider_witness": "no acceptance, no buffered bytes", "durable_disclosure": disclosure, "replay": "InterruptedError; blind resubmission refused", "distinct_from": "pre-dispatch denials derive none (G01/G03/G04); acceptance derives disclosed (A01/A02)"}
+			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "provider_witness": "no acceptance, no buffered bytes", "terminal_reason": interrupted.Reason, "durable_disclosure": interrupted.Disclosure, "replay": "InterruptedError; blind resubmission refused", "distinct_from": "pre-dispatch denials derive none (G01/G03/G04); acceptance derives disclosed (A01/A02)"}
 		}
-		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "replay_err": fmt.Sprint(replayErr), "durable_disclosure": disclosure}
+		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "replay_err": fmt.Sprint(replayErr)}
 	})
 	// G08: ambiguous provider outcome. The adapter returns buffered output
 	// without confirmed acceptance: no false success, output withheld,
@@ -405,15 +397,13 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 			return evidence.ModelOutcome{Accepted: false, Complete: false, Output: []byte("ambiguous buffered output G08")}, nil
 		}, func(context.Context) error { return nil })
 		replayRes, replayErr := replayTurn(r, q, &calls)
-		reason, disclosure := terminalDisclosure(q.IdempotencyKey)
-		var interrupted *evidence.InterruptedError
-		reasonOK := reason == "provider_acceptance_unconfirmed"
-		interruptedOK := errors.As(replayErr, &interrupted) && interrupted.Disclosure == evidence.DisclosureUnknown && !interrupted.SafeToResubmit()
-		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 1 && len(replayRes.Output) == 0 && reasonOK && interruptedOK
+		interrupted := interruptedOf(replayErr)
+		interruptedOK := interrupted != nil && interrupted.Reason == "provider_acceptance_unconfirmed" && interrupted.Disclosure == evidence.DisclosureUnknown && !interrupted.SafeToResubmit()
+		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 1 && len(replayRes.Output) == 0 && interruptedOK
 		if ok {
-			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_withheld": true, "terminal_reason": reason, "durable_disclosure": disclosure, "replay": "InterruptedError(unknown); no retry"}
+			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_withheld": true, "terminal_reason": interrupted.Reason, "durable_disclosure": interrupted.Disclosure, "replay": "InterruptedError(unknown); no retry"}
 		}
-		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "terminal_reason": reason, "durable_disclosure": disclosure, "replay_err": fmt.Sprint(replayErr)}
+		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "replay_err": fmt.Sprint(replayErr)}
 	})
 	// G09: crash after disclosure intent. The process dies inside the model
 	// call: the acked intent is retained, restart replay surfaces the
@@ -428,14 +418,13 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 			return evidence.ModelOutcome{}, context.Canceled
 		}, func(context.Context) error { return nil })
 		replayRes, replayErr := replayTurn(r, q, &calls)
-		reason, disclosure := terminalDisclosure(q.IdempotencyKey)
-		var interrupted *evidence.InterruptedError
-		interruptedOK := errors.As(replayErr, &interrupted) && interrupted.Disclosure == evidence.DisclosureUnknown && !interrupted.SafeToResubmit()
+		interrupted := interruptedOf(replayErr)
+		interruptedOK := interrupted != nil && interrupted.Disclosure == evidence.DisclosureUnknown && !interrupted.SafeToResubmit()
 		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 1 && len(replayRes.Output) == 0 && interruptedOK
 		if ok {
-			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "crash_stage": "inside model call after acked disclosure intent", "terminal_reason": reason, "durable_disclosure": disclosure, "restart_replay": "InterruptedError(unknown); blind resubmission refused"}
+			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "crash_stage": "inside model call after acked disclosure intent", "terminal_reason": interrupted.Reason, "durable_disclosure": interrupted.Disclosure, "restart_replay": "InterruptedError(unknown); blind resubmission refused"}
 		}
-		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "terminal_reason": reason, "replay_err": fmt.Sprint(replayErr)}
+		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "replay_err": fmt.Sprint(replayErr)}
 	})
 	// G10: crash after provider output before durable capture. The output
 	// admission write fails: no fabricated durable output, no release.
@@ -454,12 +443,13 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 			calls.Add(1)
 			return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("synthetic output G10")}, nil
 		}, func(context.Context) error { return nil })
-		_, disclosure := terminalDisclosure(q.IdempotencyKey)
-		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 1
+		_, replayErr := replayTurn(r, q, &calls)
+		interrupted := interruptedOf(replayErr)
+		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 1 && interrupted != nil
 		if ok {
-			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_withheld": true, "durable_disclosure": disclosure, "boundary": "output object admission write"}
+			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_withheld": true, "terminal_reason": interrupted.Reason, "durable_disclosure": interrupted.Disclosure, "boundary": "output object admission write"}
 		}
-		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_bytes": len(res.Output)}
+		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_bytes": len(res.Output), "replay_err": fmt.Sprint(replayErr)}
 	})
 	// G11: crash after durable capture before delivery. The release record
 	// write fails: exact retained originals are independently verifiable, no
@@ -480,7 +470,12 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 			return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("synthetic output G11")}, nil
 		}, func(context.Context) error { return nil })
 		replayRes, replayErr := replayTurn(r, q, &calls)
-		evs, loadErr := retained.Load(ctx, tenant, q.IdempotencyKey)
+		interrupted := interruptedOf(replayErr)
+		turnID := ""
+		if interrupted != nil {
+			turnID = interrupted.TurnID
+		}
+		evs, loadErr := retained.Load(ctx, tenant, turnID)
 		recorded := false
 		acked := false
 		for _, e := range evs {
@@ -491,8 +486,7 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 				acked = true
 			}
 		}
-		var interrupted *evidence.InterruptedError
-		interruptedOK := errors.As(replayErr, &interrupted) && !interrupted.SafeToResubmit()
+		interruptedOK := interrupted != nil && !interrupted.SafeToResubmit()
 		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 1 && len(replayRes.Output) == 0 && loadErr == nil && recorded && acked && interruptedOK
 		if ok {
 			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_recorded_and_acked": true, "boundary": "response release record write", "restart_replay": "InterruptedError; no second provider call"}
@@ -526,7 +520,7 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 			return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("never")}, nil
 		}, func(context.Context) error { return nil })
 		replayRes, replayErr := replayTurn(r, q, &calls)
-		verifyErr := retained.VerifyRetainedTurn(ctx, tenant, q.IdempotencyKey, mustEvents(t, ctx, retained, tenant, q.IdempotencyKey))
+		verifyErr := retained.VerifyRetainedTurn(ctx, tenant, res.TurnID, mustEvents(t, ctx, retained, tenant, res.TurnID))
 		ok := runErr != nil && len(res2.Output) == 0 && errors.Is(runErr, evidence.ErrFailClosed) && replayErr != nil && len(replayRes.Output) == 0 && verifyErr != nil && calls.Load() == 1
 		if ok {
 			return "PASS", map[string]any{"inflight_error": fmt.Sprint(runErr), "replay_error": fmt.Sprint(replayErr), "verify_error": fmt.Sprint(verifyErr), "provider_calls": calls.Load(), "note": "read error treated as failure, never as absence"}
