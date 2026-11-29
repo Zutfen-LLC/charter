@@ -1825,8 +1825,11 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 // c09P05Child is the interrupted disposal worker for P05: a separate
 // test-binary process that runs the production FinishPurge against the plan
 // the parent committed and exits 70 immediately after the first exact-version
-// deletion is confirmed absent by a native readback. It takes no fence (the
-// parent holds it); disposal does not need one.
+// deletion is confirmed absent by a native readback. The parent holds the
+// single-instance fence, so the child's backend is unsigned (read-only
+// enumeration of the turn's versions, which is all FinishPurge asks of the
+// evidence backend; the plan and dispositions are workspace transactions and
+// the deletes are native storage operations).
 func c09P05Child(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
@@ -1840,15 +1843,7 @@ func c09P05Child(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	seedFile, err := sizedRead(sc.SignerSeedFile, 128, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	seed, err := hex.DecodeString(strings.TrimSpace(string(seedFile)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := evidence.NewRetentionBackend(evidence.RetentionOptions{Store: native, Deployment: sc.Deployment + "-c09-race", Bucket: sc.Bucket, TrustedCommitKey: mustHex(t, sc.CommitKey), Signer: ed25519.NewKeyFromSeed(seed), MinimumRetention: time.Now().Add(5 * time.Second), RetainFor: time.Minute})
+	b, err := evidence.NewRetentionBackend(evidence.RetentionOptions{Store: native, Deployment: sc.Deployment + "-c09-race", Bucket: sc.Bucket, TrustedCommitKey: mustHex(t, sc.CommitKey)})
 	if err != nil {
 		t.Fatal(err)
 	}
