@@ -64,6 +64,10 @@ docker exec "$name" psql -Xq -p 55439 -U postgres -v ON_ERROR_STOP=1 -c "CREATE 
 docker run --rm --pull=never --network "container:$name" -v "$p:/payload:ro" -e "CHARTER_MIGRATE_DATABASE_URL=postgres://postgres:$POSTGRES_PASSWORD@127.0.0.1:55439/$db?sslmode=require" "$runnerimg" /payload/charter migrate >>"$out/events-$run.log" 2>&1
 { printf '\\set ws_user charter_ws\n\\set ws_password %s\n\\set ev_user charter_ev\n\\set ev_password %s\n\\set budget_user charter_budget\n\\set budget_password %s\n' "$wspw" "$evpw" "$bpw"; cat "$p/provision-runtime-roles.sql"; printf "ALTER DATABASE %s SET charter.evidence_binding TO 'charter-s3-compliance-v1:lab-%s';\n" "$db" "$runshort"; printf 'GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO charter_workspace_app, charter_evidence_app, charter_budget_app;\n'; } | docker exec -i "$name" psql -Xq -p 55439 -U postgres -d "$db" -v ON_ERROR_STOP=1 >>"$out/events-$run.log"
 docker exec "$name" psql -Xq -p 55439 -U postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE $foreign" >>"$out/events-$run.log"
+# The foreign tenant controls (C09 B03) run a second production-composed pilot instance on
+# its own database: migrated, bound and granted like the primary so its evidence fence is independent.
+docker run --rm --pull=never --network "container:$name" -v "$p:/payload:ro" -e "CHARTER_MIGRATE_DATABASE_URL=postgres://postgres:$POSTGRES_PASSWORD@127.0.0.1:55439/$foreign?sslmode=require" "$runnerimg" /payload/charter migrate >>"$out/events-$run.log" 2>&1
+docker exec "$name" psql -Xq -p 55439 -U postgres -d "$foreign" -v ON_ERROR_STOP=1 -c "ALTER DATABASE $foreign SET charter.evidence_binding TO 'charter-s3-compliance-v1:lab-$runshort'" -c 'GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO charter_workspace_app, charter_evidence_app, charter_budget_app' >>"$out/events-$run.log"
 foreigncat=$(docker exec "$name" psql -XAt -p 55439 -U postgres -d "$foreign" -c "SELECT (SELECT system_identifier::text FROM pg_catalog.pg_control_system()) || ':' || (SELECT oid FROM pg_catalog.pg_database WHERE datname=pg_catalog.current_database())::text")
 cat=$(docker exec "$name" psql -XAt -p 55439 -U postgres -d "$db" -c "SELECT (SELECT system_identifier::text FROM pg_catalog.pg_control_system()) || ':' || (SELECT oid FROM pg_catalog.pg_database WHERE datname=pg_catalog.current_database())::text")
 coord="$cat:sha256:$spki"; fcoord="$foreigncat:sha256:$spki"; chmod 755 "$p" "$p/charter" "$p/run.sh"
@@ -74,6 +78,7 @@ docker run --name "$runner" --cap-add SYS_PTRACE --pull=never --network "contain
  -e "CHARTER_DATABASE_URL=postgres://charter_ws:$wspw@127.0.0.1:55439/$db?sslmode=require" \
  -e "CHARTER_EVIDENCE_DATABASE_URL=postgres://charter_ev:$evpw@127.0.0.1:55439/$db?sslmode=require" \
  -e "CHARTER_BUDGET_DATABASE_URL=postgres://charter_budget:$bpw@127.0.0.1:55439/$db?sslmode=require" \
+ -e "CHARTER_DRILL_FOREIGN_BUDGET_DSN=postgres://charter_budget:$bpw@127.0.0.1:55439/$foreign?sslmode=require" \
  -e "CHARTER_DRILL_FOREIGN_WORKSPACE_DSN=postgres://charter_ws:$wspw@127.0.0.1:55439/$foreign?sslmode=require" \
  -e "CHARTER_DRILL_FOREIGN_EVIDENCE_DSN=postgres://charter_ev:$evpw@127.0.0.1:55439/$foreign?sslmode=require" \
  -e C09_MODE="$mode" -e C09_REPO_HEAD="$repo_head" "$runnerimg" bash /mnt/rgw-payload/run.sh >"$out/guest-$run.log" 2>&1
@@ -122,7 +127,7 @@ if [[ $mode == lane:* ]]; then
   exit 0
 fi
 fixture_dir="$root/results/run/c09-$runshort"
-for f in c09-transport.json c09-anchor.txt c09-workflow.json c09-hold-release.json c09-replacement.json c09-replacement-anchor.txt c08-history-transport.json c08-history-export.json c09-faults.json c09-races.json c09-disposal.json; do
+for f in c09-transport.json c09-anchor.txt c09-workflow.json c09-hold-release.json c09-replacement.json c09-replacement-anchor.txt c08-history-transport.json c08-history-export.json c09-faults.json c09-restart.json c09-races.json c09-disposal.json; do
   [[ -s "$fixture_dir/$f" ]] || { printf 'missing required output: %s\n' "$f" >&2; exit 2; }
   cp -- "$fixture_dir/$f" "$out/$f"
 done

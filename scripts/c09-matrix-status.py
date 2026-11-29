@@ -24,6 +24,14 @@ LANES = {
     'c09-disposal.json': ('rows', ['H01', 'H02', 'H03', 'H04']),
 }
 WORKFLOW = ['A01', 'A02', 'A03', 'A04', 'A05', 'B01', 'B02', 'B03', 'C01', 'C02', 'C03']
+# N rows are proven by the native probe receipt (scripts/retention-lab/native-probe.py)
+# rather than by a lane; each row names the probe checks that constitute it.
+PROBE_ROWS = {
+    'N01': ('configure_compliance_default', 'default_applied_by_storage', 'protected_initial_readback'),
+    'N02': ('legal_hold_set_and_readback', 'legal_hold_blocks_delete', 'legal_hold_release_allows_delete'),
+}
+# Binding fields the workflow receipt must carry and what each must equal.
+WORKFLOW_BINDING = (('source_tree', 'repo_tree'), ('payload_manifest_sha256', 'manifest_sha256'))
 
 
 def lane_rows(doc, fname, key):
@@ -42,8 +50,14 @@ def main(run_dir, matrix_path):
     with open(matrix_path, newline='') as handle:
         for row in csv.DictReader(handle, delimiter='\t'):
             matrix[row['id']] = row
-    required = sorted(rid for rid, row in matrix.items() if row['backend'] == 'NATIVE' and not rid.startswith('N'))
-    lane_ids = {rid for _, (_, ids) in LANES.items() for rid in ids} | set(WORKFLOW)
+    required = sorted(rid for rid, row in matrix.items() if row['backend'] == 'NATIVE')
+    offline_required = sorted(rid for rid, row in matrix.items() if row['backend'] in ('OFFLINE', 'NATIVE+OFFLINE') and rid != 'Q01')
+    # Q01 (independent reproduction from a clean checkout) is proven by a separate
+    # reviewer's run directory, never by the candidate's own run.
+    review_rows = sorted(rid for rid, row in matrix.items() if rid == 'Q01')
+    # V13's native half is the history lane artifact pair the offline driver consumes.
+    HISTORY_ARTIFACTS = ('c08-history-export.json', 'c08-history-transport.json', 'c09-historical-anchor.txt')
+    lane_ids = {rid for _, (_, ids) in LANES.items() for rid in ids} | set(WORKFLOW) | set(PROBE_ROWS)
     if lane_ids != set(required):
         problems.append(f'lane membership {sorted(lane_ids ^ set(required))} differs from frozen matrix')
     for fname, (key, ids) in LANES.items():
@@ -76,12 +90,19 @@ def main(run_dir, matrix_path):
                 problems.append(f'{fname}: {rid} status {row.get("status")!r} is not PASS')
     workflow_path = run_dir / 'c09-workflow.json'
     candidate = None
+    workflow_doc = None
     scenarios = set()
     if not workflow_path.is_file():
         problems.append('missing c09-workflow.json')
     else:
         doc = json.loads(workflow_path.read_text())
+        workflow_doc = doc
         candidate = doc.get('candidate_head')
+        # D-2: the receipt itself is bound to the exact source tree, the staged
+        # payload manifest and the executing drill binary.
+        for field, _ in WORKFLOW_BINDING + (('binary_sha256', ''),):
+            if not doc.get(field):
+                problems.append(f'c09-workflow.json lacks binding field {field}')
         rows, err = lane_rows(doc, 'c09-workflow.json', 'scenarios')
         if err:
             problems.append(err)
@@ -116,12 +137,10 @@ def main(run_dir, matrix_path):
                 seen.setdefault(rid, 'c09-workflow.json')
                 if str(row.get('status', '')).upper() != 'PASS':
                     problems.append(f'c09-workflow.json: {rid} status {row.get("status")!r} is not PASS')
-    missing = [rid for rid in required if rid not in seen]
-    problems.extend(f'no receipt for required matrix row {rid}' for rid in missing)
-    problems.extend(f'scenario {rid} has no PASS receipt' for rid in sorted(scenarios - set(seen)))
 
     inputs = sorted(run_dir.glob('inputs-*.txt'))
     binding_path = run_dir / 'binary-binding.json'
+    binding = {}
     head, kv = None, {}
     if len(inputs) != 1:
         problems.append('expected exactly one inputs-*.txt')
@@ -150,7 +169,81 @@ def main(run_dir, matrix_path):
     if candidate != head:
         problems.append(f'workflow candidate_head {candidate!r} differs from recorded head {head!r}')
     problems.extend(f'{where} names {value!r}, not the recorded head' for where, value in sorted(claimed.items()) if value != head)
-    result = {'complete': not problems, 'missing': missing, 'problems': problems, 'receipt_rows': len(seen), 'required_rows': len(required), 'candidate': head}
+    # Workflow receipt binding against the independently recorded inputs and binary.
+    if workflow_doc is not None:
+        for field, source in WORKFLOW_BINDING:
+            if workflow_doc.get(field) and kv.get(source) and workflow_doc[field] != kv[source]:
+                problems.append(f'c09-workflow.json {field} differs from the recorded {source}')
+        if workflow_doc.get('binary_sha256') and binding.get('c09_pilot_test_sha256') and \
+                workflow_doc['binary_sha256'] != binding['c09_pilot_test_sha256']:
+            problems.append('c09-workflow.json binary_sha256 differs from the guest binary binding')
+    # N rows: the native probe receipt, one named check set per row.
+    probes = sorted(run_dir.glob('native-*.json'))
+    if len(probes) != 1:
+        problems.append(f'expected exactly one native-*.json probe receipt, found {len(probes)}')
+    else:
+        checks = {c.get('name'): c for c in json.loads(probes[0].read_text()).get('checks', []) if isinstance(c, dict)}
+        for rid, names in PROBE_ROWS.items():
+            ok = True
+            for name in names:
+                if not isinstance(checks.get(name), dict):
+                    problems.append(f'native probe lacks check {name} for {rid}')
+                    ok = False
+                elif checks[name].get('passed') is not True:
+                    problems.append(f'native probe check {name} for {rid} did not pass')
+                    ok = False
+            if ok:
+                seen.setdefault(rid, probes[0].name)
+        problems.extend(f'native probe check {name} did not pass'
+                        for name, c in checks.items() if c.get('passed') is not True)
+    # Offline rows: the offline driver's own strict receipts, bound to the same candidate.
+    offline_rows = 0
+    offline_dir = run_dir / 'offline-output'
+    if not offline_dir.is_dir():
+        problems.append('missing offline-output directory')
+    else:
+        ob_path = offline_dir / 'candidate-binding.json'
+        if not ob_path.is_file():
+            problems.append('offline-output lacks candidate-binding.json')
+        else:
+            ob = json.loads(ob_path.read_text())
+            if ob.get('repo_head') != head or ob.get('payload_source') != f'git-archive:{head}':
+                problems.append('offline candidate binding does not name the recorded candidate')
+            if kv.get('repo_tree') and ob.get('source_tree') != kv['repo_tree']:
+                problems.append('offline candidate binding source tree differs from the recorded tree')
+            if kv.get('manifest_sha256') and ob.get('manifest_sha256') != kv['manifest_sha256']:
+                problems.append('offline candidate binding manifest differs from the recorded manifest')
+        offline_pass = set()
+        for path in sorted(offline_dir.glob('V*.json')):
+            try:
+                rec = json.loads(path.read_text())
+            except (OSError, ValueError) as exc:
+                problems.append(f'{path.name}: unreadable offline receipt ({exc})')
+                continue
+            rid = str(rec.get('case', '')).split('-')[0]
+            if rid not in offline_required:
+                problems.append(f'{path.name}: offline receipt for unexpected row {rid!r}')
+                continue
+            if rec.get('status') != 'PASS':
+                problems.append(f'{path.name}: offline receipt status {rec.get("status")!r} is not PASS')
+                continue
+            if (rec.get('candidate_identity') or {}).get('repo_head') != head:
+                problems.append(f'{path.name}: offline receipt is not bound to the recorded candidate')
+                continue
+            offline_pass.add(rid)
+        problems.extend(f'no PASS offline receipt for required matrix row {rid}'
+                        for rid in sorted(set(offline_required) - offline_pass))
+        offline_rows = len(offline_pass)
+    # V13's native half: the history-lane artifacts that the offline driver verified.
+    problems.extend(f'missing history-lane artifact {name} for V13'
+                    for name in HISTORY_ARTIFACTS if not (run_dir / name).is_file())
+    missing = [rid for rid in required if rid not in seen]
+    problems.extend(f'no receipt for required matrix row {rid}' for rid in missing)
+    problems.extend(f'scenario {rid} has no PASS receipt' for rid in sorted(scenarios - set(seen)))
+    result = {'complete': not problems, 'lane_rows': {fname: len(ids) for fname, (_, ids) in LANES.items()},
+              'missing': missing, 'offline_rows': offline_rows, 'offline_required_rows': len(offline_required),
+              'review_rows': review_rows,
+              'problems': problems, 'receipt_rows': len(set(seen) & set(required)), 'required_rows': len(required), 'candidate': head}
     print(json.dumps(result, indent=2))
     return 0 if result['complete'] else 2
 
