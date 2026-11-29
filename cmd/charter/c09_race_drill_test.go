@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
@@ -223,19 +224,41 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 	// hold release, scope change and purge fence takes through lockEpoch.
 	// The readback runs on the administrator pool so it cannot starve the
 	// racing workers of workspace connections.
-	waitBlockedOnEpochLock := func(t *testing.T, want int) int {
+	// waitBlockedOnLifecycleChain waits until `want` sessions are blocked on
+	// the production lifecycle serialization chain. The chain locks
+	// tenant_protection before matter_hold_epochs, so a second contender
+	// queues on tenant_protection behind the first; both stages are proof
+	// that the contender reached the lifecycle serialization point.
+	waitBlockedOnLifecycleChain := func(t *testing.T, want int) map[string]int {
 		t.Helper()
 		deadline := time.Now().Add(20 * time.Second)
 		for {
-			var blocked int
-			if err := owner.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND query ILIKE '%matter_hold_epochs%'`).Scan(&blocked); err != nil {
+			stages := map[string]int{}
+			rows, err := owner.Query(ctx, `SELECT CASE WHEN query ILIKE '%matter_hold_epochs%' THEN 'matter_hold_epochs' ELSE 'tenant_protection' END AS stage, count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND (query ILIKE '%matter_hold_epochs%' OR query ILIKE '%tenant_protection%') GROUP BY 1`)
+			if err != nil {
 				t.Fatalf("pg_stat_activity readback: %v", err)
 			}
-			if blocked >= want {
-				return blocked
+			for rows.Next() {
+				var stage string
+				var n int
+				if err := rows.Scan(&stage, &n); err != nil {
+					t.Fatalf("pg_stat_activity row: %v", err)
+				}
+				stages[stage] = n
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatalf("pg_stat_activity rows: %v", err)
+			}
+			rows.Close()
+			total := 0
+			for _, n := range stages {
+				total += n
+			}
+			if total >= want {
+				return stages
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("%d of %d releases reached the matter_hold_epochs lifecycle lock", blocked, want)
+				t.Fatalf("%d of %d releases reached the lifecycle serialization chain (stages %v)", total, want, stages)
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
@@ -300,7 +323,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 	}
 	exportState := func(t *testing.T, id string) (state string, token *string, manifest string, pkgLen int) {
 		t.Helper()
-		if e := ws.QueryRow(ctx, `SELECT state, attempt_token::text, coalesce(manifest_digest,''), octet_length(package_bytes) FROM scoped_exports WHERE tenant_id=$1 AND id=$2`, tenant, id).Scan(&state, &token, &manifest, &pkgLen); e != nil {
+		if e := ws.QueryRow(ctx, `SELECT state, attempt_token::text, coalesce(manifest_digest,''), coalesce(octet_length(package_bytes),0) FROM scoped_exports WHERE tenant_id=$1 AND id=$2`, tenant, id).Scan(&state, &token, &manifest, &pkgLen); e != nil {
 			t.Fatal(e)
 		}
 		return state, token, manifest, pkgLen
@@ -975,7 +998,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 			}(id)
 		}
 		close(start)
-		blocked := waitBlockedOnEpochLock(t, 2)
+		stages := waitBlockedOnLifecycleChain(t, 2)
 		if e := tx.Commit(ctx); e != nil {
 			t.Fatal(e)
 		}
@@ -1013,7 +1036,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 				t.Fatalf("version lost across the release race: %v", e)
 			}
 		}
-		record("P04", map[string]any{"status": "PASS", "intermediate": "after the first lawful release the other hold stays authoritative and every exact version keeps legal hold ON", "legal_hold_before": before, "legal_hold_after_first_release": mid, "concurrent_release_blocked_backends": blocked, "release_epochs": epochs, "winner": "the release that took the lifecycle lock first (lower epoch)", "loser": "the release that waited on it (next epoch)", "hold_release_audits": audits, "lifecycle_epoch": final, "legal_hold_after_final_release": after})
+		record("P04", map[string]any{"status": "PASS", "intermediate": "after the first lawful release the other hold stays authoritative and every exact version keeps legal hold ON", "legal_hold_before": before, "legal_hold_after_first_release": mid, "concurrent_release_blocked_stages": stages, "release_epochs": epochs, "winner": "the release that took the lifecycle lock first (lower epoch)", "loser": "the release that waited on it (next epoch)", "hold_release_audits": audits, "lifecycle_epoch": final, "legal_hold_after_final_release": after})
 	})
 	run("CONC-12-cross-matter-shared-version-disposal", func(t *testing.T) {
 		a := fresh("12a")
@@ -1509,7 +1532,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 			t.Fatalf("E04: published package not durable (bytes=%d)", pkgLen)
 		}
 		// Positive reviewer control before the revocation.
-		if p, e := h.ex.Retrieve(ctx, reviewer, r.ID); e != nil || len(p.DirectoryJSON) == 0 || p.ManifestDigest != manifest {
+		if p, e := h.ex.Retrieve(ctx, reviewer, r.ID); e != nil || len(p.DirectoryJSON) == 0 || strings.TrimPrefix(p.ManifestDigest, "sha256:") != manifest {
 			t.Fatalf("E04: authorized reviewer could not retrieve before revocation: %v", e)
 		}
 		// Production revocation boundary: the administrator path deletes the
@@ -1690,10 +1713,12 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 			t.Fatal(e)
 		}
 		entered, resume := make(chan struct{}), make(chan struct{})
+		var currentPkg []byte
 		h.ex.BeforePublish = func(packageBytes []byte) {
 			if len(packageBytes) == 0 {
 				panic("production export assembled an empty current package")
 			}
+			currentPkg = append([]byte(nil), packageBytes...)
 			close(entered)
 			<-resume
 		}
@@ -1735,8 +1760,11 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		if e := ws.QueryRow(ctx, `SELECT state, attempt_token, package_bytes FROM scoped_exports WHERE tenant_id=$1 AND id=$2`, tenant, r.ID).Scan(&state, &currentDBToken, &pkg); e != nil {
 			t.Fatal(e)
 		}
-		if state != records.ExportReady || currentDBToken != nil || string(pkg) != "complete current generation" {
-			t.Fatalf("E07 winner readback: state=%s token-cleared=%v package=%q", state, currentDBToken == nil, string(pkg))
+		// The current generation went through production Generate; the durable
+		// package must be exactly the bytes the production path assembled, and
+		// never the stale worker's bytes.
+		if state != records.ExportReady || currentDBToken != nil || len(currentPkg) == 0 || !bytes.Equal(pkg, currentPkg) || bytes.Equal(pkg, []byte("stale generation")) {
+			t.Fatalf("E07 winner readback: state=%s token-cleared=%v package-bytes=%d production-bytes=%d", state, currentDBToken == nil, len(pkg), len(currentPkg))
 		}
 		var readyAudits int
 		if e := ws.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE tenant_id=$1 AND action='export.ready' AND detail->>'export_id'=$2`, tenant, r.ID).Scan(&readyAudits); e != nil || readyAudits != 1 {
@@ -1746,7 +1774,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 			t.Fatalf("E07 only current production package retrievable: bytes=%d durable=%d err=%v", len(p.DirectoryJSON), len(pkg), e)
 		}
 		cancelExport(r.ID)
-		record("E07", map[string]any{"expired_first_lease_reconciled": true, "first_token": staleToken, "second_current_token": currentToken, "stale_attempt": "ErrExportConflict", "attempt_token_state_readbacks": "generating/current then ready/cleared", "ready_audit_rows": readyAudits, "retrievable_package": "second complete generation only"})
+		record("E07", map[string]any{"expired_first_lease_reconciled": true, "first_token": staleToken, "second_current_token": currentToken, "stale_attempt": "ErrExportConflict", "attempt_token_state_readbacks": "generating/current then ready/cleared", "ready_audit_rows": readyAudits, "retrievable_package": "second complete generation only", "current_package_source": "production Generate path (bytes verified against the BeforePublish seam)", "current_package_bytes": len(currentPkg)})
 	})
 	run("E08-expired-and-cancelled-retrieval", func(t *testing.T) {
 		f := fresh("e08")
