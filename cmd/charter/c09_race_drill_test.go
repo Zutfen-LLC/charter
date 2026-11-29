@@ -1197,6 +1197,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		// before PublishExport, then revoke the persisted grant.
 		entered, resume := make(chan struct{}), make(chan struct{})
 		h.ex.BeforePublish = func(packageBytes []byte) {
+			h.ex.BeforePublish = nil
 			if len(packageBytes) == 0 {
 				panic("production export assembled an empty package")
 			}
