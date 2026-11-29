@@ -72,7 +72,7 @@ func c09DisposeRun(t *testing.T, ctx context.Context, c config.Config, owner *pg
 			t.Fatalf("%s exact-version delete was not refused as protected: %v", id, refusal)
 		}
 		status, code, ok := s3transport.RefusalDetail(refusal)
-		if !ok || status != 418 || code == "" {
+		if !ok || status != 403 || code == "" {
 			t.Fatalf("%s refusal detail=(%d, %q, %t), want raw 403 and non-empty service code", id, status, code, ok)
 		}
 		readback, err := native.Read(ctx, ref.Key, ref.Version)
