@@ -230,6 +230,7 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	// The foreign composition uses the pilot-provisioned, separate workspace
 	// and evidence databases so its evidence fence is independent of the main
 	// instance. Keep both serving instances alive throughout the controls.
+	foreignCfg.OIDC = c.OIDC
 	foreignCfg.OIDC.TenantID = "synthetic-c09-foreign"
 	foreignListener, err := net.Listen("tcp", "127.0.0.1:0")
 	must(err)
