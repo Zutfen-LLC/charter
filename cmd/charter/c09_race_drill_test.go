@@ -225,16 +225,19 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 	// The readback runs on the administrator pool so it cannot starve the
 	// racing workers of workspace connections.
 	// waitBlockedOnLifecycleChain waits until `want` sessions are blocked on
-	// the production lifecycle serialization chain. The chain locks
-	// tenant_protection before matter_hold_epochs, so a second contender
-	// queues on tenant_protection behind the first; both stages are proof
-	// that the contender reached the lifecycle serialization point.
+	// the production lifecycle serialization chain. beginTx locks the
+	// tenant's row in tenants (FOR NO KEY UPDATE) before every other lock,
+	// lockProtection then takes tenant_protection, and the matter epoch row
+	// comes last, so a second contender queues on the tenants stage behind
+	// the first contender's still-open transaction. Every stage of that
+	// chain is proof the contender entered its production transaction and
+	// is blocked behind the current holder.
 	waitBlockedOnLifecycleChain := func(t *testing.T, want int) map[string]int {
 		t.Helper()
 		deadline := time.Now().Add(20 * time.Second)
 		for {
 			stages := map[string]int{}
-			rows, err := owner.Query(ctx, `SELECT CASE WHEN query ILIKE '%matter_hold_epochs%' THEN 'matter_hold_epochs' ELSE 'tenant_protection' END AS stage, count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND (query ILIKE '%matter_hold_epochs%' OR query ILIKE '%tenant_protection%') GROUP BY 1`)
+			rows, err := owner.Query(ctx, `SELECT CASE WHEN query ILIKE '%matter_hold_epochs%' THEN 'matter_hold_epochs' WHEN query ILIKE '%tenant_protection%' THEN 'tenant_protection' ELSE 'tenants' END AS stage, count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND (query ILIKE '%matter_hold_epochs%' OR query ILIKE '%tenant_protection%' OR query ILIKE '%FROM tenants WHERE id=$1 FOR NO KEY UPDATE%') GROUP BY 1`)
 			if err != nil {
 				t.Fatalf("pg_stat_activity readback: %v", err)
 			}
