@@ -60,6 +60,9 @@ python3 ./lab-qualification.py
 [[ ${C09_MODE:?} == probe ]] && { echo 'native-probe and lab-qualification passed; probe-only does not claim C09'; exit 0; }
 [[ -x ./c09-pilot.test ]] || { echo 'missing compiled retention_drill C09 test binary' >&2; exit 1; }
 source "$PRIVATE/serving.env"
+# The foreign pilot instance (C09 B03) is bound to its own coordination database and
+# therefore to its own signed qualification statement, when one was issued.
+[[ -f "$PRIVATE/serving-foreign.env" ]] && source "$PRIVATE/serving-foreign.env"
 export CHARTER_EVIDENCE_BACKEND=s3-object-lock CHARTER_ADDR=127.0.0.1:25434 CHARTER_DRILL_BINARY="$P/charter"
 if [[ $C09_MODE == c08 ]]; then
   export CHARTER_DRILL_OUTPUT="$E/run/c08-$C04_RUN"
