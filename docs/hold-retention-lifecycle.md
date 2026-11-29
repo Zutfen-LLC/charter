@@ -436,8 +436,12 @@ A materialized `retention_expires_at` must be finite, after `recorded_at` and
 before year 10000; it is fixed at first catalog sighting and never shortened by
 a later policy change.
 
-Historical data is never rewritten. The constraints are `NOT VALID` (they bind
-new writes only). A persisted policy or materialized expiry outside the bounds
+Historical data is never rewritten. The `retention_policies` bounds are
+`NOT VALID` CHECKs and the expiry rule is a trigger (migration
+`0012_retention_expiry_guard.sql`) that binds only writes that set
+`retention_expires_at`/`recorded_at`, so lifecycle state transitions on a
+historical row, including protective hold placement and scope expansion, are
+never blocked by an invalid historical value. A persisted policy or materialized expiry outside the bounds
 makes sweep and purge approval fail closed (HTTP 409) rather than clamping to
 a default; an operator must reconcile the row explicitly (then optionally
 `VALIDATE CONSTRAINT`). Inventory query for legacy rows:
@@ -460,3 +464,14 @@ explicit purge completion and startup recovery. An invalid obligation returns
 `ErrInvalidObligation` (HTTP 409), makes zero deletion calls, leaves existing
 plans and the `purging` state untouched, and creates no new plan. Protective
 paths (restore on a matching hold, hold placement) are unaffected.
+
+### Protective holds over invalid historical obligations (PP02 re-review)
+
+Invalid obligations block destruction, never preservation. Hold placement,
+scope expansion and establishment proceed (native protection is applied and
+read back) when a persisted policy or a materialized expiry is invalid. The
+coverage report never fabricates an expiry: `retention_expires_at` is `null`
+and `retention_expiry_status` is `invalid` (persisted value unusable) or
+`unknown` (not materialized and cannot be derived because the policy is
+invalid). Turns first seen while the policy is invalid are protected but not
+cataloged; they are cataloged on the first sweep after the policy is reconciled.

@@ -53,17 +53,9 @@ func purgingFixture(t *testing.T, planned bool) (*rfx, *int, string) {
 		f.fs.failDelete = nil
 		calls = 0
 	}
-	// Historical rows predate migration 0011: drop its NOT VALID constraints
-	// to plant them (a migration cannot reject what it does not validate).
-	for _, q := range []string{
-		`ALTER TABLE retention_policies DROP CONSTRAINT retention_policies_retention_bounds`,
-		`ALTER TABLE retention_policies DROP CONSTRAINT retention_policies_grace_bounds`,
-		`ALTER TABLE retention_items DROP CONSTRAINT retention_items_expiry_sane`,
-	} {
-		if _, err := f.rs.DB.Exec(f.ctx(), q); err != nil {
-			t.Fatal(err)
-		}
-	}
+	// Historical rows predate migrations 0011/0012: rewind them; callers plant
+	// invalid rows and then apply the REAL migrations over them.
+	rewindPP02(t, f)
 	return f, &calls, f.turnID("T-G")
 }
 
@@ -88,6 +80,7 @@ func TestInvalidObligationBlocksIrreversibleDeletion(t *testing.T) {
 				if _, err := f.rs.DB.Exec(f.ctx(), k.plant); err != nil {
 					t.Fatal(err)
 				}
+				migrateForward(t, f)
 				deletedBefore := len(f.fs.deleted)
 
 				// Entrypoint 1: explicit purge completion.
@@ -154,6 +147,7 @@ func TestInvalidObligationDoesNotBlockProtectiveHold(t *testing.T) {
 			if _, err := f.rs.DB.Exec(f.ctx(), k.plant); err != nil {
 				t.Fatal(err)
 			}
+			migrateForward(t, f)
 			f.placeHold("carol", f.m1, "protect-invalid")
 			// Hold establishment itself restores the purging item (listings
 			// scan the invalid row); a later finish is a no-op, never a delete.

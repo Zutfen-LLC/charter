@@ -64,11 +64,7 @@ func TestPersistedInvalidPolicyBlocksNotClamps(t *testing.T) {
 	f := newRfx(t)
 	// Simulate a historical row that predates the bounds (constraint NOT VALID
 	// only covers new writes, so drop it to plant legacy data).
-	for _, c := range []string{"retention_policies_retention_bounds", "retention_policies_grace_bounds"} {
-		if _, err := f.rs.DB.Exec(f.ctx(), `ALTER TABLE retention_policies DROP CONSTRAINT `+c); err != nil {
-			t.Fatal(err)
-		}
-	}
+	rewindPP02(t, f)
 	f.seedTurn("T-LEG", f.p1, f.m1, f.u["alice"])
 	f.sweepAs("carol")
 	for _, set := range []string{
@@ -122,9 +118,7 @@ func TestAmbiguousMaterializedExpiryBlocksDisposition(t *testing.T) {
 	f := newRfx(t)
 	f.seedTurn("T-AMB", f.p1, f.m1, f.u["alice"])
 	f.sweepAs("carol")
-	if _, err := f.rs.DB.Exec(f.ctx(), `ALTER TABLE retention_items DROP CONSTRAINT retention_items_expiry_sane`); err != nil {
-		t.Fatal(err)
-	}
+	rewindPP02(t, f)
 	if _, err := f.rs.DB.Exec(f.ctx(), `UPDATE retention_items SET state='active', retention_expires_at=recorded_at - interval '1 day'`); err != nil {
 		t.Fatal(err)
 	}

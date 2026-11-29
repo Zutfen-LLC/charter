@@ -851,11 +851,15 @@ func (s *Store) ChangeScope(ctx context.Context, p store.Principal, holdID strin
 type Item struct {
 	TenantID, TurnID, MatterID, ProjectID, CustodianID string
 	RecordedAt, ExpiresAt                              time.Time
-	State                                              string
-	ObservedEpoch                                      *int64
-	PendingSince                                       *time.Time
-	SweepBy, PurgeBy                                   *string
-	TombstonedAt, PurgedAt                             *time.Time
+	// ExpiryInvalid: the persisted materialized expiry is unusable (not after
+	// recorded_at, infinite or beyond year 9999). ExpiresAt is then the zero
+	// value; the stored value is never altered or substituted.
+	ExpiryInvalid          bool
+	State                  string
+	ObservedEpoch          *int64
+	PendingSince           *time.Time
+	SweepBy, PurgeBy       *string
+	TombstonedAt, PurgedAt *time.Time
 }
 
 // SweepPolicy is the tenant's retention configuration.
@@ -1043,9 +1047,15 @@ func scanItems(rows pgx.Rows, err error) ([]Item, error) {
 	var out []Item
 	for rows.Next() {
 		var it Item
+		var exp *time.Time
 		if err := rows.Scan(&it.TenantID, &it.TurnID, &it.MatterID, &it.ProjectID, &it.CustodianID,
-			&it.RecordedAt, &it.ExpiresAt, &it.State, &it.ObservedEpoch, &it.PendingSince, &it.SweepBy, &it.PurgeBy, &it.TombstonedAt, &it.PurgedAt); err != nil {
+			&it.RecordedAt, &exp, &it.State, &it.ObservedEpoch, &it.PendingSince, &it.SweepBy, &it.PurgeBy, &it.TombstonedAt, &it.PurgedAt); err != nil {
 			return nil, err
+		}
+		if exp == nil {
+			it.ExpiryInvalid = true
+		} else {
+			it.ExpiresAt = *exp
 		}
 		out = append(out, it)
 	}
@@ -1324,9 +1334,9 @@ func (s *Store) FinishPurgeTx(ctx context.Context, actor *store.Principal, tenan
 		it := Item{}
 		var sane bool
 		err := tx.QueryRow(ctx, `SELECT tenant_id::text, turn_id::text, matter_id::text, project_id::text, custodian_id::text,
-			recorded_at, `+itemExpiryCol+`, state, observed_epoch, `+expirySaneSQL+` FROM retention_items WHERE tenant_id=$1 AND turn_id=$2 FOR UPDATE`,
+			recorded_at, state, observed_epoch, `+expirySaneSQL+` FROM retention_items WHERE tenant_id=$1 AND turn_id=$2 FOR UPDATE`,
 			tenantID, turnID).
-			Scan(&it.TenantID, &it.TurnID, &it.MatterID, &it.ProjectID, &it.CustodianID, &it.RecordedAt, &it.ExpiresAt, &it.State, &it.ObservedEpoch, &sane)
+			Scan(&it.TenantID, &it.TurnID, &it.MatterID, &it.ProjectID, &it.CustodianID, &it.RecordedAt, &it.State, &it.ObservedEpoch, &sane)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
