@@ -100,6 +100,12 @@ type Report struct {
 	Error string `json:"error,omitempty"`
 }
 
+// Expiry statuses of a ReportedItem (empty means a valid expiry).
+const (
+	ExpiryInvalid = "invalid" // persisted value unusable; reconcile before disposition
+	ExpiryUnknown = "unknown" // not materialized and cannot be derived (invalid policy)
+)
+
 // ReportedItem is one in-scope turn with its establishment outcome.
 type ReportedItem struct {
 	TurnID     string    `json:"turn_id"`
@@ -107,9 +113,13 @@ type ReportedItem struct {
 	RecordedAt time.Time `json:"recorded_at"`
 	// AlreadyExpired: the turn's retention was already past expiry when the
 	// hold was placed (recorded, not silently assumed preserved).
-	AlreadyExpired bool      `json:"already_expired"`
-	ExpiresAt      time.Time `json:"retention_expires_at"`
-	Versions       int       `json:"versions"`
+	AlreadyExpired bool       `json:"already_expired"`
+	ExpiresAt      *time.Time `json:"retention_expires_at"`
+	// ExpiryStatus is empty for a valid materialized expiry; "invalid" when the
+	// persisted value is unusable and "unknown" when it cannot be derived.
+	// ExpiresAt is then nil: an expiry is never fabricated.
+	ExpiryStatus string `json:"retention_expiry_status,omitempty"`
+	Versions     int    `json:"versions"`
 	// PartiallyDisposed requires both verified missing and protected
 	// surviving versions. MissingVersions counts exact planned versions
 	// verified absent or already durably dispositioned deleted/absent.

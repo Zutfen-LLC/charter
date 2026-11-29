@@ -689,8 +689,13 @@ func (s *Service) establish(ctx context.Context, h *Hold) (Report, error) {
 	if err != nil {
 		return report, err
 	}
+	// An invalid persisted policy blocks DISPOSITION, never preservation: it
+	// only prevents deriving a new expiry. Establishment proceeds, new turns
+	// are not cataloged (an expiry cannot be derived) and their expiry is
+	// reported explicitly as unknown.
 	policy, err := s.Store.Policy(ctx, h.TenantID)
-	if err != nil {
+	policyInvalid := errors.Is(err, ErrInvalidObligation)
+	if err != nil && !policyInvalid {
 		return report, err
 	}
 	items, err := s.Store.itemsOfTenant(ctx, h.TenantID)
@@ -724,8 +729,10 @@ func (s *Service) establish(ctx context.Context, h *Hold) (Report, error) {
 		if !Matches(h, t.MatterID, t.CustodianID, t.RecordedAt) {
 			continue
 		}
-		if err := s.Store.CatalogTurn(ctx, h.TenantID, t, policy); err != nil {
-			return report, err
+		if !policyInvalid {
+			if err := s.Store.CatalogTurn(ctx, h.TenantID, t, policy); err != nil {
+				return report, err
+			}
 		}
 		item, known := index[t.TurnID]
 		if known && item.State == ItemDisposed {
@@ -777,14 +784,23 @@ func (s *Service) establish(ctx context.Context, h *Hold) (Report, error) {
 				return report, err
 			}
 		}
-		expires := t.RecordedAt.Add(time.Duration(policy.RetentionSeconds) * time.Second)
-		if known {
-			expires = item.ExpiresAt
+		ri := ReportedItem{TurnID: t.TurnID, Custodian: t.CustodianID, RecordedAt: t.RecordedAt, Versions: len(refs)}
+		switch {
+		case known && item.ExpiryInvalid:
+			ri.ExpiryStatus = ExpiryInvalid
+		case known:
+			exp := item.ExpiresAt
+			ri.ExpiresAt, ri.AlreadyExpired = &exp, time.Now().After(exp)
+		case policyInvalid:
+			ri.ExpiryStatus = ExpiryUnknown
+		default:
+			exp, err := checkedExpiry(t.RecordedAt, policy.RetentionSeconds)
+			if err != nil {
+				return report, err
+			}
+			ri.ExpiresAt, ri.AlreadyExpired = &exp, time.Now().After(exp)
 		}
-		report.Items = append(report.Items, ReportedItem{
-			TurnID: t.TurnID, Custodian: t.CustodianID, RecordedAt: t.RecordedAt,
-			AlreadyExpired: time.Now().After(expires), ExpiresAt: expires, Versions: len(refs),
-		})
+		report.Items = append(report.Items, ri)
 	}
 	// Matching catalog records that are NOT in the live inventory (the
 	// enumeration root was deleted mid-disposal, or a restored record whose
@@ -899,11 +915,17 @@ func (s *Service) coverPlanTurn(ctx context.Context, h *Hold, it Item, plan []Pl
 	if partial {
 		report.PartiallyDisposed = append(report.PartiallyDisposed, it.TurnID)
 	}
-	report.Items = append(report.Items, ReportedItem{
+	ri := ReportedItem{
 		TurnID: it.TurnID, Custodian: it.CustodianID, RecordedAt: it.RecordedAt,
-		AlreadyExpired: time.Now().After(it.ExpiresAt), ExpiresAt: it.ExpiresAt,
 		Versions: len(protect), PartiallyDisposed: partial, MissingVersions: missing,
-	})
+	}
+	if it.ExpiryInvalid {
+		ri.ExpiryStatus = ExpiryInvalid
+	} else {
+		exp := it.ExpiresAt
+		ri.ExpiresAt, ri.AlreadyExpired = &exp, time.Now().After(exp)
+	}
+	report.Items = append(report.Items, ri)
 	return nil
 }
 

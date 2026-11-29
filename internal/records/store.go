@@ -851,11 +851,15 @@ func (s *Store) ChangeScope(ctx context.Context, p store.Principal, holdID strin
 type Item struct {
 	TenantID, TurnID, MatterID, ProjectID, CustodianID string
 	RecordedAt, ExpiresAt                              time.Time
-	State                                              string
-	ObservedEpoch                                      *int64
-	PendingSince                                       *time.Time
-	SweepBy, PurgeBy                                   *string
-	TombstonedAt, PurgedAt                             *time.Time
+	// ExpiryInvalid: the persisted materialized expiry is unusable (not after
+	// recorded_at, infinite or beyond year 9999). ExpiresAt is then the zero
+	// value; the stored value is never altered or substituted.
+	ExpiryInvalid          bool
+	State                  string
+	ObservedEpoch          *int64
+	PendingSince           *time.Time
+	SweepBy, PurgeBy       *string
+	TombstonedAt, PurgedAt *time.Time
 }
 
 // SweepPolicy is the tenant's retention configuration.
@@ -869,30 +873,18 @@ const (
 	defaultGraceSeconds     = 7 * 24 * 3600
 )
 
-// Policy loads the tenant's retention policy with synthetic-drill defaults.
+// Policy loads the tenant's retention policy with synthetic-drill defaults
+// when none is set. A persisted policy outside the supported bounds is never
+// clamped or replaced by a default (that could shorten an obligation): it
+// returns ErrInvalidObligation so lifecycle processing blocks.
 func (s *Store) Policy(ctx context.Context, tenantID string) (SweepPolicy, error) {
-	var r, g *int64
-	err := s.DB.QueryRow(ctx, `SELECT retention_seconds, grace_seconds FROM retention_policies WHERE tenant_id=$1`, tenantID).Scan(&r, &g)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return SweepPolicy{RetentionSeconds: defaultRetentionSeconds, GraceSeconds: defaultGraceSeconds}, nil
-	}
-	if err != nil {
-		return SweepPolicy{}, err
-	}
-	p := SweepPolicy{RetentionSeconds: defaultRetentionSeconds, GraceSeconds: defaultGraceSeconds}
-	if r != nil && *r >= 1 {
-		p.RetentionSeconds = *r
-	}
-	if g != nil && *g >= 0 {
-		p.GraceSeconds = *g
-	}
-	return p, nil
+	return s.policyTx(ctx, s.DB, tenantID)
 }
 
 // SetPolicy installs the tenant retention policy (records officer).
 func (s *Store) SetPolicy(ctx context.Context, p store.Principal, retentionSeconds, graceSeconds int64) error {
-	if retentionSeconds < 1 || graceSeconds < 0 {
-		return ErrNotFound
+	if !validPolicy(retentionSeconds, graceSeconds) {
+		return ErrPolicyBounds
 	}
 	return s.beginTx(ctx, p, store.RoleRecordsOfficer, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `INSERT INTO retention_policies(tenant_id, retention_seconds, grace_seconds, set_by)
@@ -908,9 +900,15 @@ func (s *Store) SetPolicy(ctx context.Context, p store.Principal, retentionSecon
 // authoritative backend identity (never from workspace tables). The first
 // sighting fixes retention_expires_at from the then-current policy.
 func (s *Store) CatalogTurn(ctx context.Context, tenantID string, t evidence.TurnIdentity, policy SweepPolicy) error {
-	_, err := s.DB.Exec(ctx, `INSERT INTO retention_items(tenant_id, turn_id, matter_id, project_id, custodian_id, recorded_at, retention_expires_at, state)
+	exp, err := checkedExpiry(t.RecordedAt, policy.RetentionSeconds)
+	if err != nil {
+		return err
+	}
+	// DO NOTHING: an existing materialized expiry is never shortened (or
+	// otherwise rewritten) by a later policy change.
+	_, err = s.DB.Exec(ctx, `INSERT INTO retention_items(tenant_id, turn_id, matter_id, project_id, custodian_id, recorded_at, retention_expires_at, state)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,'active') ON CONFLICT (tenant_id, turn_id) DO NOTHING`,
-		tenantID, t.TurnID, t.MatterID, t.ProjectID, t.CustodianID, t.RecordedAt, t.RecordedAt.Add(time.Duration(policy.RetentionSeconds)*time.Second))
+		tenantID, t.TurnID, t.MatterID, t.ProjectID, t.CustodianID, t.RecordedAt, exp)
 	return err
 }
 
@@ -938,15 +936,21 @@ func (s *Store) Sweep(ctx context.Context, p store.Principal, turns []evidence.T
 		}
 		err := s.beginTx(ctx, p, store.RoleRecordsOfficer, func(tx pgx.Tx) error {
 			var state string
-			var expires time.Time
-			if err := tx.QueryRow(ctx, `SELECT state, retention_expires_at FROM retention_items WHERE tenant_id=$1 AND turn_id=$2 FOR UPDATE`,
-				p.TenantID, t.TurnID).Scan(&state, &expires); err != nil {
+			var expires *time.Time
+			var sane bool
+			if err := tx.QueryRow(ctx, `SELECT state, CASE WHEN `+expirySaneSQL+` THEN retention_expires_at END, `+expirySaneSQL+`
+				FROM retention_items WHERE tenant_id=$1 AND turn_id=$2 FOR UPDATE`,
+				p.TenantID, t.TurnID).Scan(&state, &expires, &sane); err != nil {
 				if errors.Is(err, pgx.ErrNoRows) {
 					return nil
 				}
 				return err
 			}
-			if state != ItemActive || now.Before(expires) {
+			if !sane && state == ItemActive {
+				// Ambiguous materialized expiry: block, never rewrite.
+				return ErrInvalidObligation
+			}
+			if state != ItemActive || expires == nil || now.Before(*expires) {
 				return nil
 			}
 			if terminal == nil {
@@ -1006,7 +1010,7 @@ func (s *Store) itemsOfTenant(ctx context.Context, tenantID string) ([]Item, err
 
 func (s *Store) itemsOf(ctx context.Context, q queryRunner, tenantID string) ([]Item, error) {
 	rows, err := q.Query(ctx, `SELECT tenant_id::text, turn_id::text, matter_id::text, project_id::text, custodian_id::text,
-		recorded_at, retention_expires_at, state, observed_epoch, pending_since, sweep_by::text, purge_by::text, tombstoned_at, purged_at
+		recorded_at, `+itemExpiryCol+`, state, observed_epoch, pending_since, sweep_by::text, purge_by::text, tombstoned_at, purged_at
 		FROM retention_items WHERE tenant_id=$1 ORDER BY recorded_at, turn_id`, tenantID)
 	return scanItems(rows, err)
 }
@@ -1016,7 +1020,7 @@ func (s *Store) itemsOf(ctx context.Context, q queryRunner, tenantID string) ([]
 // planOf); known=false when the turn is not in the catalog.
 func (s *Store) itemOf(ctx context.Context, q queryRunner, tenantID, turnID string) (Item, bool, error) {
 	rows, err := q.Query(ctx, `SELECT tenant_id::text, turn_id::text, matter_id::text, project_id::text, custodian_id::text,
-		recorded_at, retention_expires_at, state, observed_epoch, pending_since, sweep_by::text, purge_by::text, tombstoned_at, purged_at
+		recorded_at, `+itemExpiryCol+`, state, observed_epoch, pending_since, sweep_by::text, purge_by::text, tombstoned_at, purged_at
 		FROM retention_items WHERE tenant_id=$1 AND turn_id=$2`, tenantID, turnID)
 	items, err := scanItems(rows, err)
 	if err != nil {
@@ -1043,9 +1047,15 @@ func scanItems(rows pgx.Rows, err error) ([]Item, error) {
 	var out []Item
 	for rows.Next() {
 		var it Item
+		var exp *time.Time
 		if err := rows.Scan(&it.TenantID, &it.TurnID, &it.MatterID, &it.ProjectID, &it.CustodianID,
-			&it.RecordedAt, &it.ExpiresAt, &it.State, &it.ObservedEpoch, &it.PendingSince, &it.SweepBy, &it.PurgeBy, &it.TombstonedAt, &it.PurgedAt); err != nil {
+			&it.RecordedAt, &exp, &it.State, &it.ObservedEpoch, &it.PendingSince, &it.SweepBy, &it.PurgeBy, &it.TombstonedAt, &it.PurgedAt); err != nil {
 			return nil, err
+		}
+		if exp == nil {
+			it.ExpiryInvalid = true
+		} else {
+			it.ExpiresAt = *exp
 		}
 		out = append(out, it)
 	}
@@ -1065,9 +1075,10 @@ func (s *Store) BeginPurge(ctx context.Context, p store.Principal, turnID string
 	outcome := ""
 	err := s.beginTx(ctx, p, store.RoleRecordsOfficer, func(tx pgx.Tx) error {
 		var it Item
-		if err := tx.QueryRow(ctx, `SELECT tenant_id::text, turn_id::text, matter_id::text, custodian_id::text, recorded_at, state, pending_since, sweep_by::text
+		var sane bool
+		if err := tx.QueryRow(ctx, `SELECT tenant_id::text, turn_id::text, matter_id::text, custodian_id::text, recorded_at, state, pending_since, sweep_by::text, `+expirySaneSQL+`
 			FROM retention_items WHERE tenant_id=$1 AND turn_id=$2 FOR UPDATE`, p.TenantID, turnID).
-			Scan(&it.TenantID, &it.TurnID, &it.MatterID, &it.CustodianID, &it.RecordedAt, &it.State, &it.PendingSince, &it.SweepBy); err != nil {
+			Scan(&it.TenantID, &it.TurnID, &it.MatterID, &it.CustodianID, &it.RecordedAt, &it.State, &it.PendingSince, &it.SweepBy, &sane); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrNotFound
 			}
@@ -1088,7 +1099,14 @@ func (s *Store) BeginPurge(ctx context.Context, p store.Principal, turnID string
 		if err != nil {
 			return err
 		}
-		if it.PendingSince == nil || time.Since(*it.PendingSince) < time.Duration(policy.GraceSeconds)*time.Second {
+		if !sane {
+			return ErrInvalidObligation
+		}
+		grace, err := graceDuration(policy.GraceSeconds)
+		if err != nil {
+			return ErrInvalidObligation
+		}
+		if it.PendingSince == nil || time.Since(*it.PendingSince) < grace {
 			outcome = "grace_not_elapsed"
 			return nil
 		}
@@ -1138,22 +1156,40 @@ func (s *Store) BeginPurge(ctx context.Context, p store.Principal, turnID string
 func (s *Store) policyTx(ctx context.Context, q interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }, tenantID string) (SweepPolicy, error) {
-	var r, g *int64
-	err := q.QueryRow(ctx, `SELECT retention_seconds, grace_seconds FROM retention_policies WHERE tenant_id=$1`, tenantID).Scan(&r, &g)
+	return s.policyRow(ctx, q, tenantID, "")
+}
+
+// policyRow loads and validates the tenant policy. lock is an optional row
+// lock clause (" FOR SHARE"): a transaction that holds the share lock keeps
+// an authorized policy update (SetPolicy) from committing until it ends, so
+// validation cannot race the update across an irreversible deletion.
+func (s *Store) policyRow(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, tenantID, lock string) (SweepPolicy, error) {
+	var r, g int64
+	err := q.QueryRow(ctx, `SELECT retention_seconds, grace_seconds FROM retention_policies WHERE tenant_id=$1`+lock, tenantID).Scan(&r, &g)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return SweepPolicy{RetentionSeconds: defaultRetentionSeconds, GraceSeconds: defaultGraceSeconds}, nil
 	}
 	if err != nil {
 		return SweepPolicy{}, err
 	}
-	p := SweepPolicy{RetentionSeconds: defaultRetentionSeconds, GraceSeconds: defaultGraceSeconds}
-	if r != nil && *r >= 1 {
-		p.RetentionSeconds = *r
+	if !validPolicy(r, g) {
+		return SweepPolicy{}, ErrInvalidObligation
 	}
-	if g != nil && *g >= 0 {
-		p.GraceSeconds = *g
+	return SweepPolicy{RetentionSeconds: r, GraceSeconds: g}, nil
+}
+
+// requireValidObligationTx is the pre-deletion gate: the persisted policy
+// and the item's materialized expiry must both be valid, evaluated inside the
+// caller's transaction under its locks. Invalid data blocks irreversible
+// disposition; it is never clamped, repaired or rewritten.
+func (s *Store) requireValidObligationTx(ctx context.Context, tx pgx.Tx, tenantID string, expirySane bool) error {
+	if !expirySane {
+		return ErrInvalidObligation
 	}
-	return p, nil
+	_, err := s.policyRow(ctx, tx, tenantID, " FOR SHARE")
+	return err
 }
 
 // FinishPurgePlanTx is the plan phase of the conditional delete: it commits
@@ -1168,10 +1204,11 @@ func (s *Store) FinishPurgePlanTx(ctx context.Context, actor *store.Principal, t
 	enumerate func(context.Context) ([]evidence.VersionRef, error), outcome *string) error {
 	run := func(tx pgx.Tx) error {
 		it := Item{}
+		var sane bool
 		err := tx.QueryRow(ctx, `SELECT tenant_id::text, turn_id::text, matter_id::text, custodian_id::text,
-			recorded_at, state, observed_epoch
+			recorded_at, state, observed_epoch, `+expirySaneSQL+`
 			FROM retention_items WHERE tenant_id=$1 AND turn_id=$2 FOR UPDATE`, tenantID, turnID).
-			Scan(&it.TenantID, &it.TurnID, &it.MatterID, &it.CustodianID, &it.RecordedAt, &it.State, &it.ObservedEpoch)
+			Scan(&it.TenantID, &it.TurnID, &it.MatterID, &it.CustodianID, &it.RecordedAt, &it.State, &it.ObservedEpoch, &sane)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -1184,6 +1221,11 @@ func (s *Store) FinishPurgePlanTx(ctx context.Context, actor *store.Principal, t
 		if it.State != ItemPurging {
 			// not_purging: nothing to plan; the delete phase reports it.
 			return nil
+		}
+		// An invalid obligation creates no new disposal authority: no plan is
+		// written, and an existing plan is left untouched.
+		if err := s.requireValidObligationTx(ctx, tx, tenantID, sane); err != nil {
+			return err
 		}
 		epoch, err := lockEpoch(ctx, tx, it.TenantID, it.MatterID, false)
 		if err != nil {
@@ -1290,10 +1332,11 @@ func (s *Store) FinishPurgeTx(ctx context.Context, actor *store.Principal, tenan
 			return err
 		}
 		it := Item{}
+		var sane bool
 		err := tx.QueryRow(ctx, `SELECT tenant_id::text, turn_id::text, matter_id::text, project_id::text, custodian_id::text,
-			recorded_at, retention_expires_at, state, observed_epoch FROM retention_items WHERE tenant_id=$1 AND turn_id=$2 FOR UPDATE`,
+			recorded_at, state, observed_epoch, `+expirySaneSQL+` FROM retention_items WHERE tenant_id=$1 AND turn_id=$2 FOR UPDATE`,
 			tenantID, turnID).
-			Scan(&it.TenantID, &it.TurnID, &it.MatterID, &it.ProjectID, &it.CustodianID, &it.RecordedAt, &it.ExpiresAt, &it.State, &it.ObservedEpoch)
+			Scan(&it.TenantID, &it.TurnID, &it.MatterID, &it.ProjectID, &it.CustodianID, &it.RecordedAt, &it.State, &it.ObservedEpoch, &sane)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -1460,6 +1503,12 @@ func (s *Store) FinishPurgeTx(ctx context.Context, actor *store.Principal, tenan
 			}
 			return nil
 		}
+		// Irreversible-deletion gate. Protective paths above (restore on a
+		// matching hold, stale retry) deliberately stay available for
+		// invalid historical obligations; only deletion is blocked.
+		if err := s.requireValidObligationTx(ctx, tx, it.TenantID, sane); err != nil {
+			return err
+		}
 		results, err := deleter(ctx, tx, it)
 		if err != nil {
 			return err
@@ -1621,7 +1670,7 @@ func (s *Store) HoldsInState(ctx context.Context, states ...string) ([]*Hold, er
 // ItemsInState loads lifecycle items in the given states (all tenants).
 func (s *Store) ItemsInState(ctx context.Context, states ...string) ([]Item, error) {
 	rows, err := s.DB.Query(ctx, `SELECT tenant_id::text, turn_id::text, matter_id::text, project_id::text, custodian_id::text,
-		recorded_at, retention_expires_at, state, observed_epoch, pending_since, sweep_by::text, purge_by::text, tombstoned_at, purged_at
+		recorded_at, `+itemExpiryCol+`, state, observed_epoch, pending_since, sweep_by::text, purge_by::text, tombstoned_at, purged_at
 		FROM retention_items WHERE state = ANY($1) ORDER BY recorded_at, turn_id`, states)
 	return scanItems(rows, err)
 }
