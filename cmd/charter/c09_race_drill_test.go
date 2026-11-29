@@ -1218,11 +1218,27 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		if deliveries != 0 {
 			t.Fatalf("E04: %d delivery audit rows for revoked reviewer", deliveries)
 		}
+		// Delivery authorization binds the export to the exact role grant
+		// that approved it (r.granted_at is checked at retrieval), so the
+		// re-granted reviewer is a NEW authorization: the revoked package
+		// stays undeliverable by design. The positive control therefore uses
+		// a fresh export requested and approved under the restored grant.
 		restore()
-		if p, e := h.ex.Retrieve(ctx, reviewer, r.ID); e != nil || len(p.DirectoryJSON) == 0 {
-			t.Fatalf("E04: authorized retrieval refused after restore: %v", e)
+		if p, e := h.ex.Retrieve(ctx, reviewer, r.ID); e == nil || len(p.DirectoryJSON) != 0 {
+			t.Fatalf("E04: revoked grant's package delivered after re-grant (%d bytes, err=%v)", len(p.DirectoryJSON), e)
 		}
-		record("E04", map[string]any{"revoked_retrieval": "refused at delivery authorization", "bytes_delivered_to_revoked": 0, "delivery_audit_rows": deliveries, "positive_after_restore": true})
+		g := fresh("e04b")
+		place(g, "e04b-hold")
+		r2 := request(g, "e04b-export")
+		approved(r2)
+		if _, e := h.ex.Generate(ctx, requester, r2.ID); e != nil {
+			t.Fatalf("E04: fresh generation refused after re-grant: %v", e)
+		}
+		if p, e := h.ex.Retrieve(ctx, reviewer, r2.ID); e != nil || len(p.DirectoryJSON) == 0 {
+			t.Fatalf("E04: authorized retrieval refused for the fresh grant-bound export: %v", e)
+		}
+		cancelExport(r2.ID)
+		record("E04", map[string]any{"revoked_retrieval": "refused at delivery authorization", "bytes_delivered_to_revoked": 0, "delivery_audit_rows": deliveries, "grant_binding": "delivery checks the approving grant identity (granted_at); the re-granted role cannot deliver the revoked package", "positive_after_regrant": "fresh export delivered under the restored grant"})
 	})
 	t.Run("E05-interrupted-generation", func(t *testing.T) {
 		f := fresh("e05")
