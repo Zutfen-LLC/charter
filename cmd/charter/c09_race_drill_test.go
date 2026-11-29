@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -28,6 +30,10 @@ import (
 )
 
 func TestC09NativeConcurrencyDrill(t *testing.T) {
+	if os.Getenv("C09_P05_CHILD") != "" {
+		c09P05Child(t)
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
 	defer cancel()
 	c := config.Load()
@@ -173,6 +179,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 	}
 	requester, disposer := mkUser("requester", store.RoleRecordsOfficer), mkUser("disposer", store.RoleRecordsOfficer)
 	reviewer, custodian := mkUser("reviewer", store.RoleExportReviewer), mkUser("custodian", "")
+	admin := mkUser("c09-admin", store.RoleTenantAdmin)
 	_, err = owner.Exec(ctx, `INSERT INTO retention_policies(tenant_id,retention_seconds,grace_seconds,set_by) VALUES($1,1,0,$2)`, tenant, requester.UserID)
 	must(err)
 	rs := &records.Service{Store: &records.Store{DB: ws}, Backend: b, Storage: native, Retained: true}
@@ -211,6 +218,93 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		return hold
 	}
 	fresh := func(label string) c09RaceFixture { return h.capture(label, "content "+label) }
+	// waitBlockedOnEpochLock proves lifecycle-lock reach: it returns only once
+	// `want` backends wait on a row lock in matter_hold_epochs, the row every
+	// hold release, scope change and purge fence takes through lockEpoch.
+	// The readback runs on the administrator pool so it cannot starve the
+	// racing workers of workspace connections.
+	waitBlockedOnEpochLock := func(t *testing.T, want int) int {
+		t.Helper()
+		deadline := time.Now().Add(20 * time.Second)
+		for {
+			var blocked int
+			if err := owner.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND query ILIKE '%matter_hold_epochs%'`).Scan(&blocked); err != nil {
+				t.Fatalf("pg_stat_activity readback: %v", err)
+			}
+			if blocked >= want {
+				return blocked
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%d of %d releases reached the matter_hold_epochs lifecycle lock", blocked, want)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	// legalHoldState reads back the native legal-hold state of every object
+	// version of a fixture ("ON", "OFF" or "" when the version carries no
+	// object-lock metadata).
+	legalHoldState := func(t *testing.T, refs []evidence.VersionRef) map[string]string {
+		t.Helper()
+		out := map[string]string{}
+		for _, r := range refs {
+			if !strings.Contains(r.Key, "/objects/") {
+				continue
+			}
+			state, err := native.LegalHold(ctx, r.Key, r.Version)
+			if err != nil {
+				t.Fatalf("legal-hold readback %s@%s: %v", r.Key, r.Version, err)
+			}
+			out[r.Version] = state
+		}
+		if len(out) == 0 {
+			t.Fatal("fixture has no object versions to read back")
+		}
+		return out
+	}
+	// exportDenialStatus mirrors server.exportFailure, the handler mapping the
+	// HTTP route applies to a refused export operation.
+	exportDenialStatus := func(err error) int {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			return 404
+		case errors.Is(err, store.ErrForbidden):
+			return 403
+		case errors.Is(err, records.ErrConflict), errors.Is(err, records.ErrExportConflict):
+			return 409
+		}
+		return 500
+	}
+	// deniedRetrieval mirrors the production HTTP path for a refused
+	// retrieval: the delivery must be empty, the handler's status is mapped
+	// the same way, and the route wrapper's export.reject audit is written
+	// (export_api.go exportRoute/exportFailure). It returns the status.
+	deniedRetrieval := func(t *testing.T, actor store.Principal, id string) int {
+		t.Helper()
+		p, err := h.ex.Retrieve(ctx, actor, id)
+		if err == nil || len(p.DirectoryJSON) != 0 || p.ManifestDigest != "" {
+			t.Fatalf("refused retrieval delivered bytes (directory=%d digest=%q err=%v)", len(p.DirectoryJSON), p.ManifestDigest, err)
+		}
+		status := exportDenialStatus(err)
+		if e := h.ex.AuditDenial(ctx, actor, "retrieve", id, status); e != nil {
+			t.Fatalf("export.reject audit: %v", e)
+		}
+		return status
+	}
+	rejectRows := func(t *testing.T, actor, id string) int {
+		t.Helper()
+		var n int
+		if e := ws.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE tenant_id=$1 AND actor_id=$2 AND action='export.reject' AND detail->>'operation'='retrieve' AND detail->>'supplied_export_id'=$3`, tenant, actor, id).Scan(&n); e != nil {
+			t.Fatal(e)
+		}
+		return n
+	}
+	exportState := func(t *testing.T, id string) (state string, token *string, manifest string, pkgLen int) {
+		t.Helper()
+		if e := ws.QueryRow(ctx, `SELECT state, attempt_token::text, coalesce(manifest_digest,''), octet_length(package_bytes) FROM scoped_exports WHERE tenant_id=$1 AND id=$2`, tenant, id).Scan(&state, &token, &manifest, &pkgLen); e != nil {
+			t.Fatal(e)
+		}
+		return state, token, manifest, pkgLen
+	}
 	request := func(f c09RaceFixture, key string) records.ExportSummary {
 		r, e := h.ex.Request(ctx, requester, records.NewExportRequest{RequestID: key, Intent: records.ExportIntent{ProjectID: f.project, MatterID: f.matter, CustodianIDs: []string{custodian.UserID}, WindowStart: started.UTC().Add(-time.Second), WindowEnd: time.Now().UTC(), Reason: "synthetic concurrency qualification"}})
 		must(e)
@@ -819,6 +913,108 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		}
 		cancelExport(r.ID)
 	})
+	run("P04-concurrent-overlapping-release", func(t *testing.T) {
+		// Deterministic intermediate proof: with two effective holds on the
+		// same versions, the first lawful release leaves the other hold
+		// authoritative and every exact version natively protected.
+		g := fresh("p04i")
+		ga := place(g, "c09-race-p04i-hold-a")
+		place(g, "c09-race-p04i-hold-b")
+		before := legalHoldState(t, g.refs)
+		for v, st := range before {
+			if st != "ON" {
+				t.Fatalf("held version %s legal hold %q before any release", v, st)
+			}
+		}
+		if _, e := h.rs.Release(ctx, requester, ga.ID, "first of two overlapping releases"); e != nil {
+			t.Fatal(e)
+		}
+		if still, _, e := rs.ItemHeld(ctx, requester, g.turn); e != nil || !still {
+			t.Fatalf("remaining hold not authoritative after the first release: held=%v err=%v", still, e)
+		}
+		mid := legalHoldState(t, g.refs)
+		for v, st := range mid {
+			if st != "ON" {
+				t.Fatalf("version %s lost its legal hold before the final release (%q)", v, st)
+			}
+		}
+		// Concurrent contenders: both releases run the production path while
+		// the test holds the lifecycle row; both must reach the lock, and
+		// PostgreSQL then serializes them (distinct consecutive epochs).
+		f := fresh("p04c")
+		a := place(f, "c09-race-p04c-hold-a")
+		b := place(f, "c09-race-p04c-hold-b")
+		for _, st := range legalHoldState(t, f.refs) {
+			if st != "ON" {
+				t.Fatalf("concurrent fixture version not protected before the race (%q)", st)
+			}
+		}
+		tx, e := ws.Begin(ctx)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer tx.Rollback(ctx) //nolint:errcheck
+		if _, e := tx.Exec(ctx, `INSERT INTO matter_hold_epochs(tenant_id, matter_id, epoch) VALUES ($1,$2,0) ON CONFLICT (tenant_id, matter_id) DO NOTHING`, tenant, f.matter); e != nil {
+			t.Fatal(e)
+		}
+		var held int64
+		if e := tx.QueryRow(ctx, `SELECT epoch FROM matter_hold_epochs WHERE tenant_id=$1 AND matter_id=$2 FOR UPDATE`, tenant, f.matter).Scan(&held); e != nil {
+			t.Fatal(e)
+		}
+		type released struct {
+			hold *records.Hold
+			err  error
+		}
+		start := make(chan struct{})
+		done := make(chan released, 2)
+		for _, id := range []string{a.ID, b.ID} {
+			go func(id string) {
+				<-start
+				hh, e := h.rs.Release(ctx, requester, id, "concurrent overlapping release")
+				done <- released{hh, e}
+			}(id)
+		}
+		close(start)
+		blocked := waitBlockedOnEpochLock(t, 2)
+		if e := tx.Commit(ctx); e != nil {
+			t.Fatal(e)
+		}
+		r1, r2 := <-done, <-done
+		if r1.err != nil || r2.err != nil {
+			t.Fatalf("concurrent releases: %v / %v", r1.err, r2.err)
+		}
+		if r1.hold.ReleaseEpoch == nil || r2.hold.ReleaseEpoch == nil {
+			t.Fatalf("released holds lack release epochs: %v %v", r1.hold.ReleaseEpoch, r2.hold.ReleaseEpoch)
+		}
+		epochs := []int64{*r1.hold.ReleaseEpoch, *r2.hold.ReleaseEpoch}
+		sort.Slice(epochs, func(i, j int) bool { return epochs[i] < epochs[j] })
+		if epochs[1] != epochs[0]+1 || epochs[0] <= held {
+			t.Fatalf("overlapping releases did not serialize on the lifecycle lock: held=%d epochs=%v", held, epochs)
+		}
+		var audits int
+		if e := ws.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE tenant_id=$1 AND action='hold.release' AND detail->>'hold_id' IN ($2,$3)`, tenant, a.ID, b.ID).Scan(&audits); e != nil || audits != 2 {
+			t.Fatalf("hold.release audits=%d err=%v", audits, e)
+		}
+		var final int64
+		if e := ws.QueryRow(ctx, `SELECT epoch FROM matter_hold_epochs WHERE tenant_id=$1 AND matter_id=$2`, tenant, f.matter).Scan(&final); e != nil || final != epochs[1] {
+			t.Fatalf("lifecycle epoch=%d want %d err=%v", final, epochs[1], e)
+		}
+		if still, _, e := rs.ItemHeld(ctx, requester, f.turn); e != nil || still {
+			t.Fatalf("item still held after the final release: held=%v err=%v", still, e)
+		}
+		after := legalHoldState(t, f.refs)
+		for v, st := range after {
+			if st != "OFF" {
+				t.Fatalf("version %s keeps legal hold %q after the final release", v, st)
+			}
+		}
+		for _, ref := range f.refs {
+			if e := native.Head(ctx, ref.Key, ref.Version); e != nil {
+				t.Fatalf("version lost across the release race: %v", e)
+			}
+		}
+		record("P04", map[string]any{"status": "PASS", "intermediate": "after the first lawful release the other hold stays authoritative and every exact version keeps legal hold ON", "legal_hold_before": before, "legal_hold_after_first_release": mid, "concurrent_release_blocked_backends": blocked, "release_epochs": epochs, "winner": "the release that took the lifecycle lock first (lower epoch)", "loser": "the release that waited on it (next epoch)", "hold_release_audits": audits, "lifecycle_epoch": final, "legal_hold_after_final_release": after})
+	})
 	run("CONC-12-cross-matter-shared-version-disposal", func(t *testing.T) {
 		a := fresh("12a")
 		bfix := h.capture("12b", "content 12a")
@@ -1146,47 +1342,114 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		if _, e := rs.Sweep(ctx, requester); e != nil {
 			t.Fatal(e)
 		}
-		if state, e := rs.Store.BeginPurge(ctx, disposer, f.turn, nil); e != nil || state != "purging" {
+		if state, e := rs.Store.BeginPurge(ctx, disposer, f.turn, nil); e != nil || state != records.ItemPurging {
 			t.Fatalf("P05 begin purge: %s %v", state, e)
 		}
-		// Interrupt the fenced conditional delete part-way: one exact
-		// version is natively protected so the delete blocks mid-plan.
-		blocked := f.refs[0]
-		if e := native.SetLegalHold(ctx, blocked.Key, blocked.Version, true); e != nil {
+		plan, e := rs.Store.PlanOf(ctx, tenant, f.turn)
+		if e != nil || len(plan) < 2 || len(plan) != len(f.refs) {
+			t.Fatalf("P05 disposal plan not durable or too small: rows=%d refs=%d err=%v", len(plan), len(f.refs), e)
+		}
+		planned := 0
+		for _, row := range plan {
+			if row.Disposition == "planned" {
+				planned++
+			}
+		}
+		if planned != len(plan) {
+			t.Fatalf("P05 plan has %d of %d rows planned before any delete", planned, len(plan))
+		}
+		// Fault: a separate test-binary process (the interrupted worker)
+		// runs the production fenced conditional delete and exits 70 right
+		// after the first exact-version deletion is confirmed absent by a
+		// native readback. Its transaction dies with the connection.
+		input := filepath.Join(root, "p05-child-input.json")
+		proofPath := filepath.Join(root, "p05-crash-proof.json")
+		raw, e := json.Marshal(map[string]string{"Tenant": tenant, "Turn": f.turn, "User": disposer.UserID, "Proof": proofPath})
+		if e != nil {
 			t.Fatal(e)
 		}
-		outcome, _, e := rs.FinishPurge(ctx, &disposer, f.turn)
-		if e == nil {
-			t.Fatalf("P05 interrupted disposal falsely acknowledged: outcome=%s", outcome)
+		if e := os.WriteFile(input, raw, 0600); e != nil {
+			t.Fatal(e)
 		}
-		plan, e := rs.Store.PlanOf(ctx, tenant, f.turn)
-		if e != nil || len(plan) == 0 {
-			t.Fatalf("P05 disposal plan not durable: %v", e)
+		child := exec.Command(os.Args[0], "-test.run=^TestC09NativeConcurrencyDrill$", "-test.timeout=5m")
+		child.Env = append(os.Environ(), "C09_P05_CHILD=crash", "C09_P05_CHILD_INPUT="+input)
+		out, e := child.CombinedOutput()
+		var ee *exec.ExitError
+		if e == nil || !errors.As(e, &ee) || ee.ExitCode() != 70 {
+			t.Fatalf("P05 worker did not crash at the delete boundary: err=%v output=%s", e, out)
 		}
-		if e := native.Head(ctx, blocked.Key, blocked.Version); e != nil {
-			t.Fatalf("P05 protected version disappeared during interruption: %v", e)
+		raw, e = os.ReadFile(proofPath)
+		if e != nil {
+			t.Fatalf("P05 crash proof: %v output=%s", e, out)
 		}
+		var crash map[string]any
+		if e := json.Unmarshal(raw, &crash); e != nil {
+			t.Fatal(e)
+		}
+		if crash["stage"] != "after_first_exact_version_delete" || crash["exit_code"] != float64(70) || crash["native_readback"] != "absent" {
+			t.Fatalf("P05 crash proof: %v", crash)
+		}
+		deletedKey, deleted := crash["deleted_key"].(string), crash["deleted_version"].(string)
+		// Interrupted phase, read back by this process (which never ran the
+		// purge): no false completion, one version gone, the rest present.
 		var itemState string
 		if e := ws.QueryRow(ctx, `SELECT state FROM retention_items WHERE tenant_id=$1 AND turn_id=$2`, tenant, f.turn).Scan(&itemState); e != nil {
 			t.Fatal(e)
 		}
-		if itemState == records.ItemDisposed {
-			t.Fatal("P05 item marked disposed despite interrupted purge")
+		if itemState != records.ItemPurging {
+			t.Fatalf("P05 item state after the crash = %s", itemState)
 		}
-		// Recovery converges once the interruption is cleared.
-		if e := native.SetLegalHold(ctx, blocked.Key, blocked.Version, false); e != nil {
+		plan, e = rs.Store.PlanOf(ctx, tenant, f.turn)
+		if e != nil {
 			t.Fatal(e)
 		}
-		recovered, _, e := rs.FinishPurge(ctx, &disposer, f.turn)
-		if e != nil || recovered != "disposed" {
-			t.Fatalf("P05 recovery did not converge: %s %v", recovered, e)
-		}
-		for _, ref := range f.refs {
-			if e := native.Head(ctx, ref.Key, ref.Version); !errors.Is(e, s3transport.ErrObjectAbsent) {
-				t.Fatalf("P05 version not physically deleted after recovery: %v", e)
+		for _, row := range plan {
+			if row.Disposition != "planned" {
+				t.Fatalf("P05 crashed transaction left a committed disposition %q for %s", row.Disposition, row.Version)
 			}
 		}
-		record("P05", map[string]any{"status": "PARTIAL", "interruption": "native protection refusal before first successful exact-version deletion; no child-process termination", "interruption_durable": true, "item_state_during_interruption": itemState, "recovery": recovered, "physical_absence_after_recovery": true})
+		absent, present := 0, 0
+		for _, ref := range f.refs {
+			herr := native.Head(ctx, ref.Key, ref.Version)
+			switch {
+			case ref.Key == deletedKey && ref.Version == deleted:
+				if !errors.Is(herr, s3transport.ErrObjectAbsent) {
+					t.Fatalf("P05 deleted version present after the crash: %v", herr)
+				}
+				absent++
+			case herr == nil:
+				present++
+			default:
+				t.Fatalf("P05 version %s in unexpected state after the crash: %v", ref.Version, herr)
+			}
+		}
+		if absent != 1 || present != len(f.refs)-1 {
+			t.Fatalf("P05 interrupted phase absent=%d present=%d of %d", absent, present, len(f.refs))
+		}
+		// Restart outcome: the production no-actor recovery converges and
+		// distinguishes the already removed version from the retained ones.
+		outcome, outcomes, e := rs.FinishPurge(ctx, nil, f.turn)
+		if e != nil || outcome != records.ItemDisposed {
+			t.Fatalf("P05 recovery: %s %v", outcome, e)
+		}
+		distinguished := outcomes[deletedKey+"|"+deleted]
+		if distinguished != records.OutcomeAbsent && distinguished != records.OutcomeDeleted {
+			t.Fatalf("P05 recovery did not distinguish the already removed version: %q", distinguished)
+		}
+		for _, ref := range f.refs {
+			if herr := native.Head(ctx, ref.Key, ref.Version); !errors.Is(herr, s3transport.ErrObjectAbsent) {
+				t.Fatalf("P05 version %s not physically absent after recovery: %v", ref.Version, herr)
+			}
+			if ref.Key != deletedKey || ref.Version != deleted {
+				if got := outcomes[ref.Key+"|"+ref.Version]; got != records.OutcomeDeleted {
+					t.Fatalf("P05 retained version %s disposition %q", ref.Version, got)
+				}
+			}
+		}
+		if e := ws.QueryRow(ctx, `SELECT state FROM retention_items WHERE tenant_id=$1 AND turn_id=$2`, tenant, f.turn).Scan(&itemState); e != nil || itemState != records.ItemDisposed {
+			t.Fatalf("P05 item state after recovery = %s err=%v", itemState, e)
+		}
+		record("P05", map[string]any{"status": "PASS", "fault": "separate worker process exit 70 after the first exact-version delete", "crash": crash, "interrupted_phase": map[string]any{"item_state": records.ItemPurging, "plan_rows_still_planned": len(plan), "versions_absent": absent, "versions_present": present, "false_completion": false}, "restart_outcome": outcome, "already_removed_version_disposition": distinguished, "retained_versions_disposition": records.OutcomeDeleted, "physical_absence_after_recovery": true})
 	})
 	run("E03-revocation-before-publication", func(t *testing.T) {
 		f := fresh("e03")
@@ -1249,7 +1512,25 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		if _, e := h.ex.Generate(ctx, requester, r.ID); e != nil {
 			t.Fatal(e)
 		}
-		if _, e := ws.Exec(ctx, `DELETE FROM tenant_roles WHERE tenant_id=$1 AND user_id=$2 AND role=$3`, tenant, reviewer.UserID, store.RoleExportReviewer); e != nil {
+		_, _, manifest, pkgLen := exportState(t, r.ID)
+		if pkgLen == 0 || manifest == "" {
+			t.Fatalf("E04: published package not durable (bytes=%d)", pkgLen)
+		}
+		// Positive reviewer control before the revocation.
+		if p, e := h.ex.Retrieve(ctx, reviewer, r.ID); e != nil || len(p.DirectoryJSON) == 0 || p.ManifestDigest != manifest {
+			t.Fatalf("E04: authorized reviewer could not retrieve before revocation: %v", e)
+		}
+		// Production revocation boundary: the administrator path deletes the
+		// exact role grant and the deletion is read back before retrieval.
+		if e := auth.RevokeRole(ctx, admin, reviewer.UserID, store.RoleExportReviewer); e != nil {
+			t.Fatalf("E04: role revocation refused: %v", e)
+		}
+		var grants int
+		if e := ws.QueryRow(ctx, `SELECT count(*) FROM tenant_roles WHERE tenant_id=$1 AND user_id=$2 AND role=$3`, tenant, reviewer.UserID, store.RoleExportReviewer).Scan(&grants); e != nil || grants != 0 {
+			t.Fatalf("E04: role grant persists after revocation: %d %v", grants, e)
+		}
+		var revokedAt, attemptedAt time.Time
+		if e := ws.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&revokedAt); e != nil {
 			t.Fatal(e)
 		}
 		restored := false
@@ -1260,24 +1541,37 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 			}
 		}
 		defer restore()
-		if p, e := h.ex.Retrieve(ctx, reviewer, r.ID); e == nil || len(p.DirectoryJSON) != 0 {
-			t.Fatalf("E04: package delivered to revoked reviewer (%d bytes, err=%v)", len(p.DirectoryJSON), e)
+		revokedStatus := deniedRetrieval(t, reviewer, r.ID)
+		if e := ws.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&attemptedAt); e != nil {
+			t.Fatal(e)
+		}
+		if !revokedAt.Before(attemptedAt) {
+			t.Fatal("E04: retrieval boundary not ordered after the persisted revocation")
+		}
+		if n := rejectRows(t, reviewer.UserID, r.ID); n != 1 {
+			t.Fatalf("E04: export.reject receipts=%d after the revoked retrieval", n)
 		}
 		var deliveries int
 		if e := ws.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE tenant_id=$1 AND action='export.retrieve' AND detail->>'export_id'=$2`, tenant, r.ID).Scan(&deliveries); e != nil {
 			t.Fatal(e)
 		}
-		if deliveries != 0 {
-			t.Fatalf("E04: %d delivery audit rows for revoked reviewer", deliveries)
+		if deliveries != 1 {
+			t.Fatalf("E04: %d delivery audit rows beyond the pre-revocation control", deliveries)
 		}
 		// Delivery authorization binds the export to the exact role grant
 		// that approved it (r.granted_at is checked at retrieval), so the
-		// re-granted reviewer is a NEW authorization: the revoked package
+		// re-granted reviewer is a NEW authorization: the *** package
 		// stays undeliverable by design. The positive control therefore uses
 		// a fresh export requested and approved under the restored grant.
 		restore()
-		if p, e := h.ex.Retrieve(ctx, reviewer, r.ID); e == nil || len(p.DirectoryJSON) != 0 {
-			t.Fatalf("E04: revoked grant's package delivered after re-grant (%d bytes, err=%v)", len(p.DirectoryJSON), e)
+		if status := deniedRetrieval(t, reviewer, r.ID); status != revokedStatus {
+			t.Fatalf("E04: re-grant changed the refusal status %d -> %d", revokedStatus, status)
+		}
+		if n := rejectRows(t, reviewer.UserID, r.ID); n != 2 {
+			t.Fatalf("E04: export.reject receipts=%d after the re-granted retrieval", n)
+		}
+		if state, token, manifest2, pkgLen2 := exportState(t, r.ID); state != records.ExportReady || token != nil || manifest2 != manifest || pkgLen2 != pkgLen {
+			t.Fatalf("E04: existing package changed or newly disclosed: state=%s token=%v manifest=%s bytes=%d", state, token, manifest2, pkgLen2)
 		}
 		g := fresh("e04b")
 		place(g, "e04b-hold")
@@ -1290,7 +1584,7 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 			t.Fatalf("E04: authorized retrieval refused for the fresh grant-bound export: %v", e)
 		}
 		cancelExport(r2.ID)
-		record("E04", map[string]any{"revoked_retrieval": "refused at delivery authorization", "bytes_delivered_to_revoked": 0, "delivery_audit_rows": deliveries, "grant_binding": "delivery checks the approving grant identity (granted_at); the re-granted role cannot deliver the revoked package", "positive_after_regrant": "fresh export delivered under the restored grant"})
+		record("E04", map[string]any{"revoked_retrieval": fmt.Sprintf("refused at delivery authorization (handler status %d)", revokedStatus), "bytes_delivered_to_revoked": 0, "delivery_audit_rows": deliveries, "delivery_audit_rows_note": "the single row is the pre-revocation positive control", "role_grant_rows_after_revocation": grants, "boundary_order": "revocation read back before the retrieval attempt", "reject_receipts": 2, "package_unchanged": map[string]any{"manifest_digest": manifest, "octet_length": pkgLen}, "grant_binding": "delivery checks the approving grant identity (granted_at); the re-granted role cannot deliver the revoked package", "positive_before_revocation": "delivered with the recorded manifest", "positive_after_regrant": "fresh export delivered under the restored grant"})
 	})
 	run("E05-interrupted-generation", func(t *testing.T) {
 		f := fresh("e05")
@@ -1304,31 +1598,48 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		}
 		// The generation worker is interrupted after acquiring the durable
 		// lease and before publication: no package may exist.
-		var state string
-		var pkg *string
-		if e := ws.QueryRow(ctx, `SELECT state, package_bytes::text FROM scoped_exports WHERE tenant_id=$1 AND id=$2`, tenant, r.ID).Scan(&state, &pkg); e != nil {
+		state, storedToken, manifest, pkgLen := exportState(t, r.ID)
+		var leaseUntil time.Time
+		if e := ws.QueryRow(ctx, `SELECT lease_until FROM scoped_exports WHERE tenant_id=$1 AND id=$2`, tenant, r.ID).Scan(&leaseUntil); e != nil {
 			t.Fatal(e)
 		}
-		if state != records.ExportGenerating || pkg != nil {
-			t.Fatalf("E05: interrupted generation left state=%s package=%v", state, pkg != nil)
+		if state != records.ExportGenerating || pkgLen != 0 || manifest != "" || storedToken == nil || *storedToken != token || !leaseUntil.After(time.Now()) {
+			t.Fatalf("E05: interrupted generation left state=%s token=%v lease=%s manifest=%s bytes=%d", state, storedToken, leaseUntil, manifest, pkgLen)
+		}
+		// Nothing is deliverable while the attempt is open.
+		if status := deniedRetrieval(t, reviewer, r.ID); status != 404 && status != 409 {
+			t.Fatalf("E05: open attempt refused with unexpected handler status %d", status)
+		}
+		if n := rejectRows(t, reviewer.UserID, r.ID); n != 1 {
+			t.Fatalf("E05: export.reject receipts=%d for the open attempt", n)
 		}
 		// A second generation attempt must not win while the lease is held.
 		if _, e := h.ex.Generate(ctx, requester, r.ID); e == nil {
 			t.Fatal("E05: second generation attempt won while lease held")
+		}
+		if state2, token2, _, bytes2 := exportState(t, r.ID); state2 != records.ExportGenerating || token2 == nil || *token2 != token || bytes2 != 0 {
+			t.Fatalf("E05: refused second attempt changed durable state: state=%s token=%v bytes=%d", state2, token2, bytes2)
 		}
 		// The recorded attempt failure is the durable recovery layer (the
 		// same record the Generate error path writes).
 		if e := rs.Store.RecordExportAttemptFailure(ctx, requester, r.ID, token, "readback"); e != nil {
 			t.Fatal(e)
 		}
+		if state3, token3, _, bytes3 := exportState(t, r.ID); state3 != records.ExportApproved || token3 != nil || bytes3 != 0 {
+			t.Fatalf("E05: recorded attempt failure left state=%s token=%v bytes=%d", state3, token3, bytes3)
+		}
 		if _, e := h.ex.Generate(ctx, requester, r.ID); e != nil {
 			t.Fatalf("E05: generation did not recover after attempt failure: %v", e)
+		}
+		state4, token4, manifest4, bytes4 := exportState(t, r.ID)
+		if state4 != records.ExportReady || token4 != nil || manifest4 == "" || bytes4 == 0 {
+			t.Fatalf("E05: recovered generation state=%s token=%v manifest=%s bytes=%d", state4, token4, manifest4, bytes4)
 		}
 		if p, e := h.ex.Retrieve(ctx, reviewer, r.ID); e != nil || len(p.DirectoryJSON) == 0 {
 			t.Fatalf("E05: recovered package not deliverable: %v", e)
 		}
 		cancelExport(r.ID)
-		record("E05", map[string]any{"interrupted_state": state, "second_attempt_while_leased": "refused", "recovery": "fresh generation published after RecordExportAttemptFailure"})
+		record("E05", map[string]any{"fault_boundary": "worker interrupted after BeginExport took the durable lease and before publication", "interrupted_state": state, "attempt_token_durable": true, "lease_until": leaseUntil, "open_attempt_retrieval": "refused, no bytes, export.reject receipt written", "second_attempt_while_leased": "refused; durable state unchanged", "recorded_failure_state": records.ExportApproved, "recovery": "fresh generation published after RecordExportAttemptFailure", "recovered_state": map[string]any{"state": records.ExportReady, "attempt_token": nil, "manifest_digest": manifest4, "octet_length": bytes4}, "recovered_package_deliverable": true})
 	})
 	run("E06-failed-publication-audit", func(t *testing.T) {
 		f := fresh("e06")
@@ -1456,8 +1767,12 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		if e := rs.Store.CancelExport(ctx, requester, tenant, r.ID); e != nil {
 			t.Fatalf("E08: cancel refused: %v", e)
 		}
-		if p, e := h.ex.Retrieve(ctx, reviewer, r.ID); e == nil || len(p.DirectoryJSON) != 0 {
-			t.Fatalf("E08: cancelled package delivered (%d bytes, err=%v)", len(p.DirectoryJSON), e)
+		if state, token, _, bytes := exportState(t, r.ID); state != records.ExportCancelled || token != nil || bytes != 0 {
+			t.Fatalf("E08: cancelled export state=%s token=%v bytes=%d", state, token, bytes)
+		}
+		cancelledStatus := deniedRetrieval(t, reviewer, r.ID)
+		if cancelledStatus != 404 {
+			t.Fatalf("E08: cancelled retrieval refused with handler status %d", cancelledStatus)
 		}
 		var deliveries int
 		if e := ws.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE tenant_id=$1 AND action='export.retrieve' AND detail->>'export_id'=$2`, tenant, r.ID).Scan(&deliveries); e != nil {
@@ -1465,6 +1780,9 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		}
 		if deliveries != 0 {
 			t.Fatalf("E08: %d delivery audit rows for cancelled package", deliveries)
+		}
+		if n := rejectRows(t, reviewer.UserID, r.ID); n != 1 {
+			t.Fatalf("E08: export.reject receipts=%d for the cancelled export", n)
 		}
 		g := fresh("e08b")
 		place(g, "e08b-hold")
@@ -1479,8 +1797,13 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		if _, e := ws.Exec(ctx, `UPDATE scoped_exports SET expires_at = now() - interval '1 second' WHERE tenant_id=$1 AND id=$2`, tenant, r2.ID); e != nil {
 			t.Fatal(e)
 		}
-		if p, e := h.ex.Retrieve(ctx, reviewer, r2.ID); e == nil || len(p.DirectoryJSON) != 0 {
-			t.Fatalf("E08: expired package delivered (%d bytes, err=%v)", len(p.DirectoryJSON), e)
+		_, _, manifest2, pkgLen2 := exportState(t, r2.ID)
+		if pkgLen2 == 0 {
+			t.Fatal("E08: expired fixture has no published package")
+		}
+		expiredStatus := deniedRetrieval(t, reviewer, r2.ID)
+		if expiredStatus != 404 {
+			t.Fatalf("E08: expired retrieval refused with handler status %d", expiredStatus)
 		}
 		if e := ws.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE tenant_id=$1 AND action='export.retrieve' AND detail->>'export_id'=$2`, tenant, r2.ID).Scan(&deliveries); e != nil {
 			t.Fatal(e)
@@ -1488,12 +1811,86 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 		if deliveries != 0 {
 			t.Fatalf("E08: %d delivery audit rows for expired package", deliveries)
 		}
-		record("E08", map[string]any{"cancelled_retrieval": "refused via production CancelExport", "expired_retrieval": "refused after documented expires_at control", "delivery_audit_rows": 0})
+		if n := rejectRows(t, reviewer.UserID, r2.ID); n != 1 {
+			t.Fatalf("E08: export.reject receipts=%d for the expired export", n)
+		}
+		if _, e := rs.Store.CleanupExports(ctx, tenant); e != nil {
+			t.Fatalf("E08: production cleanup refused: %v", e)
+		}
+		state5, token5, manifest3, pkgLen3 := exportState(t, r2.ID)
+		if state5 != records.ExportExpired || token5 != nil || manifest3 != manifest2 || pkgLen3 != pkgLen2 {
+			t.Fatalf("E08: expired lifecycle state=%s token=%v manifest=%s bytes=%d (was %s/%d)", state5, token5, manifest3, pkgLen3, manifest2, pkgLen2)
+		}
+		record("E08", map[string]any{"cancelled_retrieval": fmt.Sprintf("refused via production CancelExport (handler status %d)", cancelledStatus), "expired_retrieval": fmt.Sprintf("refused after the documented expires_at control (handler status %d)", expiredStatus), "delivery_audit_rows": 0, "reject_receipts": map[string]int{"cancelled": 1, "expired": 1}, "lifecycle_states": map[string]string{"cancelled": records.ExportCancelled, "expired_after_cleanup": records.ExportExpired}, "no_additional_claim": map[string]any{"manifest_digest": manifest2, "octet_length_before": pkgLen2, "octet_length_after": pkgLen3}})
 	})
 	// Receipt rows for the matrix operations covered by the ported CONC
 	// machinery above (each PASS is gated by that case's assertions).
-	record("P04", map[string]any{"status": "PARTIAL", "case": "CONC-11 overlapping holds", "outcome": "the remaining effective hold stays authoritative after the first release", "limitation": "overlap release operations were not concurrently locked; winner/loser transitions and native exact-version holds not independently captured"})
 	record("E01", map[string]any{"cases": "CONC-06 scope-change-vs-approval (sequential and concurrent)", "boundary": "approval transaction vs concurrent scope revision, block observed", "outcome": "stale-scope approval refused; no durable package"})
 	record("E02", map[string]any{"cases": "CONC-03 release-vs-generation (sequential and concurrent)", "boundary": "generation publication vs concurrent hold release", "outcome": "generation refused under a no-longer-authoritative scope; no package"})
 	return results
+}
+
+// c09P05Child is the interrupted disposal worker for P05: a separate
+// test-binary process that runs the production FinishPurge against the plan
+// the parent committed and exits 70 immediately after the first exact-version
+// deletion is confirmed absent by a native readback. It takes no fence (the
+// parent holds it); disposal does not need one.
+func c09P05Child(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	c := config.Load()
+	sc := c.RetentionS3
+	secret, err := sizedRead(sc.RecordsSecretFile, 1024, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	native, err := s3transport.New(s3transport.Config{Endpoint: sc.Endpoint, Region: sc.Region, Bucket: sc.Bucket, AccessKeyID: sc.RecordsAccessKey, SecretAccessKey: strings.TrimSpace(string(secret))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedFile, err := sizedRead(sc.SignerSeedFile, 128, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed, err := hex.DecodeString(strings.TrimSpace(string(seedFile)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := evidence.NewRetentionBackend(evidence.RetentionOptions{Store: native, Deployment: sc.Deployment + "-c09-race", Bucket: sc.Bucket, TrustedCommitKey: mustHex(t, sc.CommitKey), Signer: ed25519.NewKeyFromSeed(seed), MinimumRetention: time.Now().Add(5 * time.Second), RetainFor: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, err := pgxpool.New(ctx, c.DatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+	raw, err := os.ReadFile(os.Getenv("C09_P05_CHILD_INPUT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var in struct{ Tenant, Turn, User, Proof string }
+	if err := json.Unmarshal(raw, &in); err != nil {
+		t.Fatal(err)
+	}
+	actor := store.Principal{TenantID: in.Tenant, UserID: in.User}
+	rs := &records.Service{Store: &records.Store{DB: ws}, Backend: b, Storage: native, Retained: true}
+	rs.Hooks.AfterStorageDelete = func(key, version string, err error) {
+		if err != nil {
+			t.Fatalf("P05 worker: first delete failed: %v", err)
+		}
+		if herr := native.Head(ctx, key, version); !errors.Is(herr, s3transport.ErrObjectAbsent) {
+			t.Fatalf("P05 worker: deleted version still present: %v", herr)
+		}
+		proof, _ := json.MarshalIndent(map[string]any{"pid": os.Getpid(), "exit_code": 70, "stage": "after_first_exact_version_delete", "deleted_key": key, "deleted_version": version, "native_readback": "absent"}, "", " ")
+		if werr := os.WriteFile(in.Proof, append(proof, '\n'), 0600); werr != nil {
+			t.Fatal(werr)
+		}
+		os.Exit(70)
+	}
+	if outcome, _, e := rs.FinishPurge(ctx, &actor, in.Turn); e == nil {
+		t.Fatalf("P05 worker: disposal completed without reaching the crash boundary: %s", outcome)
+	} else {
+		t.Fatalf("P05 worker: FinishPurge: %v", e)
+	}
 }
