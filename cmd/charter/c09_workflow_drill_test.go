@@ -141,13 +141,17 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	client := &http.Client{Timeout: 105 * time.Second, Transport: &http.Transport{Proxy: nil}}
 	addr := "http://" + c.Addr
 	observe := func() { invocationCount.Add(1) }
-	stop, err := startC09Pilot(ctx, c, connector, client, addr, observe, func(w routing.ProviderWitness) {
+	pilotStop, err := startC09Pilot(ctx, c, connector, client, addr, observe, func(w routing.ProviderWitness) {
 		witnessMu.Lock()
 		defer witnessMu.Unlock()
 		witnesses = append(witnesses, w)
 	})
 	must(err)
-	defer func() { must(stop()) }()
+	defer func() {
+		if pilotStop != nil {
+			must(pilotStop())
+		}
+	}()
 	tokens := map[string]string{}
 	for name := range users {
 		tokens[name] = idp.Token(name)
@@ -208,6 +212,11 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 		}
 		return detail
 	}
+	// C09's process fence permits one serving instance at a time. Stop the
+	// primary instance while the foreign-tenant instance exercises its own
+	// isolated records, then restart the same primary composition.
+	must(pilotStop())
+	pilotStop = nil
 	foreignCfg := c
 	foreignCfg.OIDC.TenantID = "synthetic-c09-foreign"
 	foreignListener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -221,7 +230,11 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 		witnesses = append(witnesses, w)
 	})
 	must(err)
-	defer func() { must(foreignStop()) }()
+	defer func() {
+		if foreignStop != nil {
+			must(foreignStop())
+		}
+	}()
 	foreignDo := func(path string, want int) c09HTTPResult {
 		req, e := http.NewRequestWithContext(ctx, http.MethodGet, foreignAddr+path, nil)
 		must(e)
@@ -260,6 +273,14 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	if foreignTenantRows != 1 || primaryTenantRows != 0 {
 		t.Fatalf("foreign artifact tenant scope changed: foreign=%d primary=%d", foreignTenantRows, primaryTenantRows)
 	}
+	must(foreignStop())
+	foreignStop = nil
+	pilotStop, err = startC09Pilot(ctx, c, connector, client, addr, observe, func(w routing.ProviderWitness) {
+		witnessMu.Lock()
+		defer witnessMu.Unlock()
+		witnesses = append(witnesses, w)
+	})
+	must(err)
 	started := time.Now().UTC()
 	// Independent inventory is frozen before the first evidence capture.
 	fixtureInputs := map[string][]byte{"local_input": []byte("synthetic C09 held work c09-canary-input c09-canary-source"), "hosted_input": []byte("synthetic hosted C09 work c09-canary-input c09-canary-source"), "source_excerpt": []byte("exact retained source")}
