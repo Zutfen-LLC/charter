@@ -15,7 +15,7 @@ sha256sum --quiet -c MANIFEST.sha256
 source "$P/source.txt"
 [[ ${C09_REPO_HEAD:?} == "$repo_head" && "$payload_source" == "git-archive:$repo_head" ]] || { echo 'candidate identity mismatch' >&2; exit 1; }
 suffix=${C09_RUN_UUID//-/}
-[[ ${C09_RUN_UUID:?} == "$run_uuid" && "$C04_RUN" == "${suffix:0:16}" && $(hostname) == "$guest_hostname" && "$guest_hostname" == "c09-run-$suffix" ]] || { echo 'guest run identity mismatch' >&2; exit 1; }
+[[ ${C09_RUN_UUID:?} == "$run_uuid" && "$C04_RUN" == "${suffix:0:16}" && "$guest_container_name" == "c09-run-$suffix" ]] || { echo 'guest run identity mismatch' >&2; exit 1; }
 export C09_REPO_TREE=$repo_tree
 ./weed version
 export C04_STORAGE=seaweed C04_BUCKET_DEFAULT_ONLY=1 C04_PRIVATE="$PRIVATE" C04_SERVING_FILES=/run/charter-c09-serving

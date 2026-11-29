@@ -50,7 +50,7 @@ func c09ReceiptBinding(root string) (c09RunBinding, error) {
 	if !c09RunUUID.MatchString(result.RunUUID) || !c09GitID.MatchString(result.CandidateSHA) || !c09GitID.MatchString(result.SourceTree) ||
 		result.CandidateSHA != os.Getenv("C09_REPO_HEAD") || fields["payload_source"] != "git-archive:"+result.CandidateSHA ||
 		result.RunUUID != os.Getenv("C09_RUN_UUID") || short[:16] != os.Getenv("C04_RUN") ||
-		guest != fields["guest_hostname"] || guest != "c09-run-"+short {
+		guest == "" || fields["guest_container_name"] != "c09-run-"+short {
 		return c09RunBinding{}, fmt.Errorf("C09 source, run or guest identity mismatch")
 	}
 	manifest, err := os.ReadFile(filepath.Join(payload, "MANIFEST.sha256"))

@@ -155,7 +155,17 @@ def offline_receipts(directory, binding, offline_required, problems):
 def payload_identity(run_dir, kv, binding, problems):
     run = kv.get('run', '')
     head, tree = kv.get('repo_head'), kv.get('repo_tree')
-    guest = 'c09-run-' + run.replace('-', '')
+    guest_name = '/c09-run-' + run.replace('-', '')
+    guest_path = run_dir / f'guest-identity-{run}.json'
+    if list(run_dir.glob('guest-identity-*.json')) != [guest_path]:
+        problems.append('expected one guest identity record named for the recorded run')
+    guest_record = object_json(guest_path, problems)
+    guest = guest_record.get('hostname')
+    if (not isinstance(guest, str) or not re.fullmatch(r'[0-9a-f]{12}', guest) or
+            guest_record.get('name') != guest_name or guest_record.get('image') != kv.get('runner_image') or
+            not re.fullmatch(r'[0-9a-f]{64}', str(guest_record.get('container_id'))) or
+            type(guest_record.get('exit_code')) is not int or guest_record['exit_code'] != 0):
+        problems.append('guest container identity does not match the recorded successful run')
     manifest_path = run_dir / f'payload-{run}.sha256'
     manifests = list(run_dir.glob('payload-*.sha256'))
     if manifests != [manifest_path] or not manifest_path.is_file():
@@ -175,7 +185,7 @@ def payload_identity(run_dir, kv, binding, problems):
     sources = list(run_dir.glob('source-*.txt'))
     source = run_dir / f'source-{run}.txt'
     expected_source = (f'repo_head={head}\nrepo_tree={tree}\npayload_source=git-archive:{head}\n'
-                       f'run_uuid={run}\nguest_hostname={guest}\n').encode()
+                       f'run_uuid={run}\nguest_container_name={guest_name[1:]}\n').encode()
     if (sources != [source] or not source.is_file() or source.read_bytes() != expected_source or
             members.get('source.txt') != hashlib.sha256(expected_source).hexdigest()):
         problems.append('payload source record does not bind the manifest to the recorded candidate and run')

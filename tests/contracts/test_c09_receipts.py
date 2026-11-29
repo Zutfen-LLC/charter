@@ -31,7 +31,9 @@ LANES = {'c09-faults.json': 'scenarios', 'c09-restart.json': 'scenarios',
          'c09-workflow.json': 'receipts', 'c08-history-export.json': None}
 UUID = 'aabbccdd-eeff-4411-8811-123456789abc'
 SHORT = UUID.replace('-', '')[:16]
-HOST = 'c09-run-' + UUID.replace('-', '')
+NAME = 'c09-run-' + UUID.replace('-', '')
+HOST = '0123456789ab'
+IMAGE = 'sha256:' + 'a'*64
 
 
 def sha(data):
@@ -67,7 +69,7 @@ class C09ReceiptTests(unittest.TestCase):
         self.off = self.run_dir / 'offline-output'
         self.off.mkdir()
         source = (f'repo_head={self.head}\nrepo_tree={self.tree}\npayload_source=git-archive:{self.head}\n'
-                  f'run_uuid={UUID}\nguest_hostname={HOST}\n')
+                  f'run_uuid={UUID}\nguest_container_name={NAME}\n')
         self.text(f'source-{UUID}.txt', source)
         self.digests = {n: sha(n.encode()) for n in
                         ('c09-pilot.test', 'charter', 'weed', 'native-probe.py', 'lab-qualification.py', 'run.sh')}
@@ -75,7 +77,8 @@ class C09ReceiptTests(unittest.TestCase):
         manifest = ''.join(f'{d}  {n}\n' for n, d in self.digests.items())
         self.text(f'payload-{UUID}.sha256', manifest)
         m = sha(manifest.encode())
-        self.text(f'inputs-{UUID}.txt', source + f'run={UUID}\nmode=full\nrepo_status=clean\nmanifest_sha256={m}\n')
+        self.text(f'inputs-{UUID}.txt', source + f'run={UUID}\nmode=full\nrepo_status=clean\nmanifest_sha256={m}\nrunner_image={IMAGE}\n')
+        self.put(f'guest-identity-{UUID}.json', dict(container_id='d'*64, name='/'+NAME, hostname=HOST, image=IMAGE, exit_code=0))
         self.identity = dict(candidate_sha=self.head, source_tree=self.tree, run_uuid=UUID,
                              payload_manifest_sha256=m, binary_sha256=self.digests['c09-pilot.test'], guest_hostname=HOST)
         self.put('binary-binding.json', dict(repo_head=self.head, payload_source='git-archive:'+self.head,

@@ -41,7 +41,7 @@ cp "$weed" "$p/weed"; cp "$root/src/scripts/c09-native-guest.sh" "$p/run.sh"
 CGO_ENABLED=0 GOTOOLCHAIN=local "$go" build -C "$root/src" -o "$p/charter" ./cmd/charter
 if [[ $mode != probe ]]; then CGO_ENABLED=0 GOTOOLCHAIN=local "$go" test -C "$root/src" -tags retention_drill -c -o "$p/c09-pilot.test" ./cmd/charter; fi
 printf '%s\n' "$repo_head" >"$p/charter.head" # consumed by the unchanged C08 recovery drill
-printf 'repo_head=%s\nrepo_tree=%s\npayload_source=git-archive:%s\nrun_uuid=%s\nguest_hostname=%s\n' "$repo_head" "$repo_tree" "$repo_head" "$run" "$runner" >"$p/source.txt"
+printf 'repo_head=%s\nrepo_tree=%s\npayload_source=git-archive:%s\nrun_uuid=%s\nguest_container_name=%s\n' "$repo_head" "$repo_tree" "$repo_head" "$run" "$runner" >"$p/source.txt"
 (cd "$p" && find . -maxdepth 1 -type f ! -name MANIFEST.sha256 -printf '%f\n' | sort | xargs sha256sum -- >MANIFEST.sha256)
 c09_require_source "$repo"
 { printf 'started=%s\nrun=%s\nmode=%s\nrepo_head=%s\nrepo_tree=%s\nrepo_status=clean\npayload_source=git-archive:%s\n' "$(date -u +%FT%TZ)" "$run" "$mode" "$repo_head" "$repo_tree" "$repo_head"; printf 'go=%s\nweed_sha256=%s\n' "$($go version)" "$(sha256sum "$weed" | cut -d' ' -f1)"; "$weed" version | head -1; printf 'pg_image=%s\nrunner_image=%s\nmanifest_sha256=%s\n' "$pgimg" "$runnerimg" "$(sha256sum "$p/MANIFEST.sha256" | cut -d' ' -f1)"; } >"$out/inputs-$run.txt"
@@ -73,7 +73,7 @@ foreigncat=$(docker exec "$name" psql -XAt -p 55439 -U postgres -d "$foreign" -c
 cat=$(docker exec "$name" psql -XAt -p 55439 -U postgres -d "$db" -c "SELECT (SELECT system_identifier::text FROM pg_catalog.pg_control_system()) || ':' || (SELECT oid FROM pg_catalog.pg_database WHERE datname=pg_catalog.current_database())::text")
 coord="$cat:sha256:$spki"; fcoord="$foreigncat:sha256:$spki"; chmod 755 "$p" "$p/charter" "$p/run.sh"
 set +e
-docker run --name "$runner" --hostname "$runner" --cap-add SYS_PTRACE --pull=never --network "container:$name" -v "$p:/mnt/rgw-payload:ro" -v "$root/results:/mnt/rgw-evidence" --tmpfs /run/c05-private:rw,mode=0700 \
+docker run --name "$runner" --cap-add SYS_PTRACE --pull=never --network "container:$name" -v "$p:/mnt/rgw-payload:ro" -v "$root/results:/mnt/rgw-evidence" --tmpfs /run/c05-private:rw,mode=0700 \
  -e C04_RUN="$runshort" -e C04_COORDINATION_DATABASE="$coord" -e C04_FOREIGN_COORDINATION_DATABASE="$fcoord" \
  -e "CHARTER_DRILL_OWNER_DSN=postgres://postgres:$POSTGRES_PASSWORD@127.0.0.1:55439/$db?sslmode=require" \
  -e "CHARTER_DRILL_FOREIGN_OWNER_DSN=postgres://postgres:$POSTGRES_PASSWORD@127.0.0.1:55439/$foreign?sslmode=require" \
@@ -85,6 +85,11 @@ docker run --name "$runner" --hostname "$runner" --cap-add SYS_PTRACE --pull=nev
  -e "CHARTER_DRILL_FOREIGN_EVIDENCE_DSN=postgres://charter_ev:$evpw@127.0.0.1:55439/$foreign?sslmode=require" \
  -e C09_MODE="$mode" -e C09_REPO_HEAD="$repo_head" -e C09_RUN_UUID="$run" -e C09_DRILL_SUBTEST="${C09_DRILL_SUBTEST:-}" "$runnerimg" bash /mnt/rgw-payload/run.sh >"$out/guest-$run.log" 2>&1
 rc=$?; set -e
+# Docker shares the PostgreSQL container's UTS hostname in this network
+# mode. Record the actual runner's restricted metadata, never its env.
+inspect_rc=0
+docker inspect --type container --format '{"container_id":{{json .Id}},"name":{{json .Name}},"hostname":{{json .Config.Hostname}},"image":{{json .Image}},"exit_code":{{json .State.ExitCode}}}' "$runner" >"$out/guest-identity-$run.json" 2>>"$out/events-$run.log" || inspect_rc=$?
+if [[ $rc == 0 && $inspect_rc != 0 ]]; then rc=$inspect_rc; fi
 # The runner writes its receipts as the container root under umask 077; some
 # host-side copies of those receipts failed with "Permission denied" (race and
 # workflow lane attempts on 2026-11-28). Make every receipt readable to the
