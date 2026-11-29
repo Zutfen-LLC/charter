@@ -1,8 +1,10 @@
 # Zutfen Charter
 
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
+
 **Govern AI usage. Control data disclosure. Preserve the work that matters.**
 
-Charter is a customer-operated, model-independent AI governance and evidence-preservation platform for organizations that need to control how their teams use AI and retain an accountable record of that work.
+Charter is an open-source, customer-operated, model-independent AI governance and evidence-preservation platform for organizations that need to control how their teams use AI and retain an accountable record of that work.
 
 Rather than relying on a chatbot or its provider to enforce organizational policy, Charter puts a server-side control plane between an AI workspace and model providers. It governs identity, project access, permitted model routes, usage budgets and source-document permissions. It also preserves the actual inputs, context, outputs and decisions associated with an AI interaction, so authorized records staff can place matter holds, manage retention and export independently verifiable evidence.
 
@@ -167,4 +169,4 @@ Some milestone documents retain the original slice's implementation status; read
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for project workflow and synthetic-fixture requirements. Keep customer records, actual case details, credentials, private endpoints and non-synthetic evidence out of this public repository, its issues and CI artifacts. Do not report suspected vulnerabilities or exposed credentials in public issues.
 
-A repository-wide open-source license has not yet been selected and published. Public source availability does not itself grant an open-source license; an upstream client's license does not automatically apply to Charter. Resolve licensing and redistribution terms before external code contributions or distribution.
+Charter is licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for project attribution. The license permits use, modification and redistribution, including commercial use, subject to its terms. Third-party components retain their own licenses and notices. The Apache License does not grant general rights to use project names or trademarks. See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution provenance and distribution requirements.
