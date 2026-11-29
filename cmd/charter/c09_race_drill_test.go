@@ -99,7 +99,15 @@ func c09RaceWriteReceipts(root string, results map[string]map[string]any) error 
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(root, "c09-races.json"), append(b, '\n'), 0600)
+	tmp := filepath.Join(root, "c09-races.json.tmp")
+	if err := os.WriteFile(tmp, append(b, '\n'), 0600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, filepath.Join(root, "c09-races.json")); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 type c09RaceFixture struct {
@@ -266,11 +274,28 @@ func runC09NativeConcurrency(t *testing.T, ctx context.Context, c config.Config,
 			time.Sleep(20 * time.Millisecond)
 		}
 	}
-	// Scenario receipt collector: one row per frozen matrix ID, recorded by
-	// the case that exercised it. Cases gate their PASS rows with the
-	// assertions above (a failed assertion aborts the drill).
+	// Persist the entire matrix before the first scenario, then refresh it
+	// after each disposition. Go's testing package still runs this defer on
+	// t.Fatal, so an assertion failure cannot erase earlier evidence. If the
+	// guest is externally killed, the latest durable receipt remains useful.
 	results := map[string]map[string]any{}
-	record := func(id string, actual map[string]any) { results[id] = actual }
+	for _, id := range []string{"P01", "P02", "P03", "P04", "P05", "E01", "E02", "E03", "E04", "E05", "E06", "E07", "E08"} {
+		results[id] = map[string]any{"status": "IN_PROGRESS", "note": "scenario has not recorded a verified disposition"}
+	}
+	if err := c09RaceWriteReceipts(root, results); err != nil {
+		t.Fatalf("initialize C09 race receipts: %v", err)
+	}
+	defer func() {
+		if err := c09RaceWriteReceipts(root, results); err != nil {
+			t.Errorf("finalize C09 race receipts: %v", err)
+		}
+	}()
+	record := func(id string, actual map[string]any) {
+		results[id] = actual
+		if err := c09RaceWriteReceipts(root, results); err != nil {
+			t.Errorf("persist %s race receipt: %v", id, err)
+		}
+	}
 	waitPastNativeDeadline := func(t *testing.T, f c09RaceFixture) {
 		t.Helper()
 		deadline := time.Time{}
