@@ -985,7 +985,10 @@ CREATE TRIGGER c09_reservation_fault BEFORE INSERT ON evidence_budget_reservatio
 		// A repeated key re-reads the stored admission (slot and event data)
 		// before answering from the log; that readback must fail on the
 		// injected fault and never be classified as absence.
-		readbackIsFault := errors.Is(replayErr, readFault) && !errors.Is(replayErr, evidence.ErrNotFound) && !errors.Is(replayErr, s3transport.ErrObjectAbsent)
+		// The recorder surfaces admission causes as text behind ErrFailClosed
+		// (callers see only fail-closed); the fault/absence distinction is
+		// proven by the direct transport read and the raw backend error.
+		readbackIsFault := errors.Is(replayErr, evidence.ErrFailClosed) && strings.Contains(replayErr.Error(), readFault.Error()) && !errors.Is(replayErr, evidence.ErrNotFound) && !errors.Is(replayErr, evidence.ErrTurnInFlight)
 		verifyErr := retained.VerifyRetainedTurn(ctx, tenant, res.TurnID, seedEvents)
 		var faultedErr error
 		var eventRef *evidence.VersionRef
