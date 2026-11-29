@@ -337,17 +337,8 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	if hold2["state"] != "effective" || hold2["id"] == hold["id"] {
 		t.Fatal("independent overlapping hold not effective")
 	}
-	// A05: the preceding localA call is the authorized positive control. Read
-	// its exact native versions before revoking the fixture's delegated ACL.
-	fixtureACLLog := []map[string]any{{"document_id": "sp-original-doc", "subject": "synthetic-delegate", "action": "grant", "before": false, "after": true, "request_id": "c09-local-a"}}
-	fixture.Grant("sp-original-doc", "synthetic-delegate", false)
-	fixtureACLLog = append(fixtureACLLog, map[string]any{"document_id": "sp-original-doc", "subject": "synthetic-delegate", "action": "revoke", "before": true, "after": false, "request_id": "c09-source-revoked"})
-	fixtureReadsBeforeDenied := fixture.ReadCalls.Load()
-	beforeDeniedSource := invocationCount.Load()
-	sourceDenied := do("POST", "/v1/projects/"+projectA+"/model-calls", "custodian", "c09-source-revoked", sourceReq, 404)
-	if invocationCount.Load() != beforeDeniedSource || fixture.ReadCalls.Load() != fixtureReadsBeforeDenied {
-		t.Fatal("revoked source request reached provider or read source bytes")
-	}
+	// Complete the allowed hosted route while the delegated source ACL is
+	// still present; the following A05 control revokes it and proves denial.
 	hosted := parse(do("POST", "/v1/projects/"+projectA+"/model-calls", "custodian", "c09-hosted", map[string]any{"input": string(fixtureInputs["hosted_input"]), "model_id": "hosted-test", "sharepoint_sources": sourceReq["sharepoint_sources"]}, 200))
 	if hosted["turn_id"] == nil || invocationCount.Load() != 2 {
 		t.Fatalf("local and hosted adapter invocations = %d, want 2", invocationCount.Load())
@@ -365,6 +356,15 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	hostedSum := sha256.Sum256(hostedRequestBytes)
 	if witnessSnapshot[1].RequestSHA256 != hex.EncodeToString(hostedSum[:]) {
 		t.Fatal("hosted provider witness bytes differ from independently rendered request")
+	}
+	fixtureACLLog := []map[string]any{{"document_id": "sp-original-doc", "subject": "synthetic-delegate", "action": "grant", "before": false, "after": true, "request_id": "c09-local-a"}}
+	fixture.Grant("sp-original-doc", "synthetic-delegate", false)
+	fixtureACLLog = append(fixtureACLLog, map[string]any{"document_id": "sp-original-doc", "subject": "synthetic-delegate", "action": "revoke", "before": true, "after": false, "request_id": "c09-source-revoked"})
+	fixtureReadsBeforeDenied := fixture.ReadCalls.Load()
+	beforeDeniedSource := invocationCount.Load()
+	sourceDenied := do("POST", "/v1/projects/"+projectA+"/model-calls", "custodian", "c09-source-revoked", sourceReq, 404)
+	if invocationCount.Load() != beforeDeniedSource || fixture.ReadCalls.Load() != fixtureReadsBeforeDenied {
+		t.Fatal("revoked source request reached provider or read source bytes")
 	}
 
 	policyB := func(id string) any { return map[string]any{"input": "synthetic local-only test", "model_id": id} }
