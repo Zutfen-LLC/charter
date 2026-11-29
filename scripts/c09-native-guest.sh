@@ -7,6 +7,13 @@ cd "$P"
 [[ $(find /sys/class/net -mindepth 1 -maxdepth 1 -printf '%f\n' | sort | tr '\n' ' ') == 'lo ' ]]
 [[ $(wc -l </proc/net/route) == 1 ]]
 [[ $(sha256sum weed | cut -d' ' -f1) == b0e48a0d0bd26d206cc4e96b3edcfebded8086b47d77f619b9a676f4f51abd36 ]]
+# Every staged input is verified against the manifest hashed by the driver at
+# staging time before anything from the payload is executed, and the candidate
+# identity the driver passes is checked against the manifest-covered source
+# record rather than trusted on its own.
+sha256sum --quiet -c MANIFEST.sha256
+source "$P/source.txt"
+[[ ${C09_REPO_HEAD:?} == "$repo_head" && "$payload_source" == "git-archive:$repo_head" ]] || { echo 'candidate identity mismatch' >&2; exit 1; }
 ./weed version
 export C04_STORAGE=seaweed C04_BUCKET_DEFAULT_ONLY=1 C04_PRIVATE="$PRIVATE" C04_SERVING_FILES=/run/charter-c09-serving
 mkdir -m 0711 "$C04_SERVING_FILES"; mkdir -m 0700 "$PRIVATE/data"
@@ -27,6 +34,20 @@ PY
 pid=$!
 trap 'kill -TERM "$pid" 2>/dev/null || true; wait "$pid" || true; chown -R "$(stat -c %u:%g "$E")" "$E/run"' EXIT
 export CHARTER_DRILL_STORAGE_PID=$pid
+# Bind the exact executables this guest runs (hashes of the verified payload)
+# to the candidate identity into the evidence root before any lane starts.
+python3 - "$E/run" <<'PY'
+import hashlib,json,os,pathlib,sys
+out=pathlib.Path(sys.argv[1]); out.mkdir(parents=True,exist_ok=True)
+P=pathlib.Path('/mnt/rgw-payload')
+def sha(n): return hashlib.sha256((P/n).read_bytes()).hexdigest()
+binding={'repo_head':os.environ['C09_REPO_HEAD'],'payload_source':'git-archive:'+os.environ['C09_REPO_HEAD'],
+ 'manifest_sha256':sha('MANIFEST.sha256'),'weed_sha256':sha('weed'),'charter_sha256':sha('charter'),
+ 'c09_pilot_test_sha256':sha('c09-pilot.test') if (P/'c09-pilot.test').exists() else None,
+ 'native_probe_sha256':sha('native-probe.py'),'lab_qualification_sha256':sha('lab-qualification.py'),'guest_script_sha256':sha('run.sh')}
+(out/'binary-binding.json').write_text(json.dumps(binding,indent=1,sort_keys=True)+'\n')
+print('binary binding', json.dumps(binding,sort_keys=True))
+PY
 ready=0
 for ((i=0;i<45;i++)); do
  code=$(curl --noproxy '*' -sS --max-time 1 -o /dev/null -w '%{http_code}' http://127.0.0.1:7481/ 2>/dev/null || true)
@@ -49,6 +70,19 @@ fi
 if [[ $C09_MODE == disposal ]]; then
   export CHARTER_DRILL_OUTPUT="$E/run/c09-$C04_RUN"
   ./c09-pilot.test -test.v -test.run '^TestC09NativeDisposalDrill$' -test.timeout 10m
+  exit 0
+fi
+if [[ $C09_MODE == lane:* ]]; then
+  # Development iteration on one lane. The lane's receipts land in the same
+  # fixture layout, but nothing here is a C09 qualification claim.
+  export CHARTER_DRILL_OUTPUT="$E/run/c09-$C04_RUN"
+  case "${C09_MODE#lane:}" in
+    workflow) ./c09-pilot.test -test.v -test.run '^TestC09IntegratedGovernancePilot$' -test.timeout 30m;;
+    fault) ./c09-pilot.test -test.v -test.run '^TestC09NativeGovernanceFaultDrill$' -test.timeout 20m;;
+    race) ./c09-pilot.test -test.v -test.run '^TestC09NativeConcurrencyDrill$' -test.timeout 30m;;
+    disposal) ./c09-pilot.test -test.v -test.run '^TestC09NativeDisposalDrill$' -test.timeout 10m;;
+    history) ./c09-pilot.test -test.v -test.run '^TestC08NativeHistoryDrill$' -test.timeout 5m;;
+  esac
   exit 0
 fi
 export CHARTER_DRILL_OUTPUT="$E/run/c09-$C04_RUN"
