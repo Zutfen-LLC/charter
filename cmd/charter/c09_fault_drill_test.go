@@ -1046,7 +1046,10 @@ CREATE TRIGGER c09_reservation_fault BEFORE INSERT ON evidence_budget_reservatio
 		placeRefused := heldPlaceErr != nil && rowErr == nil && faultedState == string(records.HoldFailed) && len(faultedReport) > 0 && auditErr == nil && auditRows > 0
 		turn := turnOf("P07")
 		evs := chain(turn)
-		ok := runErr != nil && errors.Is(runErr, evidence.ErrFailClosed) && len(res.Output) == 0 && calls.Load() <= 1 && placeRefused && len(evs) > 0 && !has(evs, "response_released") && lastOf(evs) == evidence.TypeTurnInterrupted && reasonOf(evs) == "hold_protection_failed"
+		// Protection of the admission itself fails, so the turn fails closed
+		// before any policy work, disclosure intent or provider call.
+		ok := runErr != nil && errors.Is(runErr, evidence.ErrFailClosed) && strings.Contains(runErr.Error(), "hold protection") && len(res.Output) == 0 && calls.Load() == 0 && placeRefused && len(evs) > 0 &&
+			!has(evs, "disclosure_intent") && !has(evs, "provider_accepted") && !has(evs, "response_released") && lastOf(evs) != evidence.TypeTurnCompleted
 		if ok {
 			// Recovery: with protection writable again, a new capture is
 			// admitted and its exact versions are natively protected.
@@ -1067,7 +1070,7 @@ CREATE TRIGGER c09_reservation_fault BEFORE INSERT ON evidence_budget_reservatio
 				}
 			}
 			if runErr2 == nil && len(res2.Output) > 0 && protected {
-				return "PASS", map[string]any{"faulted_capture": "failed closed: hold_protection_failed, output withheld", "faulted_capture_events": types(evs), "faulted_provider_calls": calls.Load(), "faulted_hold_placement": "refused/not effective", "recovery": "new capture admitted with native protection ON on every exact version"}
+				return "PASS", map[string]any{"faulted_capture": "failed closed at admission hold protection; no intent, no provider call, output withheld", "faulted_capture_error": fmt.Sprint(runErr), "faulted_capture_events": types(evs), "faulted_provider_calls": calls.Load(), "faulted_hold_placement": "refused/not effective", "recovery": "new capture admitted with native protection ON on every exact version"}
 			}
 			return "FAIL", map[string]any{"recovery_error": fmt.Sprint(runErr2), "protected": protected}
 		}
