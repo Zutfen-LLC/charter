@@ -533,9 +533,13 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		}}
 		var calls atomic.Int32
 		// An effective hold first (protection writes succeed).
-		hold, holdErr := rsFault.Place(ctx, officer, records.Scope{MatterID: matter, CustodianIDs: []string{custodian.UserID}}, "synthetic P07 hold", "c09-p07-hold")
-		if holdErr != nil || hold.State != records.HoldEffective {
-			return "FAIL", map[string]any{"setup_hold": fmt.Sprint(holdErr), "state": hold.State}
+		h, holdErr := rsFault.Place(ctx, officer, records.Scope{MatterID: matter, CustodianIDs: []string{custodian.UserID}}, "synthetic P07 hold", "c09-p07-hold")
+		if holdErr != nil || h == nil || h.State != records.HoldEffective {
+			state := "<nil>"
+			if h != nil {
+				state = h.State
+			}
+			return "FAIL", map[string]any{"setup_hold": fmt.Sprint(holdErr), "state": state}
 		}
 		// Now protection writes fail: a capture under the hold must fail
 		// closed rather than dispatch unprotected evidence.
@@ -550,7 +554,7 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		var faultedReport []byte
 		rowErr := owner.QueryRow(ctx, `SELECT state, report FROM holds WHERE idempotency_key=$1`, "c09-p07-hold-faulted").Scan(&faultedState, &faultedReport)
 		var auditRows int
-		auditErr := owner.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE action='hold.change' AND detail->>'hold_id'=(SELECT id::text FROM holds WHERE idempotency_key=$1)`, "c09-p07-hold-faulted").Scan(&auditRows)
+		auditErr := owner.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE action='hold.establishment_failed' AND detail->>'hold_id'=(SELECT id::text FROM holds WHERE idempotency_key=$1)`, "c09-p07-hold-faulted").Scan(&auditRows)
 		placeRefused := heldPlaceErr != nil && rowErr == nil && faultedState == string(records.HoldFailed) && len(faultedReport) > 0 && auditErr == nil && auditRows > 0
 		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 0 && placeRefused
 		if ok {
@@ -610,18 +614,32 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		}, func(context.Context) error { return nil })
 		_, captureReadErr := retained.Load(ctx, tenant, q.IdempotencyKey)
 		faultedPlace, placeErr := rs.Place(ctx, officer, records.Scope{MatterID: matter}, "synthetic P08 hold during outage", "c09-p08-hold-faulted")
+		faultedPlaceState := "<nil>"
+		if faultedPlace != nil {
+			faultedPlaceState = faultedPlace.State
+		}
+		var faultedRowState string
+		faultedRowErr := owner.QueryRow(ctx, `SELECT state FROM holds WHERE idempotency_key=$1`, "c09-p08-hold-faulted").Scan(&faultedRowState)
 		released, releaseErr := rs.Release(ctx, officer, h.ID, "synthetic P08 release during outage")
+		releasedState := "<nil>"
+		if released != nil {
+			releasedState = released.State
+		}
 		persisted, persistedErr := rs.Store.GetHold(ctx, officer, h.ID)
+		persistedState := "<nil>"
+		if persisted != nil {
+			persistedState = persisted.State
+		}
 		var turnRows int
 		pgErr := owner.QueryRow(ctx, `SELECT count(*) FROM evidence_turns WHERE tenant_id=$1 AND idempotency_key=$2`, tenant, q.IdempotencyKey).Scan(&turnRows)
 		transport.outage = false
 		recovery, recoveryErr := transport.Versions(ctx, "synthetic-prefix")
 		recoveryOK := recoveryErr == nil && recovery != nil
-		ok := allOpsFailed && runErr != nil && len(res.Output) == 0 && calls.Load() == 0 && captureReadErr != nil && placeErr != nil && faultedPlace.State != records.HoldEffective && releaseErr == nil && released.State == records.HoldReleased && persistedErr == nil && persisted.State == records.HoldReleased && pgErr == nil && turnRows == 0 && recoveryOK
+		ok := allOpsFailed && runErr != nil && len(res.Output) == 0 && calls.Load() == 0 && captureReadErr != nil && placeErr != nil && faultedPlaceState != string(records.HoldEffective) && faultedRowErr == nil && faultedRowState == string(records.HoldFailed) && releaseErr == nil && releasedState == records.HoldReleased && persistedErr == nil && persistedState == records.HoldReleased && pgErr == nil && turnRows == 0 && recoveryOK
 		if ok {
-			return "PASS", map[string]any{"native_operations_failed": 8, "capture_error": fmt.Sprint(runErr), "capture_provider_calls": calls.Load(), "capture_readback_error": fmt.Sprint(captureReadErr), "faulted_hold_error": fmt.Sprint(placeErr), "faulted_hold_state": faultedPlace.State, "release_state": persisted.State, "postgres_turn_rows": turnRows, "backend_recovered": recoveryOK, "native_read_error": fmt.Sprint(readErr), "native_head_error": fmt.Sprint(headErr)}
+			return "PASS", map[string]any{"native_operations_failed": 8, "capture_error": fmt.Sprint(runErr), "capture_provider_calls": calls.Load(), "capture_readback_error": fmt.Sprint(captureReadErr), "faulted_hold_error": fmt.Sprint(placeErr), "faulted_hold_state": faultedRowState, "release_state": persistedState, "postgres_turn_rows": turnRows, "backend_recovered": recoveryOK, "native_read_error": fmt.Sprint(readErr), "native_head_error": fmt.Sprint(headErr)}
 		}
-		return "FAIL", map[string]any{"native_operations_failed": allOpsFailed, "capture_error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "capture_readback_error": fmt.Sprint(captureReadErr), "place_error": fmt.Sprint(placeErr), "place_state": faultedPlace.State, "release_error": fmt.Sprint(releaseErr), "release_state": released.State, "persisted_error": fmt.Sprint(persistedErr), "turn_rows": turnRows, "pg_error": fmt.Sprint(pgErr), "recovery_error": fmt.Sprint(recoveryErr)}
+		return "FAIL", map[string]any{"native_operations_failed": allOpsFailed, "capture_error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "capture_readback_error": fmt.Sprint(captureReadErr), "place_error": fmt.Sprint(placeErr), "place_state": faultedRowState, "faulted_place_row_error": fmt.Sprint(faultedRowErr), "release_error": fmt.Sprint(releaseErr), "release_state": releasedState, "persisted_error": fmt.Sprint(persistedErr), "turn_rows": turnRows, "pg_error": fmt.Sprint(pgErr), "recovery_error": fmt.Sprint(recoveryErr)}
 	})
 
 	expected := map[string]map[string]string{
