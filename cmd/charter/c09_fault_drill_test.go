@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,8 +22,9 @@ import (
 	"github.com/Zutfen-LLC/charter/internal/evidence"
 	"github.com/Zutfen-LLC/charter/internal/evidence/s3transport"
 	"github.com/Zutfen-LLC/charter/internal/records"
+	"github.com/Zutfen-LLC/charter/internal/routing"
+	"github.com/Zutfen-LLC/charter/internal/sharepoint"
 	"github.com/Zutfen-LLC/charter/internal/store"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -158,9 +161,40 @@ type c09FaultReceipt struct {
 // of the frozen C09 matrix at production boundaries over disposable
 // PostgreSQL and the pinned retained storage stack. Every fault targets a
 // named seam; the durable event chain, the provider call count and native
-// readbacks adjudicate each row.
+// readbacks adjudicate each row.// c09LedgerFault wraps the production budget ledger. Every write still goes
+// to PostgreSQL through evidence.PG; the only seam is dropping the
+// acknowledgment of one committed reservation, which is exactly the "failed
+// write may have committed" case the governed plan must survive.
+type c09LedgerFault struct {
+	routing.Budget
+	mu        sync.Mutex
+	dropNext  bool
+	committed string
+}
+
+func (b *c09LedgerFault) dropNextReserveAck() {
+	b.mu.Lock()
+	b.dropNext = true
+	b.mu.Unlock()
+}
+
+func (b *c09LedgerFault) Reserve(ctx context.Context, r evidence.BudgetReservation) (evidence.BudgetReceipt, error) {
+	rc, err := b.Budget.Reserve(ctx, r)
+	b.mu.Lock()
+	drop := b.dropNext
+	b.dropNext = false
+	if drop && err == nil {
+		b.committed = rc.ID
+	}
+	b.mu.Unlock()
+	if drop && err == nil {
+		return evidence.BudgetReceipt{}, errors.New("c09: reservation acknowledgment lost after the commit")
+	}
+	return rc, err
+}
+
 func TestC09NativeGovernanceFaultDrill(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 	defer cancel()
 	must := func(err error) {
 		t.Helper()
@@ -174,6 +208,9 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 	}
 	if err := validateSyntheticDatabases(c); err != nil {
 		t.Fatal(err)
+	}
+	if c.BudgetDatabaseURL == "" {
+		t.Fatal("CHARTER_BUDGET_DATABASE_URL not set: the governed fault drill requires the production budget ledger")
 	}
 	ownerDSN := os.Getenv("CHARTER_DRILL_OWNER_DSN")
 	if _, err := labDSN(ownerDSN); err != nil {
@@ -207,9 +244,19 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 	ws, err := pgxpool.New(ctx, c.DatabaseURL)
 	must(err)
 	defer ws.Close()
+	budget, err := pgxpool.New(ctx, c.BudgetDatabaseURL)
+	must(err)
+	defer budget.Close()
 	started := time.Now()
 	transport := &c09FaultNativeStore{Client: nativeClient}
-	retained, err := evidence.NewRetentionBackend(evidence.RetentionOptions{Store: transport, Deployment: c.RetentionS3.Deployment + "-c09-faults", Bucket: c.RetentionS3.Bucket, TrustedCommitKey: key.Public().(ed25519.PublicKey), Signer: key, MinimumRetention: started.Add(5 * time.Second), RetainFor: time.Minute, Fence: fence})
+	deployment := c.RetentionS3.Deployment + "-c09-faults"
+	retained, err := evidence.NewRetentionBackend(evidence.RetentionOptions{Store: transport, Deployment: deployment, Bucket: c.RetentionS3.Bucket, TrustedCommitKey: key.Public().(ed25519.PublicKey), Signer: key, MinimumRetention: started.Add(5 * time.Second), RetainFor: time.Minute, Fence: fence})
+	must(err)
+	// reader is a second instance of the production backend bound straight to
+	// the client, never to the fault-injecting transport or the recorder's
+	// backend object: every durable readback below is independent of the
+	// component under fault.
+	reader, err := evidence.NewRetentionBackend(evidence.RetentionOptions{Store: nativeClient, Deployment: deployment, Bucket: c.RetentionS3.Bucket, TrustedCommitKey: key.Public().(ed25519.PublicKey), Signer: key, MinimumRetention: started.Add(5 * time.Second), RetainFor: time.Minute, Fence: fence})
 	must(err)
 	base := &c09FaultBackend{RetentionBackend: retained}
 	auth := store.Store{DB: owner}
@@ -230,36 +277,223 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 	must(err)
 	var matter string
 	must(owner.QueryRow(ctx, `SELECT matter_id::text FROM projects WHERE id=$1`, project).Scan(&matter))
+	// Production composition: the governed plan reads the budget policy,
+	// reserves, arms and settles through the charter_budget credential's
+	// ledger; the policy itself is owner-side only.
+	ledger := evidence.PG{DB: budget}
+	must((evidence.PG{DB: owner}).SetPolicy(ctx, evidence.BudgetPolicy{TenantID: tenant, ProjectID: project, AllowedModels: []string{"det-a"}, ProjectCap: 64 << 20, Enabled: true}))
+	ledgerFault := &c09LedgerFault{Budget: ledger}
 	fault := errors.New("c09 synthetic injected boundary failure")
+	var invokeMu sync.Mutex
+	var invokeOverride func(context.Context, []byte) (evidence.ModelOutcome, error)
+	var witnessMu sync.Mutex
+	var witnesses []routing.ProviderWitness
+	var providerCalls atomic.Int32
+	// routing.GovernanceWithWitness is the production governed plan: policy
+	// read, route resolution, reservation, arming, route re-check, the
+	// deterministic adapter and its provider witness. Only Invoke can be
+	// substituted, and only for the provider-failure rows, because the
+	// deterministic adapters of the retained synthetic profile cannot fail.
+	production := routing.GovernanceWithWitness(routing.DefaultConfig(), ledgerFault, true, func() { providerCalls.Add(1) }, func(w routing.ProviderWitness) {
+		witnessMu.Lock()
+		defer witnessMu.Unlock()
+		witnesses = append(witnesses, w)
+	})
+	governance := func(gctx context.Context, r evidence.Request) (evidence.GovernedPlan, error) {
+		plan, err := production(gctx, r)
+		if err != nil {
+			return plan, err
+		}
+		invokeMu.Lock()
+		override := invokeOverride
+		invokeMu.Unlock()
+		if override != nil {
+			plan.Invoke = override
+		}
+		return plan, nil
+	}
 	clearFaults := func() {
 		base.failAdmit, base.failAppend, base.failObject = nil, nil, nil
 		transport.failRead, transport.failCreate, transport.failHold = nil, nil, nil
 		transport.outage = false
+		invokeMu.Lock()
+		invokeOverride = nil
+		invokeMu.Unlock()
 	}
-	receipts := make([]c09FaultReceipt, 0, 14)
-	appendReceipt := func(id, op string, expected map[string]string, status string, actual any) {
-		receipts = append(receipts, c09FaultReceipt{ID: id, Status: status, Operation: op, Expected: expected, Actual: actual, EvidencePaths: []string{"c09-faults.json", "guest drill log"}})
+	var idsMu sync.Mutex
+	turnIDs := map[string][]string{}
+	recorderWith := func(governed bool, key string) *evidence.Recorder {
+		r := &evidence.Recorder{Backend: base, Fence: fence, Logf: t.Logf, NewID: func() string {
+			id := evidence.NewUUID()
+			idsMu.Lock()
+			turnIDs[key] = append(turnIDs[key], id)
+			idsMu.Unlock()
+			return id
+		}}
+		if governed {
+			r.Governance = governance
+			r.Accounting = ledger.ReconcileBudget
+			return r
+		}
+		r.Policy = func(context.Context, evidence.Request) (evidence.Decision, error) {
+			return evidence.Decision{Allow: true, PolicyVersion: "c09-fault", Destination: evidence.Destination{Provider: "synthetic", EndpointID: "fault", ModelID: "det-a"}}, nil
+		}
+		return r
+	}
+	// newRecorder is the production-shaped governed recorder.
+	newRecorder := func(key string) *evidence.Recorder { return recorderWith(true, key) }
+	// newPolicyRecorder is the ungoverned recorder used only by the P rows.
+	newPolicyRecorder := func() *evidence.Recorder { return recorderWith(false, "policy") }
+	turnOf := func(key string) string {
+		idsMu.Lock()
+		defer idsMu.Unlock()
+		ids := turnIDs[key]
+		if len(ids) == 0 {
+			return ""
+		}
+		return ids[len(ids)-1]
 	}
 	requestFor := func(id string) evidence.Request {
-		return evidence.Request{TenantID: tenant, ProjectID: project, MatterID: matter, CustodianID: custodian.UserID, IdempotencyKey: id, RequestID: id, Input: []byte("synthetic " + id)}
+		return evidence.Request{TenantID: tenant, ProjectID: project, MatterID: matter, CustodianID: custodian.UserID, IdempotencyKey: id, RequestID: id, ModelID: "det-a", Input: []byte("synthetic " + id)}
 	}
-	newRecorder := func() *evidence.Recorder {
-		return &evidence.Recorder{Backend: base, Fence: fence, Policy: func(context.Context, evidence.Request) (evidence.Decision, error) {
-			return evidence.Decision{Allow: true, PolicyVersion: "c09-fault", Destination: evidence.Destination{Provider: "synthetic", EndpointID: "fault", ModelID: "det-a"}}, nil
-		}}
+	// The serving entrypoint's gate is a fresh persisted-membership read
+	// (store.Store.IsMember) immediately before every release or delivery.
+	memberCheck := func(gctx context.Context) error {
+		if err := gctx.Err(); err != nil {
+			return err
+		}
+		member, err := auth.IsMember(gctx, custodian, project)
+		if err != nil {
+			return err
+		}
+		if !member {
+			return store.ErrForbidden
+		}
+		return nil
+	}
+	gate := func(before func(n int32)) func(context.Context) error {
+		var n atomic.Int32
+		return func(gctx context.Context) error {
+			if before != nil {
+				before(n.Add(1))
+			}
+			return memberCheck(gctx)
+		}
+	}
+	membershipRows := func() int {
+		var n int
+		must(owner.QueryRow(ctx, `SELECT count(*) FROM project_members WHERE project_id=$1 AND user_id=$2`, project, custodian.UserID).Scan(&n))
+		return n
+	}
+	witnessCount := func() int {
+		witnessMu.Lock()
+		defer witnessMu.Unlock()
+		return len(witnesses)
+	}
+	type budgetState struct {
+		Found    bool   `json:"found"`
+		Status   string `json:"status"`
+		Dispatch bool   `json:"dispatch_possible"`
+		Reserved int64  `json:"reserved"`
+		Actual   int64  `json:"actual"`
+		Unknown  bool   `json:"unknown"`
+	}
+	// readBudget is the ledger's own read path (Summary, through the budget
+	// credential) plus the owner's row read for the exact reservation.
+	readBudget := func(turn string) budgetState {
+		var s budgetState
+		if turn == "" {
+			return s
+		}
+		err := owner.QueryRow(ctx, `SELECT status,dispatch_possible,reserved_amount,COALESCE(actual_amount,-1),unknown FROM evidence_budget_reservations WHERE turn_id=$1::uuid`, turn).Scan(&s.Status, &s.Dispatch, &s.Reserved, &s.Actual, &s.Unknown)
+		if err == nil {
+			s.Found = true
+		}
+		return s
+	}
+	budgetSummary := func() map[string]int64 {
+		out := map[string]int64{}
+		s, err := ledger.Summary(ctx, tenant, project)
+		if err != nil {
+			out["error"] = -1
+			return out
+		}
+		out["outstanding"], out["settled"], out["unknown"] = s.Outstanding, s.Settled, s.Unknown
+		return out
+	}
+	chain := func(turn string) []evidence.Event {
+		evs, err := reader.Load(ctx, tenant, turn)
+		if err != nil {
+			return nil
+		}
+		return evs
+	}
+	typ := func(ev evidence.Event) string { t, _ := ev["type"].(string); return t }
+	lastOf := func(evs []evidence.Event) string {
+		if len(evs) == 0 {
+			return ""
+		}
+		return typ(evs[len(evs)-1])
+	}
+	has := func(evs []evidence.Event, t string) bool {
+		for _, ev := range evs {
+			if typ(ev) == t {
+				return true
+			}
+		}
+		return false
+	}
+	payloadOf := func(evs []evidence.Event, t string) map[string]any {
+		for i := len(evs) - 1; i >= 0; i-- {
+			if typ(evs[i]) == t {
+				p, _ := evs[i]["payload"].(map[string]any)
+				return p
+			}
+		}
+		return map[string]any{}
+	}
+	reasonOf := func(evs []evidence.Event) string {
+		r, _ := payloadOf(evs, evidence.TypeTurnInterrupted)["reason"].(string)
+		return r
+	}
+	settlement := func(evs []evidence.Event) map[string]any { return payloadOf(evs, "usage_settled") }
+	objectShas := func(ev evidence.Event) []string {
+		out := []string{}
+		refs, _ := ev["payload"].(map[string]any)["objects"].([]any)
+		for _, r := range refs {
+			if m, ok := r.(map[string]any); ok {
+				if s, ok := m["sha256"].(string); ok {
+					out = append(out, s)
+				}
+			}
+		}
+		return out
+	}
+	// nativeTurnKeys counts exact object versions under the turn's event
+	// namespaces through the drill's own client: a physical readback that
+	// does not depend on any backend interpreting the layout.
+	nativeTurnKeys := func(turn string) int {
+		n := 0
+		for _, p := range []string{"/events/" + turn + "/", "/data/events/" + turn + "/"} {
+			refs, err := nativeClient.Versions(ctx, "charter/v1/"+deployment+"/"+tenant+p)
+			if err != nil {
+				return -1
+			}
+			n += len(refs)
+		}
+		return n
+	}
+	replayTurn := func(r *evidence.Recorder, q evidence.Request) (evidence.Result, error) {
+		return r.Process(ctx, q, nil, gate(nil))
 	}
 	interruptedOf := func(err error) *evidence.InterruptedError {
 		var interrupted *evidence.InterruptedError
 		errors.As(err, &interrupted)
 		return interrupted
 	}
-	// replayTurn re-submits the exact request under the same idempotency key
-	// and reports whether a second provider call happened.
-	replayTurn := func(r *evidence.Recorder, q evidence.Request, calls *atomic.Int32) (evidence.Result, error) {
-		return r.Process(ctx, q, func(context.Context, []byte) (evidence.ModelOutcome, error) {
-			calls.Add(1)
-			return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("unexpected re-dispatch")}, nil
-		}, func(context.Context) error { return nil })
+	receipts := make([]c09FaultReceipt, 0, 14)
+	appendReceipt := func(id, op string, expected map[string]string, status string, actual any) {
+		receipts = append(receipts, c09FaultReceipt{ID: id, Status: status, Operation: op, Expected: expected, Actual: actual, EvidencePaths: []string{"c09-faults.json", "guest drill log"}})
 	}
 
 	type scenario struct {
@@ -269,311 +503,417 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 	scenarios := []scenario{}
 	sc := func(id string, run func() (string, any)) { scenarios = append(scenarios, scenario{id: id, run: run}) }
 
-	// G01: revocation before dispatch. The delegated authorization gate runs
-	// immediately before the single outbound call; refusing it there proves
-	// no provider-visible action occurs after revocation.
+	// G01: revocation before dispatch. Membership is removed through the
+	// store at the first delegated authorization, which the governed path
+	// runs after the reservation is armed and immediately before the single
+	// outbound call.
 	sc("G01", func() (string, any) {
 		clearFaults()
-		var calls atomic.Int32
-		q := requestFor("G01")
-		r := newRecorder()
 		must(auth.SeedMember(ctx, tenant, project, custodian.UserID))
-		var gateCalls atomic.Int32
-		gate := func(gctx context.Context) error {
-			if gateCalls.Add(1) == 1 {
-				if err := auth.RemoveMember(gctx, admin, project, custodian.UserID); err != nil {
-					return err
-				}
+		q := requestFor("G01")
+		r := newRecorder(q.IdempotencyKey)
+		var revokeErr error
+		res, runErr := r.Process(ctx, q, nil, gate(func(n int32) {
+			if n == 1 {
+				revokeErr = auth.RemoveMember(ctx, admin, project, custodian.UserID)
 			}
-			member, err := auth.IsMember(gctx, custodian, project)
-			if err != nil {
-				return err
-			}
-			if !member {
-				return store.ErrForbidden
-			}
-			return nil
-		}
-		res, runErr := r.Process(ctx, q, func(context.Context, []byte) (evidence.ModelOutcome, error) {
-			calls.Add(1)
-			return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("must not exist")}, nil
-		}, gate)
-		var membershipRows, turnRows int
-		membershipErr := owner.QueryRow(ctx, `SELECT count(*) FROM project_members WHERE project_id=$1 AND user_id=$2`, project, custodian.UserID).Scan(&membershipRows)
-		turnErr := evPool.QueryRow(ctx, `SELECT count(*) FROM evidence_turns WHERE tenant_id=$1 AND project_id=$2 AND custodian_id=$3 AND idempotency_key=$4`, tenant, project, custodian.UserID, q.IdempotencyKey).Scan(&turnRows)
-		var turnID string
-		var turnLookupErr error
-		if turnRows == 1 {
-			turnLookupErr = evPool.QueryRow(ctx, `SELECT turn_id::text FROM evidence_turns WHERE tenant_id=$1 AND project_id=$2 AND custodian_id=$3 AND idempotency_key=$4`, tenant, project, custodian.UserID, q.IdempotencyKey).Scan(&turnID)
-		} else {
-			turnLookupErr = evidence.ErrNotFound
-		}
-		var chainErr error
-		if turnID != "" {
-			_, chainErr = retained.Load(ctx, tenant, turnID)
-		} else {
-			chainErr = evidence.ErrNotFound
-		}
-		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 0 && errors.Is(runErr, store.ErrForbidden) && membershipErr == nil && membershipRows == 0 && turnErr == nil && turnRows == 0 && errors.Is(chainErr, evidence.ErrNotFound)
+		}))
+		turn := turnOf(q.IdempotencyKey)
+		evs := chain(turn)
+		bs := readBudget(turn)
+		nw := witnessCount()
+		members := membershipRows()
+		set := settlement(evs)
+		ok := revokeErr == nil && errors.Is(runErr, store.ErrForbidden) && len(res.Output) == 0 && nw == 0 && members == 0 && turn != "" &&
+			lastOf(evs) == evidence.TypeTurnInterrupted && reasonOf(evs) == "dispatch_denied" && evidence.DeriveDisclosure(evs) != evidence.DisclosureDisclosed &&
+			has(evs, "disclosure_intent") && !has(evs, "provider_accepted") && !has(evs, "response_released") && !has(evs, "output_recorded") &&
+			set["confirmed_no_dispatch"] == "dispatch_denied" && bs.Found && bs.Dispatch && bs.Status == "settled" && bs.Actual == 0 && !bs.Unknown
+		actual := map[string]any{"error": fmt.Sprint(runErr), "revoke_err": fmt.Sprint(revokeErr), "turn_id": turn, "provider_witnesses": nw, "provider_calls": providerCalls.Load(), "output_bytes": len(res.Output), "membership_rows": members,
+			"terminal": lastOf(evs), "reason": reasonOf(evs), "derived_disclosure": evidence.DeriveDisclosure(evs), "events": types(evs), "usage_settled": set, "budget": bs, "budget_summary": budgetSummary(),
+			"boundary": "persisted project membership removed at the final delegated authorization before the single outbound call"}
 		if ok {
-			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "boundary": "persisted project membership revoked/read at dispatch gate", "revoked_membership_rows": membershipRows, "evidence_turn_rows": turnRows, "turn_lookup": turnLookupErr.Error(), "load": chainErr.Error(), "disclosure": "none"}
+			return "PASS", actual
 		}
-		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_bytes": len(res.Output), "membership_rows": membershipRows, "membership_err": fmt.Sprint(membershipErr), "chain_err": fmt.Sprint(chainErr), "turn_rows": turnRows, "turn_id": turnID, "turn_lookup_err": fmt.Sprint(turnLookupErr), "turn_err": fmt.Sprint(turnErr)}
+		return "FAIL", actual
 	})
-	// G02: revocation before response release. The release gate runs after
-	// the output is durably captured but before release authorization.
+	// G02: revocation before response release. The provider is invoked once
+	// and the output is captured and acknowledged; membership is removed at
+	// the release gate, so nothing is released and the capture is preserved.
 	sc("G02", func() (string, any) {
 		clearFaults()
-		var calls atomic.Int32
-		q := requestFor("G02")
-		r := newRecorder()
 		must(auth.SeedMember(ctx, tenant, project, custodian.UserID))
-		var gateCalls atomic.Int32
-		gate := func(gctx context.Context) error {
-			if gateCalls.Add(1) == 2 {
-				if err := auth.RemoveMember(gctx, admin, project, custodian.UserID); err != nil {
-					return err
-				}
+		q := requestFor("G02")
+		r := newRecorder(q.IdempotencyKey)
+		var revokeErr error
+		res, runErr := r.Process(ctx, q, nil, gate(func(n int32) {
+			if n == 2 {
+				revokeErr = auth.RemoveMember(ctx, admin, project, custodian.UserID)
 			}
-			member, err := auth.IsMember(gctx, custodian, project)
-			if err != nil {
-				return err
-			}
-			if !member {
-				return store.ErrForbidden
-			}
-			return nil
-		}
-		res, runErr := r.Process(ctx, q, func(context.Context, []byte) (evidence.ModelOutcome, error) {
-			calls.Add(1)
-			return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("synthetic withheld G02")}, nil
-		}, gate)
-		_, replayErr := replayTurn(r, q, &calls)
+		}))
+		turn := turnOf(q.IdempotencyKey)
+		nw := witnessCount()
+		replayRes, replayErr := replayTurn(r, q)
 		interrupted := interruptedOf(replayErr)
-		turnID := ""
-		var turnLookupErr error
-		if interrupted != nil {
-			turnID = interrupted.TurnID
-		} else {
-			turnLookupErr = evidence.ErrNotFound
-		}
-		var events []evidence.Event
-		var chainErr error
-		var refs []evidence.VersionRef
-		var refsErr error
-		var objects map[string][]byte
-		var objectsErr error
-		if turnLookupErr == nil {
-			events, chainErr = retained.Load(ctx, tenant, turnID)
-			refs, refsErr = retained.TurnVersionRefs(ctx, tenant, turnID)
-			if chainErr == nil {
-				objects, objectsErr = retained.LoadRetainedObjects(ctx, tenant, turnID, events)
+		nwAfter := witnessCount()
+		evs := chain(turn)
+		objs, objsErr := reader.LoadRetainedObjects(ctx, tenant, turn, evs)
+		refs, refsErr := reader.TurnVersionRefs(ctx, tenant, turn)
+		captured, verified := false, false
+		for _, ev := range evs {
+			if typ(ev) != "output_recorded" {
+				continue
 			}
-		} else {
-			chainErr, refsErr, objectsErr = evidence.ErrNotFound, evidence.ErrNotFound, evidence.ErrNotFound
-		}
-		var membershipRows int
-		membershipErr := owner.QueryRow(ctx, `SELECT count(*) FROM project_members WHERE project_id=$1 AND user_id=$2`, project, custodian.UserID).Scan(&membershipRows)
-		captured := false
-		terminal := ""
-		if len(events) > 0 {
-			terminal, _ = events[len(events)-1]["type"].(string)
-		}
-		objectsMatch := false
-		for _, ev := range events {
-			if typ, _ := ev["type"].(string); typ == "output_recorded" {
-				captured = true
-				for h, b := range objects {
-					if evidence.SHA256(b) == h && string(b) == "synthetic withheld G02" {
-						objectsMatch = true
-					}
+			captured = true
+			for _, sha := range objectShas(ev) {
+				if b, ok := objs[sha]; ok && evidence.SHA256(b) == sha && len(b) > 0 {
+					verified = true
 				}
 			}
 		}
-		clientWithheld := len(res.Output) == 0 && interrupted != nil && (interrupted.Reason == "release_denied" || interrupted.Reason == "turn_interrupted")
-		ok := errors.Is(runErr, store.ErrForbidden) && clientWithheld && calls.Load() == 1 && interrupted != nil && errors.Is(replayErr, store.ErrForbidden) && turnLookupErr == nil && chainErr == nil && captured && objectsErr == nil && objectsMatch && refsErr == nil && len(refs) > 0 && membershipErr == nil && membershipRows == 0 && (terminal == "release_denied" || terminal == evidence.TypeTurnInterrupted)
+		bs := readBudget(turn)
+		set := settlement(evs)
+		units, _ := set["units"].(float64)
+		members := membershipRows()
+		ok := revokeErr == nil && errors.Is(runErr, store.ErrForbidden) && len(res.Output) == 0 && nw == 1 && nwAfter == 1 && interrupted != nil && interrupted.Reason == "release_denied" &&
+			interrupted.Disclosure == evidence.DisclosureDisclosed && len(replayRes.Output) == 0 && captured && verified && objsErr == nil && refsErr == nil && len(refs) > 0 && members == 0 &&
+			lastOf(evs) == evidence.TypeTurnInterrupted && has(evs, "provider_accepted") && has(evs, "output_recorded") && !has(evs, "response_released") && set["basis"] == "provider_reported" &&
+			bs.Found && bs.Status == "settled" && !bs.Unknown && bs.Actual > 0 && bs.Actual == int64(units)
+		actual := map[string]any{"error": fmt.Sprint(runErr), "turn_id": turn, "provider_witnesses": nw, "provider_witnesses_after_replay": nwAfter, "output_bytes": len(res.Output), "replay_error": fmt.Sprint(replayErr), "replay_output_bytes": len(replayRes.Output),
+			"replay_reason": interruptedReason(interrupted), "captured": captured, "capture_verified_by_digest": verified, "native_version_refs": len(refs), "membership_rows": members, "terminal": lastOf(evs), "reason": reasonOf(evs),
+			"derived_disclosure": evidence.DeriveDisclosure(evs), "events": types(evs), "usage_settled": set, "budget": bs, "budget_summary": budgetSummary(),
+			"boundary": "persisted project membership removed at the release gate after the acknowledged capture"}
 		if ok {
-			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_withheld": true, "captured_record": captured, "captured_bytes_sha256_match": objectsMatch, "native_version_refs": len(refs), "membership_rows": membershipRows, "terminal_event": terminal, "released_event": false}
+			return "PASS", actual
 		}
-		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_bytes": len(res.Output), "replay_err": fmt.Sprint(replayErr), "turn_id": turnID, "turn_lookup_err": fmt.Sprint(turnLookupErr), "chain_err": fmt.Sprint(chainErr), "captured": captured, "objects_err": fmt.Sprint(objectsErr), "objects_match": objectsMatch, "refs_err": fmt.Sprint(refsErr), "refs": len(refs), "membership_err": fmt.Sprint(membershipErr), "membership_rows": membershipRows, "terminal": terminal, "client_withheld": clientWithheld}
+		return "FAIL", actual
 	})
-	// G03: budget reservation write failure. The governed plan's Reserve
-	// seam fails without a denial: the turn fails closed and never uses the
-	// unconfirmed reservation to dispatch.
+	// G03: budget reservation write failure. Three real persistence
+	// outcomes: a committed write whose acknowledgment is lost, a write the
+	// database refuses (constraint class), and a privilege-class refusal.
 	sc("G03", func() (string, any) {
 		clearFaults()
-		var calls atomic.Int32
-		q := requestFor("G03")
-		r := newRecorder()
-		r.Policy = nil
-		r.Governance = func(context.Context, evidence.Request) (evidence.GovernedPlan, error) {
-			return evidence.GovernedPlan{Destination: evidence.Destination{Provider: "synthetic", EndpointID: "fault", ModelID: "det-a"}, PolicyVersion: "c09-fault", RegistryModel: "det-a", Build: func(evidence.Request) ([]byte, error) { return []byte("synthetic governed request"), nil }, Reserve: func(context.Context, string, []byte) (int, error) { return 0, fault }, Arm: func(context.Context, string) error { return nil }, CheckRoute: func(context.Context) error { return nil }, Invoke: func(context.Context, []byte) (evidence.ModelOutcome, error) {
-				calls.Add(1)
-				return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("never")}, nil
-			}}, nil
+		must(auth.SeedMember(ctx, tenant, project, custodian.UserID))
+		results := map[string]any{}
+		pass := true
+		// (a) committed reservation, lost acknowledgment: the turn fails
+		// closed as unconfirmed and reconciliation releases the unarmed row.
+		ledgerFault.dropNextReserveAck()
+		q := requestFor("G03-lost-ack")
+		r := newRecorder(q.IdempotencyKey)
+		nw0 := witnessCount()
+		res, runErr := r.Process(ctx, q, nil, gate(nil))
+		ledgerFault.mu.Lock()
+		committed := ledgerFault.committed
+		ledgerFault.mu.Unlock()
+		turn := turnOf(q.IdempotencyKey)
+		evs := chain(turn)
+		bs := readBudget(turn)
+		okA := errors.Is(runErr, evidence.ErrFailClosed) && len(res.Output) == 0 && witnessCount() == nw0 && committed != "" && bs.Found && bs.Status == "released" && !bs.Dispatch && bs.Actual == 0 &&
+			lastOf(evs) == evidence.TypeTurnInterrupted && reasonOf(evs) == "reservation_unconfirmed" && evidence.DeriveDisclosure(evs) == evidence.DisclosureNone && !has(evs, "usage_reserved")
+		results["lost_ack"] = map[string]any{"ok": okA, "error": fmt.Sprint(runErr), "turn_id": turn, "committed_reservation": committed != "", "budget": bs, "terminal": lastOf(evs), "reason": reasonOf(evs), "derived_disclosure": evidence.DeriveDisclosure(evs), "events": types(evs), "provider_witnesses": witnessCount() - nw0}
+		pass = pass && okA
+		// (b) the database refuses the reservation write itself: a trigger on
+		// the reservation table raises a constraint-class error for this
+		// idempotency key, so the reservation transaction rolls back.
+		_, e := owner.Exec(ctx, `CREATE OR REPLACE FUNCTION c09_reservation_fault() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.idempotency_key IN ('G03-db-refused','G03-privilege-refused') THEN RAISE EXCEPTION 'c09 injected reservation write failure' USING ERRCODE = CASE WHEN NEW.idempotency_key = 'G03-privilege-refused' THEN 'insufficient_privilege' ELSE 'unique_violation' END; END IF; RETURN NEW; END $$;
+CREATE TRIGGER c09_reservation_fault BEFORE INSERT ON evidence_budget_reservations FOR EACH ROW EXECUTE FUNCTION c09_reservation_fault();`)
+		must(e)
+		defer func() {
+			_, _ = owner.Exec(ctx, `DROP TRIGGER IF EXISTS c09_reservation_fault ON evidence_budget_reservations; DROP FUNCTION IF EXISTS c09_reservation_fault();`)
+		}()
+		for _, variant := range []struct{ key, want string }{{"G03-db-refused", "reservation_unconfirmed"}, {"G03-privilege-refused", "denied"}} {
+			q := requestFor(variant.key)
+			r := newRecorder(q.IdempotencyKey)
+			nw0 := witnessCount()
+			res, runErr := r.Process(ctx, q, nil, gate(nil))
+			replayRes, replayErr := replayTurn(r, q)
+			turn := turnOf(q.IdempotencyKey)
+			evs := chain(turn)
+			bs := readBudget(turn)
+			interrupted := interruptedOf(replayErr)
+			ok := len(res.Output) == 0 && len(replayRes.Output) == 0 && witnessCount() == nw0 && !bs.Found
+			if variant.want == "denied" {
+				ok = ok && errors.Is(runErr, evidence.ErrDenied) && errors.Is(replayErr, evidence.ErrDenied) && lastOf(evs) == evidence.TypeTurnCompleted && payloadOf(evs, "policy_decision")["reason"] == "policy_evaluation_failed"
+			} else {
+				ok = ok && errors.Is(runErr, evidence.ErrFailClosed) && interrupted != nil && interrupted.Reason == "reservation_unconfirmed" && lastOf(evs) == evidence.TypeTurnInterrupted && reasonOf(evs) == "reservation_unconfirmed"
+			}
+			ok = ok && evidence.DeriveDisclosure(evs) == evidence.DisclosureNone && !has(evs, "usage_reserved") && !has(evs, "disclosure_intent")
+			results[variant.key] = map[string]any{"ok": ok, "error": fmt.Sprint(runErr), "replay_error": fmt.Sprint(replayErr), "turn_id": turn, "reservation_rows": bs.Found, "terminal": lastOf(evs), "reason": reasonOf(evs), "derived_disclosure": evidence.DeriveDisclosure(evs), "events": types(evs), "provider_witnesses": witnessCount() - nw0}
+			pass = pass && ok
 		}
-		res, runErr := r.Process(ctx, q, func(context.Context, []byte) (evidence.ModelOutcome, error) {
-			calls.Add(1)
-			return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("never")}, nil
-		}, func(context.Context) error { return nil })
-		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 0 && errors.Is(runErr, evidence.ErrFailClosed)
-		if ok {
-			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "boundary": "governed Reserve seam (reservation_unconfirmed)"}
+		summary := budgetSummary()
+		results["budget_summary"] = summary
+		if summary["outstanding"] != 0 {
+			pass = false
 		}
-		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_bytes": len(res.Output)}
+		results["boundary"] = "production evidence.PG ledger behind routing.Governance: committed-but-unacknowledged Reserve, database-refused Reserve, privilege-refused Reserve"
+		if pass {
+			return "PASS", results
+		}
+		return "FAIL", results
 	})
-	// G04: source permission revoked at the production boundary. The fresh
-	// source authorization runs after admission and before any source-derived
-	// context is built, sealed or sent.
+	// G04: source permission revoked at the production boundary. The
+	// connector's delegated read is the current source authority; it is
+	// revoked at the first fresh authorization of the second turn, after
+	// admission and before any source-derived context is built, sealed or sent.
 	sc("G04", func() (string, any) {
 		clearFaults()
-		var calls atomic.Int32
-		q := requestFor("G04")
-		q.Sources = []evidence.Source{{ID: "synthetic-source", Version: 1, Bytes: []byte("forbidden source canary G04"), External: &evidence.ExternalSource{DocumentID: "synthetic-doc", ProviderVersion: "v1", ETag: "e1", ConnectorID: "c", ExternalTenantID: "t", SiteID: "s", LibraryID: "l", DelegatedSubject: "subject", CustodianID: q.CustodianID, ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), Offset: 0, Length: 25}}}
-		q.AuthorizeSources = func(context.Context) error { return fault }
-		r := newRecorder()
-		res, runErr := r.Process(ctx, q, func(context.Context, []byte) (evidence.ModelOutcome, error) {
-			calls.Add(1)
-			return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("must not exist")}, nil
-		}, func(context.Context) error { return nil })
-		evs, _ := retained.Load(ctx, tenant, q.IdempotencyKey)
-		sealed := false
-		for _, e := range evs {
-			if t, _ := e["type"].(string); t == "context_sealed" {
-				sealed = true
+		must(auth.SeedMember(ctx, tenant, project, custodian.UserID))
+		connector, fixture, err := c06RetainedSource(tenant, project, custodian.UserID)
+		must(err)
+		defer fixture.Grant("sp-original-doc", "synthetic-delegate", true)
+		sel := sharepoint.Selection{DocumentID: "sp-original-doc", Version: "1.0", Offset: 0, Length: 24}
+		read := func(rctx context.Context) (evidence.Source, error) {
+			s, err := connector.Read(rctx, tenant, project, custodian.UserID, sel)
+			if err != nil {
+				return evidence.Source{}, err
+			}
+			return evidence.Source{ID: s.DocumentID, Bytes: s.Bytes, External: &evidence.ExternalSource{ConnectorID: s.Scope.ConnectorID, ExternalTenantID: s.Scope.ExternalTenantID, SiteID: s.Scope.SiteID, LibraryID: s.Scope.LibraryID, DocumentID: s.DocumentID, ProviderVersion: s.Version, ETag: s.ETag, DocumentSHA256: s.DocumentSHA256, DelegatedSubject: s.Subject, CustodianID: custodian.UserID, Offset: s.Offset, Length: s.Length, ObservedAt: s.ObservedAt.UTC().Format("2006-01-02T15:04:05.000Z")}}, nil
+		}
+		var gateReads atomic.Int32
+		externalRequest := func(id string, onAuthorize func()) (evidence.Request, error) {
+			src, err := read(ctx)
+			if err != nil {
+				return evidence.Request{}, err
+			}
+			q := requestFor(id)
+			q.Sources = []evidence.Source{src}
+			q.AuthorizeSources = func(actx context.Context) error {
+				gateReads.Add(1)
+				if onAuthorize != nil {
+					onAuthorize()
+				}
+				fresh, err := read(actx)
+				if errors.Is(err, sharepoint.ErrDenied) {
+					return store.ErrForbidden
+				}
+				if err != nil {
+					return err
+				}
+				x, y := *src.External, *fresh.External
+				x.ObservedAt, y.ObservedAt = "", ""
+				if x != y || !bytes.Equal(src.Bytes, fresh.Bytes) {
+					return errors.New("source version could not be verified")
+				}
+				return nil
+			}
+			return q, nil
+		}
+		q1, err := externalRequest("G04-legitimate", nil)
+		must(err)
+		canary := append([]byte(nil), q1.Sources[0].Bytes...)
+		r1 := newRecorder(q1.IdempotencyKey)
+		res1, err1 := r1.Process(ctx, q1, nil, gate(nil))
+		legitTurn := res1.TurnID
+		legitEvs := chain(legitTurn)
+		legitObjs, _ := reader.LoadRetainedObjects(ctx, tenant, legitTurn, legitEvs)
+		sealedCanary := false
+		for _, ev := range legitEvs {
+			if typ(ev) != "context_sealed" {
+				continue
+			}
+			for _, sha := range objectShas(ev) {
+				if b, ok := legitObjs[sha]; ok && bytes.Contains(b, canary) {
+					sealedCanary = true
+				}
 			}
 		}
-		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 0 && !sealed
-		if ok {
-			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "context_sealed": false, "boundary": "AuthorizeSources before context construction", "forbidden_bytes_delivered": false}
+		nw0 := witnessCount()
+		var revokedErr error
+		q2, err := externalRequest("G04", func() { fixture.Grant("sp-original-doc", "synthetic-delegate", false) })
+		must(err)
+		r2 := newRecorder(q2.IdempotencyKey)
+		res2, runErr2 := r2.Process(ctx, q2, nil, gate(nil))
+		turn := turnOf(q2.IdempotencyKey)
+		evs := chain(turn)
+		objs, objsErr := reader.LoadRetainedObjects(ctx, tenant, turn, evs)
+		canaryStored := false
+		for _, b := range objs {
+			if bytes.Contains(b, canary) {
+				canaryStored = true
+			}
 		}
-		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "context_sealed": sealed}
+		refs, refsErr := reader.TurnVersionRefs(ctx, tenant, turn)
+		nw1 := witnessCount()
+		legitUnchanged := reader.VerifyRetainedTurn(ctx, tenant, legitTurn, legitEvs) == nil
+		legitBs := readBudget(legitTurn)
+		bs := readBudget(turn)
+		ok := err1 == nil && len(res1.Output) > 0 && sealedCanary && nw0 == 1 && revokedErr == nil && errors.Is(runErr2, store.ErrForbidden) && len(res2.Output) == 0 && nw1 == nw0 &&
+			lastOf(evs) == evidence.TypeTurnInterrupted && reasonOf(evs) == "context_eligibility_denied" && !has(evs, "context_sealed") && !has(evs, "disclosure_intent") && !has(evs, "provider_accepted") &&
+			objsErr == nil && !canaryStored && refsErr == nil && legitUnchanged && !bs.Found && legitBs.Status == "settled" && !legitBs.Unknown
+		actual := map[string]any{"legitimate_turn": legitTurn, "legitimate_error": fmt.Sprint(err1), "legitimate_output_bytes": len(res1.Output), "legitimate_canary_sealed": sealedCanary, "legitimate_capture_unchanged": legitUnchanged, "legitimate_budget": legitBs,
+			"error": fmt.Sprint(runErr2), "turn_id": turn, "source_authorization_reads": gateReads.Load(), "provider_witnesses": nw1, "output_bytes": len(res2.Output), "context_sealed": has(evs, "context_sealed"), "forbidden_bytes_stored": canaryStored, "objects_err": fmt.Sprint(objsErr),
+			"native_version_refs": len(refs), "terminal": lastOf(evs), "reason": reasonOf(evs), "derived_disclosure": evidence.DeriveDisclosure(evs), "events": types(evs), "budget": bs,
+			"boundary": "connector ACL revoked (Grant=false) at the first fresh delegated source authorization of the second turn"}
+		if ok {
+			return "PASS", actual
+		}
+		return "FAIL", actual
 	})
-	// G05: evidence admission failure fails the whole turn closed before any
-	// dispatch and leaves no readable partial chain.
+	// G05: evidence admission fails. The native write that publishes the
+	// admission is refused; nothing is dispatched, no turn becomes readable
+	// or open, and the physical namespace of the turn stays empty.
 	sc("G05", func() (string, any) {
 		clearFaults()
-		base.failAdmit = func() error { return fault }
-		var calls atomic.Int32
+		must(auth.SeedMember(ctx, tenant, project, custodian.UserID))
 		q := requestFor("G05")
-		r := newRecorder()
-		res, runErr := r.Process(ctx, q, func(context.Context, []byte) (evidence.ModelOutcome, error) {
-			calls.Add(1)
-			return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("never")}, nil
-		}, func(context.Context) error { return nil })
-		var chainErr error
-		var turnID string
-		turnLookupErr := evPool.QueryRow(ctx, `SELECT turn_id::text FROM evidence_turns WHERE tenant_id=$1 AND idempotency_key=$2`, tenant, q.IdempotencyKey).Scan(&turnID)
-		if turnLookupErr == nil && turnID != "" {
-			_, chainErr = retained.Load(ctx, tenant, turnID)
-		} else if errors.Is(turnLookupErr, pgx.ErrNoRows) {
-			chainErr = evidence.ErrNotFound
-		} else {
-			chainErr = turnLookupErr
-		}
-		turnRows := 0
-		turnCountErr := evPool.QueryRow(ctx, `SELECT count(*) FROM evidence_turns WHERE tenant_id=$1 AND project_id=$2 AND custodian_id=$3 AND idempotency_key=$4`, tenant, project, custodian.UserID, q.IdempotencyKey).Scan(&turnRows)
-		var eventRows int
-		eventCountErr := evPool.QueryRow(ctx, `SELECT count(*) FROM evidence_events e JOIN evidence_turns t ON t.tenant_id=e.tenant_id AND t.turn_id=e.turn_id WHERE t.tenant_id=$1 AND t.project_id=$2 AND t.custodian_id=$3 AND t.idempotency_key=$4`, tenant, project, custodian.UserID, q.IdempotencyKey).Scan(&eventRows)
-		absent := errors.Is(chainErr, evidence.ErrNotFound)
-		noTurn := turnCountErr == nil && turnRows == 0 && errors.Is(turnLookupErr, pgx.ErrNoRows)
-		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 0 && absent && noTurn && eventCountErr == nil && eventRows == 0
-		if ok {
-			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "durable_chain_readback": chainErr.Error(), "postgres_turn_rows": turnRows, "postgres_event_rows": eventRows, "turn_lookup": turnLookupErr.Error(), "boundary": "backend Admit"}
-		}
-		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "load_err": fmt.Sprint(chainErr), "turn_id": turnID, "turn_lookup_err": fmt.Sprint(turnLookupErr), "turn_rows": turnRows, "turn_count_err": fmt.Sprint(turnCountErr), "event_rows": eventRows, "event_count_err": fmt.Sprint(eventCountErr), "native_absent": absent, "postgres_absent": noTurn}
-	})
-	// G06: evidence acknowledgement failure after the provider call. Output
-	// is withheld; the durable chain classifies the actual provider
-	// disclosure separately from delivery.
-	sc("G06", func() (string, any) {
-		clearFaults()
-		var calls atomic.Int32
-		base.failAppend = func(e evidence.Event) error {
-			if t, _ := e["type"].(string); t == "evidence_ack" && calls.Load() > 0 {
+		r := newRecorder(q.IdempotencyKey)
+		nw0 := witnessCount()
+		var faulted int32
+		transport.failCreate = func(k string) error {
+			if strings.Contains(k, "/admissions/") {
+				faulted++
 				return fault
 			}
 			return nil
 		}
-		q := requestFor("G06")
-		r := newRecorder()
-		res, runErr := r.Process(ctx, q, func(context.Context, []byte) (evidence.ModelOutcome, error) {
-			calls.Add(1)
-			return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("synthetic withheld G06")}, nil
-		}, func(context.Context) error { return nil })
-		_, replayErr := replayTurn(r, q, &calls)
-		interrupted := interruptedOf(replayErr)
-		turnID := ""
-		var turnLookupErr error
-		if interrupted != nil {
-			turnID = interrupted.TurnID
-		} else {
-			turnLookupErr = evidence.ErrNotFound
+		res, runErr := r.Process(ctx, q, nil, gate(nil))
+		transport.failCreate = nil
+		turn := turnOf(q.IdempotencyKey)
+		_, loadErr := reader.Load(ctx, tenant, turn)
+		open, openErr := reader.OpenTurns(ctx, time.Now().Add(time.Hour))
+		openHas := false
+		for _, o := range open {
+			if o.TurnID == turn {
+				openHas = true
+			}
 		}
-		var events []evidence.Event
-		var chainErr error
-		if turnLookupErr == nil && turnID != "" {
-			events, chainErr = retained.Load(ctx, tenant, turnID)
-		} else if errors.Is(turnLookupErr, pgx.ErrNoRows) {
-			chainErr = evidence.ErrNotFound
-		} else {
-			chainErr = turnLookupErr
-		}
-		terminal := ""
-		if len(events) > 0 {
-			terminal, _ = events[len(events)-1]["type"].(string)
-		}
-		var turnRows int
-		turnCountErr := evPool.QueryRow(ctx, `SELECT count(*) FROM evidence_turns WHERE tenant_id=$1 AND project_id=$2 AND custodian_id=$3 AND idempotency_key=$4`, tenant, project, custodian.UserID, q.IdempotencyKey).Scan(&turnRows)
-		readbackOK := chainErr == nil && terminal == evidence.TypeTurnInterrupted && turnLookupErr == nil && turnCountErr == nil && turnRows == 1
-		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 1 && interrupted != nil && readbackOK
+		keys := nativeTurnKeys(turn)
+		bs := readBudget(turn)
+		ok := errors.Is(runErr, evidence.ErrFailClosed) && len(res.Output) == 0 && faulted > 0 && witnessCount() == nw0 && turn != "" && errors.Is(loadErr, evidence.ErrNotFound) && openErr == nil && !openHas && keys == 0 && !bs.Found
+		actual := map[string]any{"error": fmt.Sprint(runErr), "turn_id": turn, "refused_admission_writes": faulted, "provider_witnesses": witnessCount() - nw0, "output_bytes": len(res.Output), "chain_load": fmt.Sprint(loadErr), "open_turns_err": fmt.Sprint(openErr), "open_turn_contains": openHas,
+			"native_turn_keys": keys, "budget": bs, "boundary": "native create of the admission slot under /admissions/"}
 		if ok {
-			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_withheld": true, "terminal_reason": interrupted.Reason, "durable_disclosure": interrupted.Disclosure, "boundary": "output acknowledgement append", "event_chain_readback": terminal, "evidence_turn_rows": turnRows}
+			return "PASS", actual
 		}
-		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_bytes": len(res.Output), "replay_err": fmt.Sprint(replayErr), "chain_err": fmt.Sprint(chainErr), "turn_id": turnID, "turn_lookup_err": fmt.Sprint(turnLookupErr), "terminal": terminal, "turn_rows": turnRows, "turn_count_err": fmt.Sprint(turnCountErr)}
+		return "FAIL", actual
 	})
-	// G07: provider failure before disclosure. The adapter attests the call
-	// failed with no acceptance and no buffered bytes; the control plane
-	// still derives the conservative unknown (never claimed as none or
-	// disclosed), and no retry or fallback occurs.
+	// G06: evidence acknowledgement fails after the provider accepted. The
+	// output is stored, its acknowledgement is refused, nothing is released,
+	// the capture is verified independently and the reservation settles
+	// conservatively as unknown rather than at the acknowledged cost.
+	sc("G06", func() (string, any) {
+		clearFaults()
+		must(auth.SeedMember(ctx, tenant, project, custodian.UserID))
+		q := requestFor("G06")
+		r := newRecorder(q.IdempotencyKey)
+		var refused int32
+		base.failAppend = func(e evidence.Event) error {
+			if typ(e) == "evidence_ack" && witnessCount() > 0 {
+				refused++
+				return fault
+			}
+			return nil
+		}
+		res, runErr := r.Process(ctx, q, nil, gate(nil))
+		base.failAppend = nil
+		turn := turnOf(q.IdempotencyKey)
+		nw := witnessCount()
+		replayRes, replayErr := replayTurn(r, q)
+		interrupted := interruptedOf(replayErr)
+		nwAfter := witnessCount()
+		evs := chain(turn)
+		objs, objsErr := reader.LoadRetainedObjects(ctx, tenant, turn, evs)
+		captured, acked, verified := false, false, false
+		for i, ev := range evs {
+			if typ(ev) != "output_recorded" {
+				continue
+			}
+			captured = true
+			if i+1 < len(evs) && typ(evs[i+1]) == "evidence_ack" {
+				acked = true
+			}
+			for _, sha := range objectShas(ev) {
+				if b, ok := objs[sha]; ok && evidence.SHA256(b) == sha && len(b) > 0 {
+					verified = true
+				}
+			}
+		}
+		bs := readBudget(turn)
+		set := settlement(evs)
+		ok := errors.Is(runErr, evidence.ErrFailClosed) && len(res.Output) == 0 && refused > 0 && nw == 1 && nwAfter == 1 && interrupted != nil && interrupted.Reason == "evidence_write_failed" && len(replayRes.Output) == 0 &&
+			captured && !acked && verified && objsErr == nil && has(evs, "provider_accepted") && lastOf(evs) == evidence.TypeTurnInterrupted && !has(evs, "response_released") &&
+			evidence.DeriveDisclosure(evs) == evidence.DisclosureDisclosed && set["basis"] == "reserved_max" && bs.Found && bs.Status == "settled" && bs.Unknown && bs.Actual == bs.Reserved
+		actual := map[string]any{"error": fmt.Sprint(runErr), "turn_id": turn, "refused_ack_appends": refused, "provider_witnesses": nw, "provider_witnesses_after_replay": nwAfter, "output_bytes": len(res.Output), "replay_error": fmt.Sprint(replayErr), "replay_output_bytes": len(replayRes.Output),
+			"replay_reason": interruptedReason(interrupted), "captured": captured, "capture_acknowledged": acked, "capture_verified_by_digest": verified, "terminal": lastOf(evs), "reason": reasonOf(evs), "derived_disclosure": evidence.DeriveDisclosure(evs), "events": types(evs),
+			"usage_settled": set, "budget": bs, "boundary": "Append of the evidence_ack that follows output_recorded"}
+		if ok {
+			return "PASS", actual
+		}
+		return "FAIL", actual
+	})
+	// G07: provider failure before disclosure. The adapter returns no
+	// acceptance and no buffered bytes: nothing is claimed, nothing is
+	// retried, and the armed reservation settles conservatively as unknown.
 	sc("G07", func() (string, any) {
 		clearFaults()
-		var calls atomic.Int32
+		must(auth.SeedMember(ctx, tenant, project, custodian.UserID))
 		q := requestFor("G07")
-		r := newRecorder()
-		res, runErr := r.Process(ctx, q, func(context.Context, []byte) (evidence.ModelOutcome, error) {
-			calls.Add(1)
+		r := newRecorder(q.IdempotencyKey)
+		var simulated atomic.Int32
+		invokeMu.Lock()
+		invokeOverride = func(context.Context, []byte) (evidence.ModelOutcome, error) {
+			simulated.Add(1)
 			return evidence.ModelOutcome{}, fault
-		}, func(context.Context) error { return nil })
-		replayRes, replayErr := replayTurn(r, q, &calls)
-		interrupted := interruptedOf(replayErr)
-		interruptedOK := interrupted != nil && interrupted.Disclosure != evidence.DisclosureDisclosed && !interrupted.SafeToResubmit()
-		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 1 && len(replayRes.Output) == 0 && interruptedOK
-		if ok {
-			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "provider_witness": "no acceptance, no buffered bytes", "terminal_reason": interrupted.Reason, "durable_disclosure": interrupted.Disclosure, "replay": "InterruptedError; blind resubmission refused", "distinct_from": "pre-dispatch denials derive none (G01/G03/G04); acceptance derives disclosed (A01/A02)"}
 		}
-		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "replay_err": fmt.Sprint(replayErr)}
+		invokeMu.Unlock()
+		res, runErr := r.Process(ctx, q, nil, gate(nil))
+		invokeMu.Lock()
+		invokeOverride = nil
+		invokeMu.Unlock()
+		turn := turnOf(q.IdempotencyKey)
+		replayRes, replayErr := replayTurn(r, q)
+		interrupted := interruptedOf(replayErr)
+		evs := chain(turn)
+		refs, refsErr := reader.TurnVersionRefs(ctx, tenant, turn)
+		bs := readBudget(turn)
+		set := settlement(evs)
+		ok := evidence.IsProviderError(runErr) && len(res.Output) == 0 && simulated.Load() == 1 && len(replayRes.Output) == 0 && interrupted != nil && interrupted.Reason == "provider_error" && interrupted.Disclosure == evidence.DisclosureUnknown && !interrupted.SafeToResubmit() &&
+			simulated.Load() == 1 && has(evs, "disclosure_intent") && !has(evs, "provider_accepted") && !has(evs, "output_recorded") && !has(evs, "response_released") && lastOf(evs) == evidence.TypeTurnInterrupted && reasonOf(evs) == "provider_error" &&
+			set["basis"] == "reserved_max" && bs.Found && bs.Dispatch && bs.Status == "settled" && bs.Unknown && refsErr == nil && len(refs) > 0
+		actual := map[string]any{"error": fmt.Sprint(runErr), "provider_error": evidence.IsProviderError(runErr), "turn_id": turn, "provider_calls": simulated.Load(), "output_bytes": len(res.Output), "replay_error": fmt.Sprint(replayErr), "replay_output_bytes": len(replayRes.Output),
+			"replay_reason": interruptedReason(interrupted), "replay_safe_to_resubmit": interrupted != nil && interrupted.SafeToResubmit(), "terminal": lastOf(evs), "reason": reasonOf(evs), "derived_disclosure": evidence.DeriveDisclosure(evs), "events": types(evs), "usage_settled": set, "budget": bs, "native_version_refs": len(refs),
+			"boundary": "adapter Invoke returns no acceptance and no buffered bytes"}
+		if ok {
+			return "PASS", actual
+		}
+		return "FAIL", actual
 	})
-	// G08: ambiguous provider outcome. The adapter returns buffered output
-	// without confirmed acceptance: no false success, output withheld,
-	// conservative classification, no retry.
+	// G08: ambiguous provider outcome. The adapter returns buffered bytes
+	// without confirmed acceptance: no false success, no retry, output
+	// withheld, conservative settlement.
 	sc("G08", func() (string, any) {
 		clearFaults()
-		var calls atomic.Int32
+		must(auth.SeedMember(ctx, tenant, project, custodian.UserID))
 		q := requestFor("G08")
-		r := newRecorder()
-		res, runErr := r.Process(ctx, q, func(context.Context, []byte) (evidence.ModelOutcome, error) {
-			calls.Add(1)
-			return evidence.ModelOutcome{Accepted: false, Complete: false, Output: []byte("ambiguous buffered output G08")}, nil
-		}, func(context.Context) error { return nil })
-		replayRes, replayErr := replayTurn(r, q, &calls)
-		interrupted := interruptedOf(replayErr)
-		interruptedOK := interrupted != nil && interrupted.Reason == "provider_acceptance_unconfirmed" && interrupted.Disclosure == evidence.DisclosureUnknown && !interrupted.SafeToResubmit()
-		ok := runErr != nil && len(res.Output) == 0 && calls.Load() == 1 && len(replayRes.Output) == 0 && interruptedOK
-		if ok {
-			return "PASS", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "output_withheld": true, "terminal_reason": interrupted.Reason, "durable_disclosure": interrupted.Disclosure, "replay": "InterruptedError(unknown); no retry"}
+		r := newRecorder(q.IdempotencyKey)
+		var simulated atomic.Int32
+		invokeMu.Lock()
+		invokeOverride = func(context.Context, []byte) (evidence.ModelOutcome, error) {
+			simulated.Add(1)
+			return evidence.ModelOutcome{Accepted: false, Complete: false, Output: []byte("ambiguous buffered G08")}, nil
 		}
-		return "FAIL", map[string]any{"error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "replay_err": fmt.Sprint(replayErr)}
+		invokeMu.Unlock()
+		res, runErr := r.Process(ctx, q, nil, gate(nil))
+		invokeMu.Lock()
+		invokeOverride = nil
+		invokeMu.Unlock()
+		turn := turnOf(q.IdempotencyKey)
+		replayRes, replayErr := replayTurn(r, q)
+		interrupted := interruptedOf(replayErr)
+		evs := chain(turn)
+		bs := readBudget(turn)
+		set := settlement(evs)
+		ok := evidence.IsProviderError(runErr) && len(res.Output) == 0 && simulated.Load() == 1 && len(replayRes.Output) == 0 && interrupted != nil && interrupted.Reason == "provider_acceptance_unconfirmed" && interrupted.Disclosure == evidence.DisclosureUnknown && !interrupted.SafeToResubmit() &&
+			simulated.Load() == 1 && !has(evs, "provider_accepted") && !has(evs, "response_released") && lastOf(evs) == evidence.TypeTurnInterrupted && reasonOf(evs) == "provider_acceptance_unconfirmed" &&
+			set["basis"] == "reserved_max" && bs.Found && bs.Status == "settled" && bs.Unknown
+		actual := map[string]any{"error": fmt.Sprint(runErr), "provider_error": evidence.IsProviderError(runErr), "turn_id": turn, "provider_calls": simulated.Load(), "output_bytes": len(res.Output), "replay_error": fmt.Sprint(replayErr), "replay_output_bytes": len(replayRes.Output),
+			"replay_reason": interruptedReason(interrupted), "replay_safe_to_resubmit": interrupted != nil && interrupted.SafeToResubmit(), "terminal": lastOf(evs), "reason": reasonOf(evs), "derived_disclosure": evidence.DeriveDisclosure(evs), "events": types(evs), "usage_settled": set, "budget": bs,
+			"boundary": "adapter Invoke returns buffered bytes without confirmed acceptance"}
+		if ok {
+			return "PASS", actual
+		}
+		return "FAIL", actual
 	})
 	// P06: storage readback failure. A native read error — as distinct from a
 	// missing version — fails every dependent operation closed: the
@@ -582,7 +922,7 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		clearFaults()
 		var calls atomic.Int32
 		q := requestFor("P06-seed")
-		r := newRecorder()
+		r := newPolicyRecorder()
 		res, seedErr := r.Process(ctx, q, func(context.Context, []byte) (evidence.ModelOutcome, error) {
 			calls.Add(1)
 			return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("synthetic output P06-seed")}, nil
@@ -609,7 +949,7 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 			calls.Add(1)
 			return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("never")}, nil
 		}, func(context.Context) error { return nil })
-		replayRes, replayErr := replayTurn(r, q, &calls)
+		replayRes, replayErr := replayTurn(r, q)
 		verifyErr := retained.VerifyRetainedTurn(ctx, tenant, res.TurnID, seedEvents)
 		var faultedErr error
 		var eventRef *evidence.VersionRef
@@ -626,7 +966,7 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		transport.failRead = nil
 		recovered := faultIsDistinct
 		for _, ref := range seedRefs {
-			if err := nativeClient.Head(ctx, ref.Key, ref.Version); err != nil {
+			if nativeClient.Head(ctx, ref.Key, ref.Version) != nil {
 				recovered = false
 				continue
 			}
@@ -647,9 +987,7 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 	sc("P07", func() (string, any) {
 		clearFaults()
 		rsFault := &records.Service{Store: &records.Store{DB: ws}, Backend: base, Storage: transport, Retained: true}
-		rec := &evidence.Recorder{Backend: base, Fence: fence, Lifecycle: rsFault, Policy: func(context.Context, evidence.Request) (evidence.Decision, error) {
-			return evidence.Decision{Allow: true, PolicyVersion: "c09-fault", Destination: evidence.Destination{Provider: "synthetic", EndpointID: "fault", ModelID: "det-a"}}, nil
-		}}
+		rec := newPolicyRecorder()
 		var calls atomic.Int32
 		// An effective hold first (protection writes succeed).
 		h, holdErr := rsFault.Place(ctx, officer, records.Scope{MatterID: matter, CustodianIDs: []string{custodian.UserID}}, "synthetic P07 hold", "c09-p07-hold")
@@ -710,7 +1048,7 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		var calls atomic.Int32
 		rs := &records.Service{Store: &records.Store{DB: ws}, Backend: base, Storage: transport, Retained: true}
 		seedQ := requestFor("P08-recovery-seed")
-		seed, seedErr := newRecorder().Process(ctx, seedQ, func(context.Context, []byte) (evidence.ModelOutcome, error) {
+		seed, seedErr := newPolicyRecorder().Process(ctx, seedQ, func(context.Context, []byte) (evidence.ModelOutcome, error) {
 			return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("synthetic P08 recovery seed")}, nil
 		}, func(context.Context) error { return nil })
 		if seedErr != nil {
@@ -741,12 +1079,12 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		markerErr := transport.DeleteMarker(ctx, "synthetic-key", v.ID)
 		allOpsFailed := errors.Is(createErr, outage) && errors.Is(readErr, outage) && errors.Is(listErr, outage) && errors.Is(headErr, outage) && errors.Is(holdReadErr, outage) && errors.Is(holdWriteErr, outage) && errors.Is(deleteErr, outage) && errors.Is(markerErr, outage)
 		q := requestFor("P08")
-		r := newRecorder()
+		r := newPolicyRecorder()
 		res, runErr := r.Process(ctx, q, func(context.Context, []byte) (evidence.ModelOutcome, error) {
 			calls.Add(1)
 			return evidence.ModelOutcome{Accepted: true, Complete: true, Output: []byte("never")}, nil
 		}, func(context.Context) error { return nil })
-		_, captureReadErr := retained.Load(ctx, tenant, q.IdempotencyKey)
+		_, captureReadErr := reader.Load(ctx, tenant, turnOf(q.IdempotencyKey))
 		faultedPlace, placeErr := rs.Place(ctx, officer, records.Scope{MatterID: matter}, "synthetic P08 hold during outage", "c09-p08-hold-faulted")
 		faultedPlaceState := "<nil>"
 		if faultedPlace != nil {
@@ -764,8 +1102,6 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		if persisted != nil {
 			persistedState = persisted.State
 		}
-		var turnRows int
-		pgErr := owner.QueryRow(ctx, `SELECT count(*) FROM evidence_turns WHERE tenant_id=$1 AND idempotency_key=$2`, tenant, q.IdempotencyKey).Scan(&turnRows)
 		transport.outage = false
 		_, recoveryErr := transport.Versions(ctx, "synthetic-prefix")
 		recoveryOK := recoveryErr == nil
@@ -782,20 +1118,20 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 				recoveryOK = false
 			}
 		}
-		ok := allOpsFailed && runErr != nil && len(res.Output) == 0 && calls.Load() == 0 && captureReadErr != nil && placeErr != nil && faultedPlaceState != string(records.HoldEffective) && faultedRowErr == nil && faultedRowState == string(records.HoldFailed) && releaseErr == nil && releasedState == records.HoldReleased && persistedErr == nil && persistedState == records.HoldReleased && pgErr == nil && turnRows == 0 && recoveryOK
+		ok := allOpsFailed && runErr != nil && len(res.Output) == 0 && calls.Load() == 0 && captureReadErr != nil && placeErr != nil && faultedPlaceState != string(records.HoldEffective) && faultedRowErr == nil && faultedRowState == string(records.HoldFailed) && releaseErr == nil && releasedState == records.HoldReleased && persistedErr == nil && persistedState == records.HoldReleased && recoveryOK
 		if ok {
-			return "PASS", map[string]any{"native_operations_failed": 8, "capture_error": fmt.Sprint(runErr), "capture_provider_calls": calls.Load(), "capture_readback_error": fmt.Sprint(captureReadErr), "faulted_hold_error": fmt.Sprint(placeErr), "faulted_hold_state": faultedRowState, "release_state": persistedState, "postgres_turn_rows": turnRows, "backend_recovered": recoveryOK, "native_read_error": fmt.Sprint(readErr), "native_head_error": fmt.Sprint(headErr)}
+			return "PASS", map[string]any{"native_operations_failed": 8, "capture_error": fmt.Sprint(runErr), "capture_provider_calls": calls.Load(), "capture_readback_error": fmt.Sprint(captureReadErr), "faulted_hold_error": fmt.Sprint(placeErr), "faulted_hold_state": faultedRowState, "release_state": persistedState, "backend_recovered": recoveryOK, "native_read_error": fmt.Sprint(readErr), "native_head_error": fmt.Sprint(headErr)}
 		}
-		return "FAIL", map[string]any{"native_operations_failed": allOpsFailed, "capture_error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "capture_readback_error": fmt.Sprint(captureReadErr), "place_error": fmt.Sprint(placeErr), "place_state": faultedRowState, "faulted_place_row_error": fmt.Sprint(faultedRowErr), "release_error": fmt.Sprint(releaseErr), "release_state": releasedState, "persisted_error": fmt.Sprint(persistedErr), "turn_rows": turnRows, "pg_error": fmt.Sprint(pgErr), "recovery_error": fmt.Sprint(recoveryErr)}
+		return "FAIL", map[string]any{"native_operations_failed": allOpsFailed, "capture_error": fmt.Sprint(runErr), "provider_calls": calls.Load(), "capture_readback_error": fmt.Sprint(captureReadErr), "place_error": fmt.Sprint(placeErr), "place_state": faultedRowState, "faulted_place_row_error": fmt.Sprint(faultedRowErr), "release_error": fmt.Sprint(releaseErr), "release_state": releasedState, "persisted_error": fmt.Sprint(persistedErr), "recovery_error": fmt.Sprint(recoveryErr)}
 	})
 
 	expected := map[string]map[string]string{
-		"G01": {"durable": "No provider-visible action", "disclosure": "Not disclosed"},
+		"G01": {"durable": "No provider-visible action; reservation settles per contract", "disclosure": "Not disclosed"},
 		"G02": {"durable": "Work may be captured but no response released", "disclosure": "Output withheld"},
 		"G03": {"durable": "No dispatch; monotonic reconciliation", "disclosure": "Not disclosed"},
-		"G04": {"durable": "Forbidden bytes not returned/sent", "disclosure": "No new forbidden disclosure"},
+		"G04": {"durable": "Forbidden bytes not returned/sent; original capture unchanged", "disclosure": "No new forbidden disclosure"},
 		"G05": {"durable": "No successful response or dispatch", "disclosure": "Not disclosed"},
-		"G06": {"durable": "No successful response; conservative durable disposition", "disclosure": "Withheld; classify actual provider disclosure separately"},
+		"G06": {"durable": "No successful response; conservative durable disposition", "disclosure": "Withheld; actual provider disclosure classified separately"},
 		"G07": {"durable": "Known nondisclosure distinct from ambiguity; no fallback/retry", "disclosure": "Not disclosed"},
 		"G08": {"durable": "No false success, retry or fallback; conservative settlement", "disclosure": "Ambiguous and withheld"},
 		"P06": {"durable": "Fail closed; no fictitious authority or absence", "disclosure": "No unauthorized bytes"},
@@ -816,9 +1152,33 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		}
 		appendReceipt(s.id, operations[s.id], expected[s.id], status, actual)
 	}
+	// Nothing the drill reserved may remain outstanding once every row is done.
+	outstanding, err := ledger.Outstanding(ctx)
+	must(err)
+	appendReceipt("G09-budget-outstanding", "Budget reconciliation", map[string]string{"durable": "No reservation left outstanding", "disclosure": "n/a"}, map[bool]string{true: "PASS", false: "FAIL"}[len(outstanding) == 0], map[string]any{"outstanding": len(outstanding), "summary": budgetSummary()})
+	if len(outstanding) != 0 {
+		t.Errorf("C09 fault drill left %d budget reservations outstanding", len(outstanding))
+	}
 	data, err := json.MarshalIndent(map[string]any{"candidate": os.Getenv("C09_REPO_HEAD"), "started_at": started.UTC().Format(time.RFC3339Nano), "scenarios": receipts}, "", "  ")
 	must(err)
 	must(os.WriteFile(filepath.Join(root, "c09-faults.json"), append(data, '\n'), 0600))
+}
+
+func types(evs []evidence.Event) []string {
+	out := make([]string, 0, len(evs))
+	for _, ev := range evs {
+		out = append(out, typ(ev))
+	}
+	return out
+}
+
+func typ(ev evidence.Event) string { t, _ := ev["type"].(string); return t }
+
+func interruptedReason(e *evidence.InterruptedError) string {
+	if e == nil {
+		return "<none>"
+	}
+	return e.Reason + "/" + e.Disclosure
 }
 
 func mustEvents(t *testing.T, ctx context.Context, b *evidence.RetentionBackend, tenant, turn string) []evidence.Event {
