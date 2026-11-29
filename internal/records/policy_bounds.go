@@ -37,6 +37,12 @@ var maxExpiry = time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
 // SQL also covers 'infinity', which cannot be scanned into a time.Time.
 const expirySaneSQL = `(retention_expires_at > recorded_at AND retention_expires_at < '10000-01-01 00:00:00+00'::timestamptz)`
 
+// itemExpiryCol selects the expiry for listings that must keep working (hold
+// establishment, recovery) when a historical row is invalid: an invalid or
+// unscannable value (e.g. 'infinity') reads as recorded_at. It is for
+// reporting only; every disposal path re-checks expirySaneSQL and blocks.
+const itemExpiryCol = `CASE WHEN ` + expirySaneSQL + ` THEN retention_expires_at ELSE recorded_at END AS retention_expires_at`
+
 func validPolicy(retentionSeconds, graceSeconds int64) bool {
 	return retentionSeconds >= 1 && retentionSeconds <= MaxRetentionSeconds &&
 		graceSeconds >= 0 && graceSeconds <= MaxGraceSeconds

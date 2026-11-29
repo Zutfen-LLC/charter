@@ -448,3 +448,15 @@ SELECT tenant_id FROM retention_policies
 SELECT tenant_id, turn_id FROM retention_items
  WHERE NOT (retention_expires_at > recorded_at AND retention_expires_at < '10000-01-01+00');
 ```
+
+### Purge completion and recovery (PP02 review correction)
+
+Every irreversible deletion goes through `FinishPurgeTx`, which now validates
+the persisted policy (read `FOR SHARE`, so an authorized policy update cannot
+commit across the deletion) and the item's materialized expiry under the
+protection, item and epoch locks, immediately before the storage delete.
+`FinishPurgePlanTx` applies the same check before writing a plan. This covers
+explicit purge completion and startup recovery. An invalid obligation returns
+`ErrInvalidObligation` (HTTP 409), makes zero deletion calls, leaves existing
+plans and the `purging` state untouched, and creates no new plan. Protective
+paths (restore on a matching hold, hold placement) are unaffected.
