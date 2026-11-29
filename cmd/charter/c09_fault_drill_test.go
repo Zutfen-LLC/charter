@@ -351,7 +351,9 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		if len(ids) == 0 {
 			return ""
 		}
-		return ids[len(ids)-1]
+		// Admission allocates the turn ID first; later Process calls for the
+		// same key (replays) allocate IDs that are never used for evidence.
+		return ids[0]
 	}
 	requestFor := func(id string) evidence.Request {
 		return evidence.Request{TenantID: tenant, ProjectID: project, MatterID: matter, CustodianID: custodian.UserID, IdempotencyKey: id, RequestID: id, ModelID: "det-a", Input: []byte("synthetic " + id)}
@@ -572,7 +574,7 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		}
 		bs := readBudget(turn)
 		set := settlement(evs)
-		units, _ := set["units"].(float64)
+		units, _ := asInt(set["units"])
 		members := membershipRows()
 		ok := revokeErr == nil && errors.Is(runErr, store.ErrForbidden) && len(res.Output) == 0 && nw == 1 && nwAfter == 1 && interrupted != nil && interrupted.Reason == "release_denied" &&
 			interrupted.Disclosure == evidence.DisclosureDisclosed && len(replayRes.Output) == 0 && captured && verified && objsErr == nil && refsErr == nil && len(refs) > 0 && members == 0 &&
@@ -1173,6 +1175,23 @@ func types(evs []evidence.Event) []string {
 }
 
 func typ(ev evidence.Event) string { t, _ := ev["type"].(string); return t }
+
+// asInt reads a canonical-JSON number (decoded with UseNumber) or any of the
+// integer representations a loaded payload may carry.
+func asInt(v any) (int64, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		i, err := n.Int64()
+		return i, err == nil
+	case float64:
+		return int64(n), n == float64(int64(n))
+	case int64:
+		return n, true
+	case int:
+		return int64(n), true
+	}
+	return 0, false
+}
 
 func interruptedReason(e *evidence.InterruptedError) string {
 	if e == nil {
