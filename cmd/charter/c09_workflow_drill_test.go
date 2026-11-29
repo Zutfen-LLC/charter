@@ -320,7 +320,7 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 		sum := sha256.Sum256(raw)
 		expectedDigests[name] = hex.EncodeToString(sum[:])
 	}
-	localRequestBytes, err := evidence.RenderRequest(evidence.Destination{Provider: "charter-synthetic", EndpointID: "in-process-c09-local", ModelID: "deterministic-a"}, fixtureInputs["local_input"], []evidence.Source{{ID: "sp-original-doc", External: &evidence.ExternalSource{ProviderVersion: "1.0"}, Bytes: fixtureInputs["source_excerpt"]}})
+	localRequestBytes, err := evidence.RenderRequest(evidence.Destination{Provider: "charter-synthetic", EndpointID: "in-process-a", ModelID: "deterministic-a"}, fixtureInputs["local_input"], []evidence.Source{{ID: "sp-original-doc", External: &evidence.ExternalSource{ProviderVersion: "1.0"}, Bytes: fixtureInputs["source_excerpt"]}})
 	must(err)
 	hostedRequestBytes, err := evidence.RenderRequest(evidence.Destination{Provider: "charter-synthetic", EndpointID: "in-process-c09-hosted", ModelID: "deterministic-b-hosted"}, fixtureInputs["hosted_input"], []evidence.Source{{ID: "sp-original-doc", External: &evidence.ExternalSource{ProviderVersion: "1.0"}, Bytes: fixtureInputs["source_excerpt"]}})
 	must(err)
@@ -670,10 +670,15 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 		}
 		return map[string]any{"request_id": requestID, "turn_id": turnID, "project_id": projectID, "registry_model": persistedRegistryModel, "policy_version": payload["policy_version"], "decision": payload["decision"], "route": payload["route"], "destination": destination}
 	}
+	// The policy event carries the resolved model's endpoint identity, not
+	// the registry route ID: the recorder emits route = destination.EndpointID
+	// (det-a resolves to endpoint in-process-a; the C09 hosted override to
+	// in-process-c09-hosted). The registry route ID is proven separately by
+	// the routing witness RouteID and the budget reservation's model_id.
 	policyReadbacks := []map[string]any{
-		assertNativePolicy(turn, projectA, "c09-local-a", "det-a", "deterministic-a", "det-a"),
-		assertNativePolicy(hosted["turn_id"].(string), projectA, "c09-hosted", "hosted-test", "deterministic-b-hosted", "hosted-test"),
-		assertNativePolicy(bLocal["turn_id"].(string), projectB, "c09-b-local", "det-a", "deterministic-a", "det-a"),
+		assertNativePolicy(turn, projectA, "c09-local-a", "det-a", "deterministic-a", "in-process-a"),
+		assertNativePolicy(hosted["turn_id"].(string), projectA, "c09-hosted", "hosted-test", "deterministic-b-hosted", "in-process-c09-hosted"),
+		assertNativePolicy(bLocal["turn_id"].(string), projectB, "c09-b-local", "det-a", "deterministic-a", "in-process-a"),
 	}
 	events, e := backend.Load(ctx, tenant, turn)
 	must(e)
