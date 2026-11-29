@@ -146,7 +146,6 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	}
 	must(st.SeedMember(ctx, tenant, projectBudget, users["custodian"]))
 	must((evidence.PG{DB: owner}).SetPolicy(ctx, evidence.BudgetPolicy{TenantID: tenant, ProjectID: projectBudget, LocalOnly: true, AllowedModels: []string{"det-a"}, ProjectCap: 1}))
-	must((evidence.PG{DB: owner}).SetPolicy(ctx, evidence.BudgetPolicy{TenantID: foreignTenant, ProjectID: foreignProject, LocalOnly: true, AllowedModels: []string{"det-a"}, ProjectCap: 10000000}))
 	connector, fixture, err := c06RetainedSource(tenant, projectA, users["custodian"])
 	must(err)
 	c.OIDC = config.OIDC{Issuer: idp.Issuer, JWKSURL: idp.JWKSURL(), Audience: "charter-c09-drill", TenantID: "synthetic-c09", RequiredScope: "charter.access", AllowInsecureLoopback: true}
