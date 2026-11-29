@@ -13,9 +13,14 @@ payload manifest and the binary binding the guest wrote from the verified
 payload must all name the same candidate commit.
 """
 import csv
+import hashlib
 import json
+import re
+import subprocess
 import sys
 from pathlib import Path
+
+RUN_UUID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 
 LANES = {
     'c09-faults.json': ('scenarios', [f'G{n:02}' for n in range(1, 9)] + ['P06', 'P07', 'P08']),
@@ -147,6 +152,15 @@ def main(run_dir, matrix_path):
     else:
         kv = dict(line.split('=', 1) for line in inputs[0].read_text().splitlines() if '=' in line)
         head = kv.get('repo_head')
+        # The run identifier must be a well-formed UUID and the inputs file
+        # must carry exactly that id in its name; the probe receipt's run
+        # binding is derived from it, so a malformed or renamed identifier
+        # must not reconcile.
+        run_val = kv.get('run')
+        if not run_val or not RUN_UUID_RE.fullmatch(run_val):
+            problems.append(f'inputs run identifier {run_val!r} is not a UUID')
+        elif inputs[0].name != f'inputs-{run_val}.txt':
+            problems.append('inputs file name does not match its recorded run identifier')
         if kv.get('repo_status') != 'clean':
             problems.append('inputs record a dirty checkout')
         if kv.get('payload_source') != f'git-archive:{head}':
@@ -235,6 +249,7 @@ def main(run_dir, matrix_path):
         problems.append('missing offline-output directory')
     else:
         ob_path = offline_dir / 'candidate-binding.json'
+        ob = None
         if not ob_path.is_file():
             problems.append('offline-output lacks candidate-binding.json')
         else:
@@ -259,6 +274,25 @@ def main(run_dir, matrix_path):
                 want = binding_sha.read_text().split()[0]
                 if manifest_sha256(offline_dir / 'candidate-binding.json') != want:
                     problems.append('offline candidate binding digest differs from the recorded binding digest')
+            # The binding's source identity is anchored to the repository the
+            # matrix TSV lives in, not merely to adjacent recorded files: the
+            # source tree and the archive snapshot digest must re-derive from
+            # a git archive of the exact recorded candidate. A checkout that
+            # is not exactly at the candidate cannot corroborate the binding.
+            repo_dir = Path(matrix_path).resolve().parent.parent
+            if not (repo_dir / '.git').exists():
+                problems.append('matrix TSV does not identify a repository checkout for source re-derivation')
+            else:
+                def git_out(*args):
+                    return subprocess.run(['git', '-C', str(repo_dir), *args], capture_output=True, text=True).stdout.strip()
+                if git_out('rev-parse', 'HEAD') != head:
+                    problems.append('repository checkout is not at the recorded candidate; cannot re-derive the offline source snapshot')
+                else:
+                    if git_out('rev-parse', head + '^{tree}') != ob.get('source_tree'):
+                        problems.append('offline candidate binding source tree does not re-derive from the candidate')
+                    archive = subprocess.run(['git', '-C', str(repo_dir), 'archive', head], capture_output=True)
+                    if hashlib.sha256(archive.stdout).hexdigest() != ob.get('source_snapshot_sha256'):
+                        problems.append('offline candidate binding source snapshot does not re-derive from the candidate')
         offline_pass = set()
         for path in sorted(offline_dir.glob('V*.json')):
             try:
@@ -275,6 +309,13 @@ def main(run_dir, matrix_path):
                 continue
             if (rec.get('candidate_identity') or {}).get('repo_head') != head:
                 problems.append(f'{path.name}: offline receipt is not bound to the recorded candidate')
+                continue
+            # The receipts embed the binding the docker cases actually
+            # consumed; it must equal the recorded binding byte-for-structure,
+            # so a post-run binding edit (with its digest record recomputed)
+            # is caught by the docker-produced receipts disagreeing.
+            if ob is not None and rec.get('candidate_identity') != ob:
+                problems.append(f'{path.name}: candidate identity differs from the offline candidate binding')
                 continue
             offline_pass.add(rid)
         problems.extend(f'no PASS offline receipt for required matrix row {rid}'
