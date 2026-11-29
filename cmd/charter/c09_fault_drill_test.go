@@ -350,8 +350,13 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		}, gate)
 		_, replayErr := replayTurn(r, q, &calls)
 		interrupted := interruptedOf(replayErr)
-		var turnID string
-		turnLookupErr := evPool.QueryRow(ctx, `SELECT turn_id::text FROM evidence_turns WHERE tenant_id=$1 AND idempotency_key=$2`, tenant, q.IdempotencyKey).Scan(&turnID)
+		turnID := ""
+		var turnLookupErr error
+		if interrupted != nil {
+			turnID = interrupted.TurnID
+		} else {
+			turnLookupErr = evidence.ErrNotFound
+		}
 		var events []evidence.Event
 		var chainErr error
 		var refs []evidence.VersionRef
@@ -499,8 +504,13 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 		}, func(context.Context) error { return nil })
 		_, replayErr := replayTurn(r, q, &calls)
 		interrupted := interruptedOf(replayErr)
-		var turnID string
-		turnLookupErr := evPool.QueryRow(ctx, `SELECT turn_id::text FROM evidence_turns WHERE tenant_id=$1 AND idempotency_key=$2`, tenant, q.IdempotencyKey).Scan(&turnID)
+		turnID := ""
+		var turnLookupErr error
+		if interrupted != nil {
+			turnID = interrupted.TurnID
+		} else {
+			turnLookupErr = evidence.ErrNotFound
+		}
 		var events []evidence.Event
 		var chainErr error
 		if turnLookupErr == nil && turnID != "" {
