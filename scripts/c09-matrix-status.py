@@ -18,7 +18,8 @@ import sys
 from pathlib import Path
 
 LANES = {
-    'c09-faults.json': ('scenarios', [f'G{n:02}' for n in range(1, 12)] + ['P06', 'P07', 'P08']),
+    'c09-faults.json': ('scenarios', [f'G{n:02}' for n in range(1, 9)] + ['P06', 'P07', 'P08']),
+    'c09-restart.json': ('scenarios', ['G09', 'G10', 'G11']),
     'c09-races.json': (None, ['P01', 'P02', 'P03', 'P04', 'P05'] + [f'E{n:02}' for n in range(1, 9)]),
     'c09-disposal.json': ('rows', ['H01', 'H02', 'H03', 'H04']),
 }
@@ -61,6 +62,11 @@ def main(run_dir, matrix_path):
             continue
         for row in rows:
             rid = row['id']
+            is_control = rid.endswith('-control')
+            if is_control:
+                if str(row.get('status', '')).upper() != 'PASS':
+                    problems.append(f'{fname}: control {rid} status {row.get("status")!r} is not PASS')
+                continue
             if rid not in ids:
                 problems.append(f'{fname}: unexpected receipt row {rid}')
             if rid in seen:
@@ -82,6 +88,10 @@ def main(run_dir, matrix_path):
         else:
             for row in rows:
                 rid = row['id']
+                if rid.endswith('-control'):
+                    if str(row.get('status', '')).upper() != 'PASS':
+                        problems.append(f'c09-workflow.json: control {rid} status {row.get("status")!r} is not PASS')
+                    continue
                 if rid not in WORKFLOW:
                     problems.append(f'c09-workflow.json: unexpected scenario row {rid}')
                 if rid in scenarios:
@@ -95,6 +105,10 @@ def main(run_dir, matrix_path):
         else:
             for row in rows:
                 rid = row['id']
+                if rid.endswith('-control'):
+                    if str(row.get('status', '')).upper() != 'PASS':
+                        problems.append(f'c09-workflow.json: control {rid} status {row.get("status")!r} is not PASS')
+                    continue
                 if rid not in WORKFLOW:
                     problems.append(f'c09-workflow.json: unexpected receipt row {rid}')
                 if rid in seen:

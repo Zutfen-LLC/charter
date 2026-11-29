@@ -78,7 +78,7 @@ if [[ $C09_MODE == lane:* ]]; then
   export CHARTER_DRILL_OUTPUT="$E/run/c09-$C04_RUN"
   case "${C09_MODE#lane:}" in
     workflow) ./c09-pilot.test -test.v -test.run '^TestC09IntegratedGovernancePilot$' -test.timeout 30m;;
-    fault) ./c09-pilot.test -test.v -test.run '^TestC09NativeGovernanceFaultDrill$' -test.timeout 20m;;
+    fault) ./c09-pilot.test -test.v -test.run '^TestC09NativeGovernanceFaultDrill$' -test.timeout 20m; ./c09-pilot.test -test.v -test.run '^TestC09NativeRestartDrill$' -test.timeout 15m; cp -- "$CHARTER_DRILL_OUTPUT/c09-restart.json" "$E/c09-restart.json";;
     race) ./c09-pilot.test -test.v -test.run '^TestC09NativeConcurrencyDrill$' -test.timeout 30m;;
     disposal) ./c09-pilot.test -test.v -test.run '^TestC09NativeDisposalDrill$' -test.timeout 10m;;
     history) ./c09-pilot.test -test.v -test.run '^TestC08NativeHistoryDrill$' -test.timeout 5m;;
@@ -92,6 +92,8 @@ export CHARTER_DRILL_OUTPUT="$E/run/c09-$C04_RUN"
 # same pinned candidate and disposable native stack; each writes its own
 # scenario receipts under the same run root. A failure aborts the guest run.
 ./c09-pilot.test -test.v -test.run '^TestC09NativeGovernanceFaultDrill$' -test.timeout 15m
+./c09-pilot.test -test.v -test.run '^TestC09NativeRestartDrill$' -test.timeout 15m
+cp -- "$CHARTER_DRILL_OUTPUT/c09-restart.json" "$E/c09-restart.json"
 ./c09-pilot.test -test.v -test.run '^TestC09NativeConcurrencyDrill$' -test.timeout 25m
 ./c09-pilot.test -test.v -test.run '^TestC09NativeDisposalDrill$' -test.timeout 10m
 
