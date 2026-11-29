@@ -280,7 +280,7 @@ func clean(err error) error {
 			// absence - callers can errors.Is it instead of string-matching.
 			return ErrObjectAbsent
 		case 401, 403:
-			return &Error{"access denied"}
+			return refusal(&Error{"access denied"}, err)
 		case 409, 412:
 			return &Error{"conflict"}
 		}
@@ -382,7 +382,9 @@ func (c *Client) DeleteVersion(ctx context.Context, key, versionID string) error
 			case 404:
 				return ErrObjectAbsent
 			case 403:
-				return ErrObjectProtected
+				// The sentinel is kept for callers; the Refusal wrapper records
+				// the raw status and service code for receipts (see Refusal).
+				return refusal(ErrObjectProtected, e)
 			}
 		}
 		return clean(e)
