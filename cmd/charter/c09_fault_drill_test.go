@@ -360,6 +360,13 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 	}
 	// The serving entrypoint's gate is a fresh persisted-membership read
 	// (store.Store.IsMember) immediately before every release or delivery.
+	// ensureMembership makes the custodian a persisted project member
+	// through the same table the store writes; scenarios that revoke it
+	// (G01, G02, G04) leave it revoked for the next row to restore.
+	ensureMembership := func() {
+		_, err := owner.Exec(ctx, `INSERT INTO project_members(project_id,tenant_id,user_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING`, project, tenant, custodian.UserID)
+		must(err)
+	}
 	memberCheck := func(gctx context.Context) error {
 		if err := gctx.Err(); err != nil {
 			return err
@@ -511,7 +518,7 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 	// outbound call.
 	sc("G01", func() (string, any) {
 		clearFaults()
-		must(auth.SeedMember(ctx, tenant, project, custodian.UserID))
+		ensureMembership()
 		q := requestFor("G01")
 		r := newRecorder(q.IdempotencyKey)
 		var revokeErr error
@@ -543,7 +550,7 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 	// the release gate, so nothing is released and the capture is preserved.
 	sc("G02", func() (string, any) {
 		clearFaults()
-		must(auth.SeedMember(ctx, tenant, project, custodian.UserID))
+		ensureMembership()
 		q := requestFor("G02")
 		r := newRecorder(q.IdempotencyKey)
 		var revokeErr error
@@ -594,7 +601,7 @@ func TestC09NativeGovernanceFaultDrill(t *testing.T) {
 	// database refuses (constraint class), and a privilege-class refusal.
 	sc("G03", func() (string, any) {
 		clearFaults()
-		must(auth.SeedMember(ctx, tenant, project, custodian.UserID))
+		ensureMembership()
 		results := map[string]any{}
 		pass := true
 		// (a) committed reservation, lost acknowledgment: the turn fails
@@ -660,7 +667,7 @@ CREATE TRIGGER c09_reservation_fault BEFORE INSERT ON evidence_budget_reservatio
 	// admission and before any source-derived context is built, sealed or sent.
 	sc("G04", func() (string, any) {
 		clearFaults()
-		must(auth.SeedMember(ctx, tenant, project, custodian.UserID))
+		ensureMembership()
 		connector, fixture, err := c06RetainedSource(tenant, project, custodian.UserID)
 		must(err)
 		defer fixture.Grant("sp-original-doc", "synthetic-delegate", true)
@@ -757,7 +764,7 @@ CREATE TRIGGER c09_reservation_fault BEFORE INSERT ON evidence_budget_reservatio
 	// or open, and the physical namespace of the turn stays empty.
 	sc("G05", func() (string, any) {
 		clearFaults()
-		must(auth.SeedMember(ctx, tenant, project, custodian.UserID))
+		ensureMembership()
 		q := requestFor("G05")
 		r := newRecorder(q.IdempotencyKey)
 		nw0 := witnessCount()
@@ -796,7 +803,7 @@ CREATE TRIGGER c09_reservation_fault BEFORE INSERT ON evidence_budget_reservatio
 	// conservatively as unknown rather than at the acknowledged cost.
 	sc("G06", func() (string, any) {
 		clearFaults()
-		must(auth.SeedMember(ctx, tenant, project, custodian.UserID))
+		ensureMembership()
 		q := requestFor("G06")
 		r := newRecorder(q.IdempotencyKey)
 		var refused int32
@@ -849,7 +856,7 @@ CREATE TRIGGER c09_reservation_fault BEFORE INSERT ON evidence_budget_reservatio
 	// retried, and the armed reservation settles conservatively as unknown.
 	sc("G07", func() (string, any) {
 		clearFaults()
-		must(auth.SeedMember(ctx, tenant, project, custodian.UserID))
+		ensureMembership()
 		q := requestFor("G07")
 		r := newRecorder(q.IdempotencyKey)
 		var simulated atomic.Int32
@@ -886,7 +893,7 @@ CREATE TRIGGER c09_reservation_fault BEFORE INSERT ON evidence_budget_reservatio
 	// withheld, conservative settlement.
 	sc("G08", func() (string, any) {
 		clearFaults()
-		must(auth.SeedMember(ctx, tenant, project, custodian.UserID))
+		ensureMembership()
 		q := requestFor("G08")
 		r := newRecorder(q.IdempotencyKey)
 		var simulated atomic.Int32
