@@ -11,9 +11,10 @@ while (($#)); do case "$1" in
  --probe-only) mode=probe; shift;;
  --c08-regressions) mode=c08; shift;;
  --disposal-only) mode=disposal; shift;;
+ --lane) (($# >= 2)) || exit 64; case "$2" in workflow|fault|race|disposal|history) mode="lane:$2";; *) echo 'unknown lane' >&2; exit 64;; esac; shift 2;;
  --go) (($# >= 2)) || exit 64; go=$2; shift 2;;
  --weed) (($# >= 2)) || exit 64; weed=$2; shift 2;;
- *) echo 'usage: c09-pilot.sh [--probe-only|--c08-regressions|--disposal-only] --go /pinned/go --weed /pinned/weed' >&2; exit 64;; esac; done
+ *) echo 'usage: c09-pilot.sh [--probe-only|--c08-regressions|--disposal-only|--lane workflow|fault|race|disposal|history] --go /pinned/go --weed /pinned/weed' >&2; exit 64;; esac; done
 [[ -x $go && -x $weed && -d $out && -z $(find "$out" -mindepth 1 -maxdepth 1 -print -quit) ]] || { echo 'require executable pinned tools and a new empty evidence directory' >&2; exit 1; }
 [[ $(sha256sum "$weed" | cut -d' ' -f1) == b0e48a0d0bd26d206cc4e96b3edcfebded8086b47d77f619b9a676f4f51abd36 ]] || { echo 'weed digest mismatch' >&2; exit 1; }
 [[ $($go version) == 'go version go1.24.7 linux/amd64' ]] || { echo 'Go version mismatch' >&2; exit 1; }
@@ -26,18 +27,25 @@ runnerimg=sha256:700238531223c52ae1d664d7568dd343614e8cc9752a11520123519c636f85a
 cleanup(){ local saved=$?; docker rm -f "$runner" "$name" >/dev/null 2>&1 || true; for n in "$runner" "$name"; do if docker container inspect "$n" >/dev/null 2>&1; then printf 'PRESENT %s\n' "$n" >>"$out/teardown-$run.txt"; saved=1; else printf 'absent %s\n' "$n" >>"$out/teardown-$run.txt"; fi; done; rm -rf -- "$root"; if [[ -e $root ]]; then printf 'PRESENT scratch %s\n' "$root" >>"$out/teardown-$run.txt"; saved=1; else printf 'absent scratch %s\n' "$root" >>"$out/teardown-$run.txt"; fi; printf 'finished=%s exit=%s\n' "$(date -u +%FT%TZ)" "$saved" >>"$out/teardown-$run.txt"; exit "$saved"; }
 trap cleanup EXIT
 export GOPROXY=off GOSUMDB=off
-cd "$repo"; mkdir -p "$root/payload" "$root/results/run"
+cd "$repo"; mkdir -p "$root/payload" "$root/results/run" "$root/src"
 for n in "$name" "$runner"; do ! docker container inspect "$n" >/dev/null 2>&1 || { echo "UUID resource collision: $n" >&2; exit 1; }; done
+# The build input is an immutable snapshot of the exact candidate commit, never
+# the live checkout: no concurrent edit of the working tree can reach the
+# binaries, and every staged file is hashed before the guest executes it.
+repo_head=$(git rev-parse HEAD); repo_tree=$(git rev-parse "$repo_head^{tree}")
+[[ $repo_head == "${CHARTER_C09_CANDIDATE:?}" ]] || { echo 'candidate pin mismatch' >&2; exit 1; }
+git archive "$repo_head" | tar -x -C "$root/src"
 p=$root/payload
-cp scripts/retention-lab/{native-probe.py,lab-qualification.py} scripts/provision-runtime-roles.sql "$p/"
-cp "$weed" "$p/weed"; cp scripts/c09-native-guest.sh "$p/run.sh"
-CGO_ENABLED=0 GOTOOLCHAIN=local "$go" build -o "$p/charter" ./cmd/charter
-if [[ $mode != probe ]]; then CGO_ENABLED=0 GOTOOLCHAIN=local "$go" test -tags retention_drill -c -o "$p/c09-pilot.test" ./cmd/charter; fi
+cp "$root/src/scripts/retention-lab/"{native-probe.py,lab-qualification.py} "$root/src/scripts/provision-runtime-roles.sql" "$p/"
+cp "$weed" "$p/weed"; cp "$root/src/scripts/c09-native-guest.sh" "$p/run.sh"
+CGO_ENABLED=0 GOTOOLCHAIN=local "$go" build -C "$root/src" -o "$p/charter" ./cmd/charter
+if [[ $mode != probe ]]; then CGO_ENABLED=0 GOTOOLCHAIN=local "$go" test -C "$root/src" -tags retention_drill -c -o "$p/c09-pilot.test" ./cmd/charter; fi
+printf '%s\n' "$repo_head" >"$p/charter.head" # consumed by the unchanged C08 recovery drill
+printf 'repo_head=%s\nrepo_tree=%s\npayload_source=git-archive:%s\n' "$repo_head" "$repo_tree" "$repo_head" >"$p/source.txt"
+(cd "$p" && find . -maxdepth 1 -type f ! -name MANIFEST.sha256 -printf '%f\n' | sort | xargs sha256sum -- >MANIFEST.sha256)
 c09_require_source "$repo"
-repo_head=$(git rev-parse HEAD); repo_tree=$(git rev-parse HEAD^{tree})
-printf '%s\n' "$repo_head" > "$p/charter.head" # consumed by the unchanged C08 recovery drill
-{ printf 'started=%s\nrun=%s\nmode=%s\nrepo_head=%s\nrepo_tree=%s\nrepo_status=clean\n' "$(date -u +%FT%TZ)" "$run" "$mode" "$repo_head" "$repo_tree"; printf 'go=%s\nweed_sha256=%s\n' "$($go version)" "$(sha256sum "$weed" | cut -d' ' -f1)"; "$weed" version | head -1; printf 'pg_image=%s\nrunner_image=%s\n' "$pgimg" "$runnerimg"; } >"$out/inputs-$run.txt"
-(cd "$p" && sha256sum -- * >"$out/payload-$run.sha256")
+{ printf 'started=%s\nrun=%s\nmode=%s\nrepo_head=%s\nrepo_tree=%s\nrepo_status=clean\npayload_source=git-archive:%s\n' "$(date -u +%FT%TZ)" "$run" "$mode" "$repo_head" "$repo_tree" "$repo_head"; printf 'go=%s\nweed_sha256=%s\n' "$($go version)" "$(sha256sum "$weed" | cut -d' ' -f1)"; "$weed" version | head -1; printf 'pg_image=%s\nrunner_image=%s\nmanifest_sha256=%s\n' "$pgimg" "$runnerimg" "$(sha256sum "$p/MANIFEST.sha256" | cut -d' ' -f1)"; } >"$out/inputs-$run.txt"
+cp "$p/MANIFEST.sha256" "$out/payload-$run.sha256"
 docker image inspect "$pgimg" "$runnerimg" >"$out/images-$run.json"
 export POSTGRES_PASSWORD=$(openssl rand -hex 24)
 docker run --pull=never -d --name "$name" --network none -e POSTGRES_PASSWORD --tmpfs /var/lib/postgresql/data "$pgimg" postgres -c listen_addresses=127.0.0.1 -p 55439 >"$out/events-$run.log"
@@ -76,7 +84,7 @@ p=pathlib.Path(sys.argv[1]); s=p.read_text(errors='replace')
 for x in sys.argv[2:]: s=s.replace(x,'[REDACTED]')
 p.write_text(s)
 PY
-for f in "$root/results/run"/native-*.json "$root/results/run"/qualification-*.json; do [[ -f $f ]] && cp "$f" "$out/"; done
+for f in "$root/results/run"/native-*.json "$root/results/run"/qualification-*.json "$root/results/run"/binary-binding.json; do [[ -f $f ]] && cp "$f" "$out/"; done
 # A failed guest run keeps every receipt it managed to write (scenario
 # dispositions for the lanes that completed and the partial state of the
 # lane that failed); without this the scratch teardown erased them and the
@@ -100,6 +108,12 @@ if [[ $mode == c08 ]]; then
   printf 'C08 native regressions complete; not a C09 qualification run\n' >"$out/status.txt"
   exit 0
 fi
+if [[ $mode == lane:* ]]; then
+  cp -a -- "$root/results/run" "$out/lane-receipts"
+  [[ -s "$out/lane-receipts/binary-binding.json" ]] || { echo 'missing binary binding receipt' >&2; exit 2; }
+  printf 'Lane %s only completed; NOT a C09 qualification run (no full matrix, offline or independent gates ran).\n' "${mode#lane:}" >"$out/status.txt"
+  exit 0
+fi
 fixture_dir="$root/results/run/c09-$runshort"
 for f in c09-transport.json c09-anchor.txt c09-workflow.json c09-hold-release.json c09-replacement.json c09-replacement-anchor.txt c08-history-transport.json c08-history-export.json c09-faults.json c09-races.json c09-disposal.json; do
   [[ -s "$fixture_dir/$f" ]] || { printf 'missing required output: %s\n' "$f" >&2; exit 2; }
@@ -117,7 +131,7 @@ C09_GO="$go" "$repo/scripts/c09-offline.sh" "$out/c09-transport.json" "$out/c09-
  --historical "$out/c08-history-transport.json" "$out/c09-historical-anchor.txt"
 offline_rc=$?
 matrix_rc=0
-python3 "$repo/scripts/c09-matrix-status.py" "$out" >"$out/matrix-status.txt" 2>"$out/matrix-status.err" || matrix_rc=$?
+python3 "$repo/scripts/c09-matrix-status.py" "$out" "$repo/docs/c09-qualification-matrix-v1.tsv" >"$out/matrix-status.txt" 2>"$out/matrix-status.err" || matrix_rc=$?
 set -e
 if [[ "$offline_rc" != 0 || "$matrix_rc" != 0 ]]; then
   printf 'offline_exit=%s\nmatrix_exit=%s\nfull_matrix=INCOMPLETE\nqualification=NOT_QUALIFIED\n' "$offline_rc" "$matrix_rc" >"$out/full-scope-status.txt"
