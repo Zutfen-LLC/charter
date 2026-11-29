@@ -218,9 +218,9 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 		sum := sha256.Sum256(raw)
 		expectedDigests[name] = hex.EncodeToString(sum[:])
 	}
-	localRequestBytes, err := evidence.RenderRequest(evidence.Destination{ModelID: "deterministic-a"}, fixtureInputs["local_input"], []evidence.Source{{ID: "sp-original-doc", External: &evidence.ExternalSource{ProviderVersion: "1.0"}, Bytes: fixtureInputs["source_excerpt"]}})
+	localRequestBytes, err := evidence.RenderRequest(evidence.Destination{Provider: "charter-synthetic", EndpointID: "in-process-c09-local", ModelID: "deterministic-a"}, fixtureInputs["local_input"], []evidence.Source{{ID: "sp-original-doc", External: &evidence.ExternalSource{ProviderVersion: "1.0"}, Bytes: fixtureInputs["source_excerpt"]}})
 	must(err)
-	hostedRequestBytes, err := evidence.RenderRequest(evidence.Destination{ModelID: "deterministic-b-hosted"}, fixtureInputs["hosted_input"], nil)
+	hostedRequestBytes, err := evidence.RenderRequest(evidence.Destination{Provider: "charter-synthetic", EndpointID: "in-process-c09-hosted", ModelID: "deterministic-b-hosted"}, fixtureInputs["hosted_input"], []evidence.Source{{ID: "sp-original-doc", External: &evidence.ExternalSource{ProviderVersion: "1.0"}, Bytes: fixtureInputs["source_excerpt"]}})
 	must(err)
 	expectedDigests["local_provider_request"] = strings.TrimPrefix(evidence.SHA256(localRequestBytes), "sha256:")
 	expectedDigests["hosted_provider_request"] = strings.TrimPrefix(evidence.SHA256(hostedRequestBytes), "sha256:")
@@ -256,11 +256,7 @@ func runC09Workflow(t *testing.T, ctx context.Context, c config.Config, owner *p
 	if len(witnessSnapshot) != 2 || witnessSnapshot[0].Attempt != 1 || witnessSnapshot[1].Attempt != 1 || witnessSnapshot[0].RouteID != "det-a" || witnessSnapshot[1].RouteID != "hosted-test" || witnessSnapshot[0].ObservedAt.IsZero() || witnessSnapshot[1].ObservedAt.IsZero() {
 		t.Fatalf("provider witness sequence/identity mismatch: %+v", witnessSnapshot)
 	}
-	localReq, e := evidence.RenderRequest(evidence.Destination{Provider: "charter-synthetic", EndpointID: "in-process-c09-local", ModelID: "deterministic-a"}, fixtureInputs["local_input"], []evidence.Source{{ID: "sp-original-doc", External: &evidence.ExternalSource{ProviderVersion: "1.0"}, Bytes: fixtureInputs["source_excerpt"]}})
-	if e != nil {
-		t.Fatal(e)
-	}
-	localSum := sha256.Sum256(localReq)
+	localSum := sha256.Sum256(localRequestBytes)
 	if witnessSnapshot[0].RequestSHA256 != hex.EncodeToString(localSum[:]) {
 		t.Fatal("provider witness bytes differ from sealed local request")
 	}
