@@ -1,0 +1,6 @@
+{"case":"conditional-create","conflicts":7,"exact_bytes_and_lock":true,"exact_refs":1,"other":0,"trial":0,"wins":1,"writers":8}
+{"case":"conditional-create","conflicts":7,"exact_bytes_and_lock":true,"exact_refs":1,"other":0,"trial":1,"wins":1,"writers":8}
+{"case":"conditional-create","conflicts":7,"exact_bytes_and_lock":true,"exact_refs":1,"other":0,"trial":2,"wins":1,"writers":8}
+{"ambiguous_create":true,"case":"lost-ack","exact_bytes_and_lock":true,"exact_refs":1,"upstream_http":200}
+{"both_versions_listed":true,"case":"versioned-delete-marker","conditional_recreate":true,"delete_marker_ack":true,"markers":1,"old_exact_readable":true,"protected_exact_delete_denied":true}
+{"case":"quiescent-list","exact_root_in_broad":true,"exact_root_in_slash":false,"page_union_equals_transport":true,"pages_max_keys_1":9,"sibling_in_broad":true,"versions_and_markers":9}
