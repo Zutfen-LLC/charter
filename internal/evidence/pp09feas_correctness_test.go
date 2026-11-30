@@ -44,7 +44,7 @@ func (s *scStore) Read(ctx context.Context, k, id string) (s3transport.Version, 
 	return s.retainedMemory.Read(ctx, k, id)
 }
 func (s *scStore) all(prefix string) []s3transport.Ref {
-	refs, _ := s.retainedMemory.Versions(nil, prefix)
+	refs, _ := s.retainedMemory.Versions(context.TODO(), prefix)
 	for _, x := range s.extra {
 		if strings.HasPrefix(x.Key, prefix) {
 			refs = append(refs, x)

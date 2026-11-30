@@ -6,8 +6,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
-	"fmt"
-	"sort"
 	"time"
 
 	"github.com/Zutfen-LLC/charter/internal/evidence/s3transport"
@@ -117,47 +115,3 @@ func (b *RetentionBackend) seedTurn(ctx context.Context, w pp09Writer, tenant, p
 	_, err = w.Create(ctx, c.Slot, raw, until)
 	return ref, err
 }
-
-// ---- in-memory paged store (fake) with page-stream fault injection --------
-
-type pagedMem struct {
-	*retainedMemory
-	fault func(call int, p *listPage)
-	calls int
-}
-
-func (m *pagedMem) Page(_ context.Context, prefix, keyM, verM string, max int) (listPage, error) {
-	all, _ := m.retainedMemory.Versions(nil, prefix)
-	sort.Slice(all, func(i, j int) bool {
-		if all[i].Key != all[j].Key {
-			return all[i].Key < all[j].Key
-		}
-		return all[i].VersionID < all[j].VersionID
-	})
-	i := 0
-	if keyM != "" {
-		for i < len(all) && (all[i].Key < keyM || all[i].Key == keyM && all[i].VersionID <= verM) {
-			i++
-		}
-	}
-	end, trunc := i+max, true
-	if end >= len(all) {
-		end, trunc = len(all), false
-	}
-	p := listPage{Refs: append([]s3transport.Ref(nil), all[i:end]...), Truncated: &trunc}
-	if trunc {
-		k, v := all[end-1].Key, all[end-1].VersionID
-		p.NextKey, p.NextVer = &k, &v
-	}
-	m.calls++
-	if m.fault != nil {
-		m.fault(m.calls, &p)
-	}
-	return p, nil
-}
-
-func (m *pagedMem) Versions(ctx context.Context, prefix string) ([]s3transport.Ref, error) {
-	return m.retainedMemory.Versions(ctx, prefix)
-}
-
-var _ = fmt.Sprintf
