@@ -135,13 +135,16 @@ func TestPP09C4LossOfIndependentAuthority(t *testing.T) {
 
 func TestPP09C5SeparationOfRestorationDomains(t *testing.T) {
 	l := newLab(t)
-	l.admitOK(t, req("t1", "turn-001", "a1", "req-a1", 1))
-	l.admitOK(t, req("t1", "turn-001", "a2", "req-a2", 2))
 	ctx := mustCtx(t)
+	// Snapshot the EMPTY logical state, then commit members: the restore
+	// below rolls the ledger back to the pre-commit state while the
+	// journal (independent domain) stays current and ahead.
 	snap, err := l.ledger.Snapshot(ctx)
 	if err != nil {
 		t.Fatalf("snapshot: %v", err)
 	}
+	l.admitOK(t, req("t1", "turn-001", "a1", "req-a1", 1))
+	l.admitOK(t, req("t1", "turn-001", "a2", "req-a2", 2))
 	journalBefore, err := os.ReadFile(l.journal.Path())
 	if err != nil {
 		t.Fatalf("journal read: %v", err)

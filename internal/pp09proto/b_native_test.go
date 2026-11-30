@@ -71,9 +71,20 @@ func TestPP09B2IndependentNativeVeto(t *testing.T) {
 		t.Fatalf("unexpected readback failure shape: %v", err)
 	}
 	cancel()
-	// The full protocol path vetoes: no membership, journal record or effect.
+	// The full protocol path vetoes: stage the target first, arm its exact
+	// read failure, then resume the protocol by request identity.
+	r3 := req("t1", "turn-001", "a3", "req-a3", 3)
+	res3, err := l.service.reserve(ctx, r3)
+	if err != nil {
+		t.Fatalf("reserve a3: %v", err)
+	}
+	staged3, err := l.service.stage(ctx, res3, r3)
+	if err != nil {
+		t.Fatalf("stage a3: %v", err)
+	}
+	l.native.relay.FailRead(staged3.key, staged3.versionID, -1)
 	ctx2 := mustCtx(t)
-	if _, err := l.service.Admit(ctx2, req("t1", "turn-001", "a3", "req-a3", 3)); err == nil {
+	if _, err := l.service.Admit(ctx2, r3); err == nil {
 		t.Fatal("admission must be vetoed")
 	} else if !strings.Contains(err.Error(), "native evidence veto") {
 		t.Fatalf("veto classification missing: %v", err)

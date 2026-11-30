@@ -86,37 +86,43 @@ func TestPP09D2SingleGrantConsumption(t *testing.T) {
 
 func TestPP09D3NoDuplicateLogicalPublication(t *testing.T) {
 	l := newLab(t)
+	ctx := mustCtx(t)
 	// Interrupt at every later protocol point and recover: exactly one
 	// admission row, head advance, journal record and effect per operation.
-	for _, point := range []string{"after_stage", "after_readback", "after_commit", "after_journal", "after_grant", "after_dispatch_ack"} {
+	for i, point := range []string{"after_stage", "after_readback", "after_commit", "after_journal", "after_grant", "after_dispatch_ack"} {
+		r := req("t1", "turn-001", "a1", "req-d3", 1)
+		// Each crash point uses its own request; the assertions are that
+		// the durable effects grow by exactly one per operation no matter
+		// where the interruption happened.
+		r.RequestID = "req-d3-" + point
+		r.Slot = "s" + string(rune('a'+i))
 		l.service.ArmCrash(point)
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		_, err := l.service.Admit(ctx, req("t1", "turn-001", "a1", "req-a1", 1))
+		ctx2, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		_, err := l.service.Admit(ctx2, r)
 		if !IsCrash(err) {
 			t.Fatalf("%s: interrupt: %v", point, err)
 		}
 		cancel()
 		// Retry to completion through a fresh service instance.
 		svc := NewService(l.ledger, l.native, l.journal, l.receiver, l.metrics)
-		if _, rerr := svc.Recover(mustCtx(t)); rerr != nil {
+		if _, rerr := svc.Recover(ctx); rerr != nil {
 			t.Fatalf("%s: recover: %v", point, rerr)
 		}
-		l.admitOK(t, req("t1", "turn-001", "a1", "req-a1", 1))
-		ctx2 := mustCtx(t)
-		adm, _ := l.ledger.Admission(ctx2, "t1", "turn-001", "a1")
+		l.admitOK(t, r)
+		adm, _ := l.ledger.Admission(ctx, "t1", "turn-001", r.Slot)
 		if adm == nil {
 			t.Fatalf("%s: membership missing", point)
 		}
-		head, _, _ := l.ledger.TurnHead(ctx2, "t1", "turn-001")
-		if head != 1 {
-			t.Fatalf("%s: head %d, want 1", point, head)
+		if commits, _ := l.journal.Commits(); len(commits) != i+1 {
+			t.Fatalf("%s: journal commits %d, want %d", point, len(commits), i+1)
 		}
-		if commits, _ := l.journal.Commits(); len(commits) != 1 {
-			t.Fatalf("%s: journal commits %d, want 1", point, len(commits))
+		if n, _ := l.receiver.EffectCount(); n != i+1 {
+			t.Fatalf("%s: effects %d, want %d", point, n, i+1)
 		}
-		if n, _ := l.receiver.EffectCount(); n != 1 {
-			t.Fatalf("%s: effects %d, want 1", point, n)
-		}
+	}
+	head, _, _ := l.ledger.TurnHead(ctx, "t1", "turn-001")
+	if head != 6 {
+		t.Fatalf("head %d, want 6", head)
 	}
 }
 

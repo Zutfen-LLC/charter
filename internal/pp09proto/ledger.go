@@ -513,8 +513,9 @@ func (l *Ledger) CommitAdmission(ctx context.Context, a AdmissionRow, refs []Ref
 	}
 	if res == nil {
 		// Fixture admissions (harness or journal repair path) have no
-		// reservation; insert the turn row directly.
-		if _, err := tx.Exec(ctx, `INSERT INTO turns(tenant, turn, head, terminal, epoch) VALUES($1,$2,$3,false,$4) ON CONFLICT (tenant, turn) DO NOTHING`, a.Tenant, a.Turn, a.Sequence, a.Epoch); err != nil {
+		// reservation; seed the turn row at the EXPECTED head so the CAS
+		// below advances it exactly once.
+		if _, err := tx.Exec(ctx, `INSERT INTO turns(tenant, turn, head, terminal, epoch) VALUES($1,$2,$3,false,$4) ON CONFLICT (tenant, turn) DO NOTHING`, a.Tenant, a.Turn, a.ExpectedHead, a.Epoch); err != nil {
 			return err
 		}
 	} else if res.Status == resCommitted || res.Status == resDelivered {
@@ -707,6 +708,19 @@ func (l *Ledger) Obligations(ctx context.Context) ([]ObligationRow, error) {
 		out = append(out, o)
 	}
 	return out, rows.Err()
+}
+
+// ObligationsByOpID loads one obligation.
+func (l *Ledger) ObligationsByOpID(ctx context.Context, opID string) (*ObligationRow, error) {
+	var o ObligationRow
+	err := l.pool.QueryRow(ctx, `SELECT op_id, journal_seq, grant_digest, state, attempts FROM dispatch_obligations WHERE op_id=$1`, opID).Scan(&o.OpID, &o.JournalSeq, &o.GrantDigest, &o.State, &o.Attempts)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &o, nil
 }
 
 // SetObligationState transitions an obligation state.

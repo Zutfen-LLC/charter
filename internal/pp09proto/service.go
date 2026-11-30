@@ -312,6 +312,13 @@ func (s *Service) resolveLostACK(ctx context.Context, res *ReservationRow, req A
 	s.Metrics.add("native_lost_ack_resolutions", 1)
 	refs, err := s.Native.rt.Versions(ctx, key)
 	if err != nil {
+		// One bounded retry: the read-only observation is safe to repeat,
+		// and stale keep-alive connections after a backend restart fail
+		// exactly once before the pool refreshes.
+		time.Sleep(200 * time.Millisecond)
+		refs, err = s.Native.rt.Versions(ctx, key)
+	}
+	if err != nil {
 		_ = s.Ledger.UpdateReservationStatus(ctx, res.OpID, resAmbiguous)
 		return nil, fmt.Errorf("pp09proto: lost-ACK reconciliation failed: %w", err)
 	}
@@ -676,6 +683,11 @@ func (s *Service) Recover(ctx context.Context) (*RecoveryReport, error) {
 			// Committed but not delivered: journal the commitment if its
 			// append was interrupted (from the authoritative ledger row),
 			// then dispatch under the current grant exactly once.
+			// Uncertain acceptances are resolved by the dedicated loop
+			// below (receiver-log consultation, never a blind resend).
+			if ob, _ := s.Ledger.ObligationsByOpID(ctx, res.OpID); ob != nil && ob.State == obUncertain {
+				continue
+			}
 			rec, ok, err := s.Journal.Lookup(res.OpID)
 			if err != nil {
 				report.Errors = append(report.Errors, err.Error())

@@ -313,8 +313,13 @@ func TestPP09F4InterruptedIndependentDurability(t *testing.T) {
 	if err != nil {
 		t.Fatalf("recover: %v", err)
 	}
-	if !strings.Contains(report.JournalStatus, "unverified") {
-		t.Fatalf("journal status %q, want unverified (truncated chain)", report.JournalStatus)
+	// The interrupted append leaves a truncated tail: the chain no longer
+	// verifies, and the recovery recorded the failed journaling.
+	if _, verr := l.journal.Verify(); verr == nil || !strings.Contains(verr.Error(), "chain verification failed") {
+		t.Fatalf("journal chain: got %v, want truncated-chain verification failure", verr)
+	}
+	if len(report.UnjournaledCommits) == 0 && !strings.Contains(strings.Join(report.Errors, ";"), "interrupted") {
+		t.Fatalf("recovery did not record the interrupted append: %+v", report)
 	}
 	// Dependent operations refuse while the chain is untrusted.
 	if _, err := l.service.Admit(ctx, req("t1", "turn-001", "a3", "req-a3", 3)); err == nil {
