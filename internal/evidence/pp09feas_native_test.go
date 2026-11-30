@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -164,19 +165,6 @@ func envInt(k string, d int) int {
 	return d
 }
 
-func pcts(d []time.Duration) map[string]float64 {
-	if len(d) == 0 {
-		return nil
-	}
-	s := append([]time.Duration(nil), d...)
-	sort.Slice(s, func(i, j int) bool { return s[i] < s[j] })
-	at := func(p float64) float64 {
-		i := int(p * float64(len(s)-1))
-		return float64(s[i]) / 1e6
-	}
-	return map[string]float64{"n": float64(len(s)), "p50_ms": at(.5), "p95_ms": at(.95), "p99_ms": at(.99), "max_ms": float64(s[len(s)-1]) / 1e6}
-}
-
 func vmHWMkB() int {
 	raw, _ := os.ReadFile("/proc/self/status")
 	for _, l := range strings.Split(string(raw), "\n") {
@@ -255,9 +243,7 @@ func ms(d time.Duration) float64 { return float64(d) / 1e6 }
 // TestPP09NativeLadder: seed the hot tenant to PP09_TURNS complete turns, then
 // measure the corrected R1 candidate and the exhaustive oracle.
 func TestPP09NativeLadder(t *testing.T) {
-	if os.Getenv("PP09_PRIV") == "" {
-		t.Skip("PP09_PRIV not set")
-	}
+	needNative(t)
 	e := newNenv(t)
 	ctx := context.Background()
 	tenant := os.Getenv("PP09_TENANT")
@@ -284,9 +270,19 @@ func TestPP09NativeLadder(t *testing.T) {
 		e.m.readLat = nil
 		e.m.lat.Unlock()
 		s0 := e.m.snap()
+		var timeouts int
+		var toObs []time.Duration
 		heap, g := sample(func() {
 			for r := 0; r < reps; r++ {
-				ents, st, err := e.b.r1Read(ctx, e.pg, tenant, target, r1Opts{Workers: w, Limits: lim})
+				rc, cancel := opCtx(ctx)
+				t0 := time.Now()
+				ents, st, err := e.b.r1Read(rc, e.pg, tenant, target, r1Opts{Workers: w, Limits: lim})
+				cancel()
+				if errors.Is(err, context.DeadlineExceeded) && opDeadline() > 0 {
+					timeouts++ // recorded, never dropped: the attempt and its elapsed time stay in the record
+					toObs = append(toObs, time.Since(t0))
+					continue
+				}
 				if err != nil || len(ents) != 2 {
 					rerr = fmt.Errorf("entries=%d err=%v", len(ents), err)
 					return
@@ -306,7 +302,7 @@ func TestPP09NativeLadder(t *testing.T) {
 			"total": pcts(walls), "census_list": pcts(cens), "verify": pcts(vers), "target_chain": pcts(tgts),
 			"pages_per_op": float64(d.pages) / float64(reps), "refs_per_op": float64(d.refs) / float64(reps), "exact_reads_per_op": float64(d.reads) / float64(reps), "http_requests_per_op": float64(d.pages)/float64(reps) + 2*float64(d.reads)/float64(reps),
 			"bytes_read_per_op": float64(d.bytes) / float64(reps), "admission_groups": last.Groups, "census_pages": last.Census.Pages, "max_page_refs": last.Census.MaxPageRefs,
-			"read_lat": pcts(readLat), "peak_heap_inuse_mb": float64(heap) / 1e6, "peak_goroutines": g, "vmhwm_mb": float64(vmHWMkB()) / 1024, "fixture": "complete(4 refs/turn)"})
+			"read_lat": pcts(readLat), "peak_heap_inuse_mb": float64(heap) / 1e6, "peak_goroutines": g, "vmhwm_mb": float64(vmHWMkB()) / 1024, "fixture": "complete(4 refs/turn)", "deadline": deadlineLabel(), "attempts": reps, "timeouts": timeouts, "timeout_elapsed_ms": obsMs(toObs)})
 	}
 	// oracle (legacy exhaustive read) equivalence + cost, bounded by the legacy 100k-ref cap.
 	var owalls []time.Duration

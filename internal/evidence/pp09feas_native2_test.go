@@ -117,9 +117,7 @@ func weedCPU() (ticks, rssKB int64) {
 
 // TestPP09NativePhases runs optional measurement phases (PP09_PHASE=a,b,...).
 func TestPP09NativePhases(t *testing.T) {
-	if os.Getenv("PP09_PRIV") == "" {
-		t.Skip("PP09_PRIV not set")
-	}
+	needNative(t)
 	e := newNenv(t)
 	ctx := context.Background()
 	phases := map[string]bool{}
@@ -265,64 +263,27 @@ func TestPP09NativePhases(t *testing.T) {
 		e.emit(map[string]any{"kind": "legacy_discoverRecovery", "states": len(st), "err": fmt.Sprint(err), "wall_ms": ms(time.Since(t0)), "note": "whole-deployment Versions, capped at 100k refs; includes listing of everything in the bucket"})
 	}
 	if phases["contention"] {
-		type op struct{ wait, svc, total time.Duration }
-		run := func(label string, submitters, perSub int, tenantOf func(i int) string, turnOf func(tn string) string, lockPerTenant bool) {
-			locks := map[string]*sync.Mutex{}
-			for _, tn := range append([]string{hot}, xt...) {
-				locks[tn] = &sync.Mutex{}
-			}
-			var mu sync.Mutex
-			var ops []op
-			var fails atomic.Int64
-			var depthMax atomic.Int64
-			var waiting atomic.Int64
-			t0 := time.Now()
-			var wg sync.WaitGroup
-			for s := 0; s < submitters; s++ {
-				wg.Add(1)
-				go func(s int) {
-					defer wg.Done()
-					tn := tenantOf(s)
-					for k := 0; k < perSub; k++ {
-						arrive := time.Now()
-						n := waiting.Add(1)
-						for {
-							m := depthMax.Load()
-							if n <= m || depthMax.CompareAndSwap(m, n) {
-								break
-							}
-						}
-						locks[tn].Lock() // model of the per-tenant protection lock: held for the whole census+verify
-						got := time.Now()
-						cctx, cancel := context.WithTimeout(ctx, 5*time.Second) // existing evidence-operation bound
-						ents, _, err := e.b.r1Read(cctx, e.pg, tn, turnOf(tn), r1Opts{Workers: 8, Limits: lim})
-						cancel()
-						done := time.Now()
-						locks[tn].Unlock()
-						waiting.Add(-1)
-						if err != nil || len(ents) != 2 {
-							fails.Add(1)
-						}
-						mu.Lock()
-						ops = append(ops, op{got.Sub(arrive), done.Sub(got), done.Sub(arrive)})
-						mu.Unlock()
-					}
-				}(s)
-			}
-			wg.Wait()
-			wall := time.Since(t0)
-			var w, sv, tot []time.Duration
-			for _, o := range ops {
-				w, sv, tot = append(w, o.wait), append(sv, o.svc), append(tot, o.total)
-			}
-			e.emit(map[string]any{"kind": "contention", "label": label, "submitters": submitters, "ops": len(ops), "failures_5s_or_error": fails.Load(), "wall_ms": ms(wall), "achieved_ops_per_s": float64(len(ops)) / wall.Seconds(),
-				"service": pcts(sv), "lock_wait": pcts(w), "arrival_to_response": pcts(tot), "max_in_flight_incl_queued": depthMax.Load(), "lock_occupancy_fraction_per_tenant": 0})
+		// Deadline-bound arm when PP09_DEADLINE is set (arrival-to-deadline, so lock wait consumes it,
+		// as the production evidence context does); otherwise an uncapped diagnostic. Either way the
+		// tenant "lock" is an in-process model, NOT the production fence or PostgreSQL.
+		run := func(label string, submitters, perSub int, tenantOf func(int) string, turnOf func(string) string) {
+			res := runContention(submitters, perSub, tenantOf, func(c context.Context, sub int) error {
+				tn := tenantOf(sub)
+				ents, _, err := e.b.r1Read(c, e.pg, tn, turnOf(tn), r1Opts{Workers: 8, Limits: lim})
+				if err == nil && len(ents) != 2 {
+					return fmt.Errorf("unexpected entries %d", len(ents))
+				}
+				return err
+			}, opDeadline())
+			rec := res.record()
+			rec["kind"], rec["label"], rec["submitters"], rec["deadline"], rec["model"] = "contention", label, submitters, deadlineLabel(), "in-process mutex stands in for tenant lock; production fence not exercised"
+			e.emit(rec)
 		}
 		for _, s := range []int{1, 4, 8} {
-			run(fmt.Sprintf("same-tenant hot(4000) x%d", s), s, 3, func(int) string { return hot }, func(string) string { return "t002000" }, true)
+			run(fmt.Sprintf("same-tenant hot(4000) x%d", s), s, 3, func(int) string { return hot }, func(string) string { return "t002000" })
 		}
 		for _, s := range []int{4, 8} {
-			run(fmt.Sprintf("cross-tenant 8x500 spread, %d submitters", s), s, 3, func(i int) string { return xt[i%8] }, func(string) string { return "t000250" }, true)
+			run(fmt.Sprintf("cross-tenant 8x500 spread, %d submitters", s), s, 3, func(i int) string { return xt[i%8] }, func(string) string { return "t000250" })
 		}
 	}
 	t.Log("phases done")
