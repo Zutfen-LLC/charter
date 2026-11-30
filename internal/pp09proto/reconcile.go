@@ -275,6 +275,10 @@ type IntegrityResult struct {
 }
 
 func (r *Reconciler) DecisionScopedIntegrity(ctx context.Context, tenant, turn string) (*IntegrityResult, error) {
+	if r.QuarantineCheck != nil && r.QuarantineCheck(tenant+"/"+turn) {
+		r.metrics.add("integrity_quarantine_refusals", 1)
+		return &IntegrityResult{Refusals: []string{"scope " + tenant + "/" + turn + " is quarantined by an open incident"}}, nil
+	}
 	deps, err := r.Closure(ctx, tenant, turn)
 	if err != nil {
 		return nil, err

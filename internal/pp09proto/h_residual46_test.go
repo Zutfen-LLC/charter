@@ -50,13 +50,20 @@ func TestPP09H1DetectableMissingExpectedMembership(t *testing.T) {
 	if len(report.MissingMembership) != 1 {
 		t.Fatalf("missing membership not detected: %+v", report)
 	}
-	// Never a silent absence: the member is missing-expected, not absent.
+	// Never a silent absence: the membership row is gone (no present or
+	// pending classification for the slot), and the surviving physical
+	// version is explicitly accounted as an orphan, not as membership.
 	reports, _, err := l.reconciler.ReconcileTurn(ctx, "t1", "turn-010")
 	if err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
-	if len(reports) != 0 {
-		t.Fatalf("lost member still reported from the restored ledger: %+v", reports)
+	for _, rep := range reports {
+		if rep.Slot == "n1" {
+			t.Fatalf("lost member still classified as membership: %+v", rep)
+		}
+		if rep.State == StatePresent || rep.State == StatePending {
+			t.Fatalf("unexpected membership classification after loss: %+v", rep)
+		}
 	}
 	// The journal still proves the member: its transition data is intact.
 	rec, ok, _ := l.journal.Lookup(report.MissingMembership[0])

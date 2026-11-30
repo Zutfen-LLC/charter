@@ -71,19 +71,19 @@ func TestPP09B2IndependentNativeVeto(t *testing.T) {
 		t.Fatalf("unexpected readback failure shape: %v", err)
 	}
 	cancel()
+	ctx2 := mustCtx(t)
 	// The full protocol path vetoes: stage the target first, arm its exact
 	// read failure, then resume the protocol by request identity.
 	r3 := req("t1", "turn-001", "a3", "req-a3", 3)
-	res3, err := l.service.reserve(ctx, r3)
+	res3, err := l.service.reserve(ctx2, r3)
 	if err != nil {
 		t.Fatalf("reserve a3: %v", err)
 	}
-	staged3, err := l.service.stage(ctx, res3, r3)
+	staged3, err := l.service.stage(ctx2, res3, r3)
 	if err != nil {
 		t.Fatalf("stage a3: %v", err)
 	}
 	l.native.relay.FailRead(staged3.key, staged3.versionID, -1)
-	ctx2 := mustCtx(t)
 	if _, err := l.service.Admit(ctx2, r3); err == nil {
 		t.Fatal("admission must be vetoed")
 	} else if !strings.Contains(err.Error(), "native evidence veto") {
@@ -216,14 +216,7 @@ func TestPP09B5ExactIdentityRestorationLimit(t *testing.T) {
 	if _, err := l.native.rt.Read(ctx, fixture.Key, fixture.VersionID); !errors.Is(err, s3transport.ErrObjectAbsent) {
 		t.Fatalf("expected verified absence, got %v", err)
 	}
-	// Re-uploading equal bytes produces a NEW version identity: not a
-	// restoration. The refusal is the demonstrated property.
-	err := l.reconciler.RestoreExactIdentity(ctx, fixture.Key, fixture.VersionID, fixtureBody)
-	if err == nil || !strings.Contains(err.Error(), "refused") {
-		t.Fatalf("restoration must refuse: %v", err)
-	}
-	// Dependent readiness refuses: the expected-set no longer reports the
-	// member present and plan-backed disposal is the only legitimate state.
+	// The expected-set classifies the disposed member as a plan-backed gap.
 	reports, _, err := l.reconciler.ReconcileTurn(ctx, "t2", "turn-003")
 	if err != nil {
 		t.Fatalf("reconcile: %v", err)
@@ -239,6 +232,13 @@ func TestPP09B5ExactIdentityRestorationLimit(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("disposed member missing from reconciliation: %+v", reports)
+	}
+	// Re-uploading equal bytes produces a NEW version identity: not a
+	// restoration. The refusal is the demonstrated property (the attempt
+	// leaves the new version as further unaccounted debris, which the
+	// expected-set then reports rather than accepting as a restore).
+	if err := l.reconciler.RestoreExactIdentity(ctx, fixture.Key, fixture.VersionID, fixtureBody); err == nil || !strings.Contains(err.Error(), "refused") {
+		t.Fatalf("restoration must refuse: %v", err)
 	}
 }
 

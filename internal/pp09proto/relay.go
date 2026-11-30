@@ -34,7 +34,10 @@ type Relay struct {
 func newRelay(target *url.URL, m *Metrics) (*Relay, error) {
 	r := &Relay{metrics: m, failReads: map[string]int{}, dropPuts: map[string]int{}}
 	proxy := httputil.NewSingleHostReverseProxy(target)
-	proxy.Transport = &http.Transport{}
+	// Keep-alives are disabled toward the backend: a restarted native
+	// instance (rollback drills) otherwise strands the pooled relay
+	// connections, and the prototype has no idle-connection reaper.
+	proxy.Transport = &http.Transport{DisableKeepAlives: true}
 	proxy.ModifyResponse = func(resp *http.Response) error {
 		if resp.Request != nil && resp.Request.Method == http.MethodPut {
 			key := objectKey(resp.Request)
