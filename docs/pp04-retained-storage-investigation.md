@@ -8,6 +8,8 @@
 | Audited baseline | `06c66d9344a298f343e288152e9705d070e7d26c` |
 | Gate | Independent maintainer design review. Nothing here is implemented, merged or closed. |
 
+> Historical investigation at `f218f0712832b6ac5f878328bf93120fc39e6f02`. The measurements and limitations below are retained as recorded. The [revised R1 ADR](pp04-retained-storage-adr.md) supersedes the design recommendations and stage gates in §§7–11, including the hint-only equivalence claim, whole-namespace fallback, counting proposal and rollback. See the [revised PP09 acceptance specification](pp09-retained-storage-acceptance.md).
+
 Evidence labels used throughout: **[M]** measured in this campaign, **[P]** projection from measured constants, **[J]** architectural judgment.
 
 ---
