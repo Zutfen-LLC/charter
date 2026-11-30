@@ -135,7 +135,7 @@ func TestPP09E3RelevantGapsPreventEffects(t *testing.T) {
 	// (1) Unknown reference: a turn reference pointing at an unknown
 	// version.
 	_, err := l.ledger.pool.Exec(ctx, `INSERT INTO v2.turn_refs(tenant, turn, slot, ref_key, ref_version) VALUES($1,$2,$3,$4,$5)`,
-		"t1", "turn-001", "a2", Key(testDeployment, "t1", "turn-001", "a2"), "unknown-version-id")
+		"t1", "turn-001", "a2", Key(l.deployment, "t1", "turn-001", "a2"), "unknown-version-id")
 	if err != nil {
 		t.Fatalf("fixture: %v", err)
 	}

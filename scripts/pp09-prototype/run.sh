@@ -12,7 +12,8 @@ set -Eeuo pipefail
 umask 077
 [[ $# == 2 && $2 = /* && ! -e $2 ]]
 weed=$(realpath "$1"); out=$(realpath -m "$2")
-root=$(git -C "$(dirname "$0")/../../.." rev-parse --show-toplevel)
+root=$(cd "$(dirname "$0")/../.." && pwd)
+[[ -f "$root/go.mod" ]] || { echo "repository root not found at $root" >&2; exit 1; }
 [[ $out != "$root"/* && $out != "$root" ]]
 want=b0e48a0d0bd26d206cc4e96b3edcfebded8086b47d77f619b9a676f4f51abd36
 [[ $(sha256sum "$weed" | cut -d' ' -f1) == "$want" ]] || { echo 'weed hash mismatch' >&2; exit 1; }
@@ -53,16 +54,16 @@ done
 docker exec "$pg" pg_isready -U pp09proto -d postgres >/dev/null
 
 # The shared ports must be free inside the toolchain container's view.
-docker run --rm --network "$net" \
+docker run --rm --network "$net" --user "$(id -u):$(id -g)" \
   -v "$root:/src:ro" \
   -v "$weed:/opt/weed/weed:ro" \
   -v "$out:/out" \
   -v /home/zutfen/go/pkg/mod:/gomod:ro \
   -w /src \
   -e GOCACHE=/out/gocache -e GOMODCACHE=/gomod -e GOTMPDIR=/out/gotmp \
-  -e GOPATH=/out/gopath -e GOFLAGS=-mod=mod -e HOME=/out/home \
+  -e GOPATH=/out/gopath -e HOME=/out/home \
   -e PP09_PROTO_PG_URL="postgres://pp09proto:$pgpass@$pg:5432/postgres?sslmode=disable" \
-  -e GO_VERSION_FILE=/src/go.mod \
+  -e PP09_PROTO_REPO_HEAD="$(git -C "$root" rev-parse HEAD)" \
   golang:1.26-bookworm bash scripts/pp09-prototype/run-inner.sh
 rc=$?
 { go_pinned=$(grep '^go ' "$root/go.mod" | awk '{print $2}'); printf 'weed_sha256=%s\npg_image=%s\ngo_mod_pin=%s\nlocal_toolchain=golang:1.26-bookworm (hosted CI is authoritative)\n' "$want" "$pgimage" "$go_pinned"; } > "$out/pins.txt"

@@ -27,9 +27,10 @@ type lab struct {
 	reconciler *Reconciler
 	monitor    *Monitor
 	dir        string
+	// deployment is the per-test v2 namespace identity: every test runs in
+	// its own fresh synthetic deployment under the shared bucket.
+	deployment string
 }
-
-const testDeployment = "pp09proto-dep"
 
 func newLab(t *testing.T) *lab {
 	t.Helper()
@@ -42,9 +43,10 @@ func newLab(t *testing.T) *lab {
 	}
 	metrics := NewMetrics()
 	dir := filepath.Join(e.OutRoot, sanitizeName(t.Name()))
-	l := &lab{env: e, metrics: metrics, dir: dir}
+	deployment := "dep-" + sanitizeName(t.Name())
+	l := &lab{env: e, metrics: metrics, dir: dir, deployment: deployment}
 	ctx := context.Background()
-	ledger, err := NewLedger(ctx, e.PGAdminURL, testDeployment, metrics)
+	ledger, err := NewLedger(ctx, e.PGAdminURL, deployment, metrics)
 	if err != nil {
 		t.Fatalf("ledger: %v", err)
 	}
@@ -90,7 +92,7 @@ func newLab(t *testing.T) *lab {
 	if err := native.rt.Check(ctx); err != nil {
 		t.Fatalf("native bucket check: %v", err)
 	}
-	if refs, err := native.rt.Versions(ctx, TenantPrefix(testDeployment, "t1")); err != nil || len(refs) != 0 {
+	if refs, err := native.rt.Versions(ctx, TenantPrefix(deployment, "t1")); err != nil || len(refs) != 0 {
 		t.Fatalf("native namespace not fresh: %v %d", err, len(refs))
 	}
 	return l
@@ -189,7 +191,7 @@ func (l *lab) fixtureAdmit(t *testing.T, tenant, turn, slot, requestID string, n
 	t.Helper()
 	ctx, cancel := l.ctx()
 	defer cancel()
-	key := Key(testDeployment, tenant, turn, slot)
+	key := Key(l.deployment, tenant, turn, slot)
 	head, _, err := l.ledger.TurnHead(ctx, tenant, turn)
 	if err != nil {
 		t.Fatalf("fixture head: %v", err)
@@ -198,7 +200,7 @@ func (l *lab) fixtureAdmit(t *testing.T, tenant, turn, slot, requestID string, n
 	if err != nil {
 		t.Fatalf("fixture epoch: %v", err)
 	}
-	m := marker{Deployment: testDeployment, Tenant: tenant, Turn: turn, Slot: slot, OpID: newUUID(), RequestID: requestID, Predecessor: digestHex([]byte(fmt.Sprintf("%s:%s:%s:%d", tenant, turn, "head", head))), Sequence: head + 1, Fixture: true}
+	m := marker{Deployment: l.deployment, Tenant: tenant, Turn: turn, Slot: slot, OpID: newUUID(), RequestID: requestID, Predecessor: digestHex([]byte(fmt.Sprintf("%s:%s:%s:%d", tenant, turn, "head", head))), Sequence: head + 1, Fixture: true}
 	body := l.native.signer.signMarker(m, payload(n))
 	versionID, err := l.native.rc.Create(ctx, key, body, time.Now().Add(6*time.Second))
 	if err != nil {

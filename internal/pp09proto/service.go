@@ -596,6 +596,9 @@ func (s *Service) resolveExisting(ctx context.Context, res *ReservationRow) (*Ad
 	out := &AdmitResult{Reservation: res, Admission: adm, VersionID: adm.VersionID, Effect: "none"}
 	if rec, ok, err := s.Journal.Lookup(res.OpID); err == nil && ok {
 		out.JournalSeq = rec.Seq
+		if _, delivered, _ := s.Receiver.Lookup(res.OpID); delivered {
+			out.Effect = "delivered"
+		}
 	}
 	return out, nil
 }

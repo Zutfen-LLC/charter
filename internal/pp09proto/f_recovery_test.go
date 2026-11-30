@@ -160,16 +160,16 @@ func (lb *rollbackLab) start(t *testing.T) {
 	}
 	lb.cmd = cmd
 	lb.pid = cmd.Process.Pid
-	// Readiness: the S3 endpoint answers (403 on /).
-	deadline := time.Now().Add(30 * time.Second)
+	// Readiness: the mini's startup banner (all components, including the
+	// filer, which becomes ready seconds after the S3 listener).
+	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
-		out, err := exec.Command("curl", "--noproxy", "*", "-s", "--max-time", "1", "-o", "/dev/null", "-w", "%{http_code}", "http://127.0.0.1:"+rollbackPort+"/").Output()
-		if err == nil && strings.TrimSpace(string(out)) == "403" {
+		if data, err := os.ReadFile(filepath.Join(lb.dir, "server.log")); err == nil && strings.Contains(string(data), "ready to use") {
 			return
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-	t.Fatal("rollback native instance not ready in 30s")
+	t.Fatal("rollback native instance not ready in 60s")
 }
 
 func (lb *rollbackLab) stop(t *testing.T) {

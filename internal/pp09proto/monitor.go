@@ -38,6 +38,7 @@ type Monitor struct {
 	done            chan struct{}
 	watchdogStop    chan struct{}
 	watchdogDone    chan struct{}
+	watchdogRunning bool
 	stalledReported bool
 	quarantine      map[string]string // scope -> incident ID
 	scopeSource     func(ctx context.Context) ([]string, error)
@@ -188,6 +189,9 @@ func (m *Monitor) Start(interval time.Duration) {
 			}
 		}
 	}()
+	m.mu.Lock()
+	m.watchdogRunning = true
+	m.mu.Unlock()
 	go m.watchdog()
 }
 
@@ -195,10 +199,12 @@ func (m *Monitor) Start(interval time.Duration) {
 // scrubber must still be detected as a stall.
 func (m *Monitor) Stop() {
 	m.mu.Lock()
-	if m.running {
-		close(m.stop)
-		m.running = false
+	if !m.running {
+		m.mu.Unlock()
+		return
 	}
+	close(m.stop)
+	m.running = false
 	m.mu.Unlock()
 	select {
 	case <-m.done:
@@ -209,13 +215,12 @@ func (m *Monitor) Stop() {
 // StopWatchdog halts the independent watchdog (final shutdown only).
 func (m *Monitor) StopWatchdog() {
 	m.mu.Lock()
-	select {
-	case <-m.watchdogStop:
+	if !m.watchdogRunning {
 		m.mu.Unlock()
 		return
-	default:
 	}
 	close(m.watchdogStop)
+	m.watchdogRunning = false
 	m.mu.Unlock()
 	select {
 	case <-m.watchdogDone:

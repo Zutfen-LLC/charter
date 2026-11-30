@@ -106,6 +106,7 @@ CREATE TABLE admissions(
   version_id text NOT NULL,
   payload_digest text NOT NULL,
   sequence bigint NOT NULL,
+  epoch bigint NOT NULL DEFAULT 1,
   bytes bigint NOT NULL,
   fixture boolean NOT NULL DEFAULT false,
   created_at timestamptz NOT NULL DEFAULT now(),
@@ -330,11 +331,11 @@ func (l *Ledger) Reserve(ctx context.Context, r ReservationRow) (*ReservationRow
 	err = tx.QueryRow(ctx, `SELECT op_id, request_id, request_digest, tenant, turn, slot, subject_digest, expected_head, epoch, status, staged_version, payload_digest, bytes, scope FROM reservations WHERE request_id=$1`, r.RequestID).
 		Scan(&existing.OpID, &existing.RequestID, &existing.RequestDigest, &existing.Tenant, &existing.Turn, &existing.Slot, &existing.SubjectDigest, &existing.ExpectedHead, &existing.Epoch, &existing.Status, &existing.StagedVersion, &existing.PayloadDigest, &existing.Bytes, &existingScope)
 	if err == nil {
-		if existing.RequestDigest != r.RequestDigest {
-			return nil, ErrRequestIdentityConflict
-		}
 		if existing.Tenant != r.Tenant || existing.Turn != r.Turn || existing.Slot != r.Slot {
 			return nil, ErrRequestCoordinateConflict
+		}
+		if existing.RequestDigest != r.RequestDigest {
+			return nil, ErrRequestIdentityConflict
 		}
 		existing.Refs = parseScopeRefs(existingScope)
 		if err := tx.Commit(ctx); err != nil {

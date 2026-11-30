@@ -9,7 +9,6 @@ package pp09proto
 
 import (
 	"errors"
-	"sync"
 	"testing"
 )
 
@@ -26,7 +25,7 @@ func TestPP09A1FullAdmissionProtocol(t *testing.T) {
 	if adm.RequestID != "req-a1" || adm.OpID != res.Reservation.OpID {
 		t.Fatalf("identity axes not bound: %+v", adm)
 	}
-	if adm.Key != Key(testDeployment, "t1", "turn-001", "a1") || adm.VersionID != res.VersionID {
+	if adm.Key != Key(l.deployment, "t1", "turn-001", "a1") || adm.VersionID != res.VersionID {
 		t.Fatalf("coordinate/version binding wrong: %+v", adm)
 	}
 	// Expected-head CAS publication advanced exactly once.
@@ -103,13 +102,10 @@ func TestPP09A3ConflictingAdmissionIdentities(t *testing.T) {
 
 func TestPP09A4TransactionalUniqueness(t *testing.T) {
 	l := newLab(t)
-	var wg sync.WaitGroup
 	results := make(chan error, 2)
 	start := make(chan struct{})
 	for i := 0; i < 2; i++ {
-		wg.Add(1)
 		go func(i int) {
-			defer wg.Done()
 			<-start
 			ctx, cancel := l.ctx()
 			defer cancel()
@@ -117,7 +113,6 @@ func TestPP09A4TransactionalUniqueness(t *testing.T) {
 			results <- err
 		}(i)
 	}
-	wg.Wait()
 	close(start)
 	var wins, conflicts int
 	for i := 0; i < 2; i++ {
@@ -190,7 +185,7 @@ func TestPP09A6NoAppendBeyondTerminalHead(t *testing.T) {
 		t.Fatalf("terminal append: got %v, want ErrTerminal", err)
 	}
 	// No native write happened for the refused admission.
-	if refs, err := l.native.rt.Versions(ctx, TurnPrefix(testDeployment, "t1", "turn-001")); err != nil || len(refs) != 1 {
+	if refs, err := l.native.rt.Versions(ctx, TurnPrefix(l.deployment, "t1", "turn-001")); err != nil || len(refs) != 1 {
 		t.Fatalf("native versions after terminal refusal: %v %d", err, len(refs))
 	}
 	if n, _ := l.receiver.EffectCount(); n != 1 {
@@ -204,7 +199,7 @@ func TestPP09A7NativeWriteAloneCreatesNoMembership(t *testing.T) {
 	ctx := mustCtx(t)
 	// Bypass path: an unconditional records-credential write into the v2
 	// namespace with no reservation.
-	orphanKey := Key(testDeployment, "t1", "turn-009", "z9")
+	orphanKey := Key(l.deployment, "t1", "turn-009", "z9")
 	orphanVersion, err := l.native.PutUnconditional(ctx, orphanKey, []byte("bypass-orphan"))
 	if err != nil {
 		t.Fatalf("bypass write: %v", err)

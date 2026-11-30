@@ -34,7 +34,7 @@ func TestPP09B1StagingAndExactVersionReadback(t *testing.T) {
 	if v.ID != adm.VersionID {
 		t.Fatalf("readback identity mismatch")
 	}
-	if _, err := l.native.signer.verifyMarker(v.Data, testDeployment, "t1", "turn-001", "a1", adm.OpID, 1, predecessorDigest(res.Reservation), markerPayload(v.Data)); err != nil {
+	if _, err := l.native.signer.verifyMarker(v.Data, l.deployment, "t1", "turn-001", "a1", adm.OpID, 1, predecessorDigest(res.Reservation), markerPayload(v.Data)); err != nil {
 		t.Fatalf("signed coordinates: %v", err)
 	}
 	// Required preservation state.
@@ -93,7 +93,7 @@ func TestPP09B3ConservativeAmbiguousWrite(t *testing.T) {
 	l := newLab(t)
 	ctx := mustCtx(t)
 	// Drop the PUT response after the real server commits it.
-	key := Key(testDeployment, "t1", "turn-001", "a1")
+	key := Key(l.deployment, "t1", "turn-001", "a1")
 	l.native.relay.DropPutAck(key, 1)
 	res, err := l.service.reserve(ctx, req("t1", "turn-001", "a1", "req-a1", 1))
 	if err != nil {
@@ -121,7 +121,7 @@ func TestPP09B3ConservativeAmbiguousWrite(t *testing.T) {
 func TestPP09B3bAmbiguousForeignVersionRefuses(t *testing.T) {
 	l := newLab(t)
 	ctx := mustCtx(t)
-	key := Key(testDeployment, "t1", "turn-001", "a1")
+	key := Key(l.deployment, "t1", "turn-001", "a1")
 	// A foreign unconditional write lands at the exact coordinate before
 	// the protocol's conditional create: the conditional create then
 	// conflicts, which is a refusal, not a silent overwrite.

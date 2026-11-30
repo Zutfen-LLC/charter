@@ -25,7 +25,7 @@ scratch=/out/native/scratch
 mkdir -p "$scratch/data"
 bucket=charter-pp09proto-v2
 # Hex-only generated values; read with split, never eval or echo.
-read -r PP09_PROTO_RT_ACCESS PP09_PROTO_RT_SECRET PP09_PROTO_RC_ACCESS PP09_PROTO_RC_SECRET PP09_PROTO_ADM_ACCESS PP09_PROTO_ADM_SECRET < <(python3 - "$scratch/iam.json" <<'PY'
+read -r PP09_PROTO_ADM_ACCESS PP09_PROTO_ADM_SECRET PP09_PROTO_RT_ACCESS PP09_PROTO_RT_SECRET PP09_PROTO_RC_ACCESS PP09_PROTO_RC_SECRET < <(python3 - "$scratch/iam.json" <<'PY'
 import json, secrets, sys
 from pathlib import Path
 bucket = 'arn:aws:s3:::charter-pp09proto-v2'
@@ -81,15 +81,18 @@ trap 'exit 143' TERM
   -s3.port=7481 -s3.port.iceberg=0 -s3.port.lance=0 -s3.iam.config="$scratch/iam.json" \
   -s3.iam.readOnly=true -s3.iam.selfServiceRequiresGrant=true > /out/native/server.log 2>&1 &
 pid=$!
+# Wait for the full startup banner: the mini's filer becomes ready seconds
+# AFTER the S3 TCP listener; bucket operations before that are refused.
 ready=0
-for ((i=0;i<120;i++)); do
-  kill -0 "$pid"
-  if (exec 3<>/dev/tcp/127.0.0.1/7481) 2>/dev/null; then ready=1; break; fi
+for ((i=0;i<240;i++)); do
+  kill -0 "$pid" || break
+  if grep -q "ready to use" /out/native/server.log 2>/dev/null; then ready=1; break; fi
   sleep .25
 done
+if (( ready == 0 )) && grep -q "ready to use" /out/native/server.log 2>/dev/null; then ready=1; fi
 (( ready == 1 )) || { echo 'native instance not ready' >&2; exit 1; }
 
 go run scripts/pp09-prototype/provision.go > /out/native/provision.log 2>&1
-{ go version; git -C /src rev-parse HEAD; } > /out/native/pins-inner.txt 2>&1
+{ go version; printf 'repo_head=%s\n' "${PP09_PROTO_REPO_HEAD:-unknown}"; } > /out/native/pins-inner.txt 2>&1
 
 PP09_PROTO=disposable-loopback /out/prototype.test -test.v -test.timeout=1500s > /out/prototype.log 2>&1
