@@ -2,14 +2,12 @@ package migrate_test
 
 import (
 	"context"
-	"regexp"
 	"testing"
 
 	"github.com/Zutfen-LLC/charter/internal/evidence"
 	"github.com/Zutfen-LLC/charter/internal/migrate"
 	"github.com/Zutfen-LLC/charter/internal/store"
 	"github.com/Zutfen-LLC/charter/internal/testdb"
-	"github.com/Zutfen-LLC/charter/migrations"
 )
 
 // PP03: upgrade from the exact 0012 predecessor with historical open, armed and
@@ -27,19 +25,7 @@ func TestPP03MigrationPreservesHistoricalReservations(t *testing.T) {
 	}
 	// Rewind only the PP03 change: restore the 0006 reserve function and the
 	// (tenant,project,key) uniqueness, and drop the ledger row. No CASCADE.
-	old, err := migrations.FS.ReadFile("0006_governed_budget.sql")
-	must(err)
-	fn := regexp.MustCompile(`(?s)CREATE FUNCTION evidence_budget_reserve\(.*?END \$\$;`).Find(old)
-	if fn == nil {
-		t.Fatal("0006 reserve function not found")
-	}
-	_, err = pool.Exec(ctx, `DROP INDEX evidence_budget_caller_key_idx; DROP FUNCTION evidence_budget_reserve(uuid,uuid,uuid,text,text,text,text,text,bigint,bigint)`)
-	must(err)
-	_, err = pool.Exec(ctx, string(fn))
-	must(err)
-	_, err = pool.Exec(ctx, `ALTER TABLE evidence_budget_reservations ADD CONSTRAINT legacy_key_unique UNIQUE(tenant_id,project_id,idempotency_key);
-		DELETE FROM schema_migrations WHERE version='`+migration+`'`)
-	must(err)
+	rewindReserveToPre0013(t, pool)
 
 	st := store.Store{DB: pool}
 	ledger := evidence.PG{DB: pool}
