@@ -13,6 +13,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -161,15 +162,30 @@ func (lb *rollbackLab) start(t *testing.T) {
 	lb.cmd = cmd
 	lb.pid = cmd.Process.Pid
 	// Readiness: the mini's startup banner (all components, including the
-	// filer, which becomes ready seconds after the S3 listener).
+	// filer, which becomes ready seconds after the S3 listener), then an
+	// actual authenticated S3 request: after a restart the volume/master
+	// leases settle only after the banner, and the first write otherwise
+	// stalls.
 	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
 		if data, err := os.ReadFile(filepath.Join(lb.dir, "server.log")); err == nil && strings.Contains(string(data), "ready to use") {
-			return
+			break
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-	t.Fatal("rollback native instance not ready in 60s")
+	for time.Now().Before(deadline) {
+		req, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:"+rollbackPort+"/"+rollbackBucket+"?list-type=2&max-keys=1", nil)
+		req.SetBasicAuth(lb.rtAccess, lb.rtSecret)
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusServiceUnavailable {
+				return
+			}
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	t.Fatal("rollback native instance not serving in 60s")
 }
 
 func (lb *rollbackLab) stop(t *testing.T) {
@@ -400,7 +416,8 @@ func TestPP09F7RecoveryBetweenAnchors(t *testing.T) {
 // from the journal, and already-delivered effects are not re-dispatched.
 func TestPP09F8CoordinatedRollback(t *testing.T) {
 	lb := startRollbackLab(t)
-	ctx := mustCtx(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+	defer cancel()
 	// Two committed members with delivered effects.
 	for i := 1; i <= 2; i++ {
 		if _, err := lb.service.Admit(ctx, AdmitRequest{RequestID: fmt.Sprintf("rb-%d", i), Tenant: "t1", Turn: "turn-001", Slot: fmt.Sprintf("m%d", i), Subject: "matter-1", Payload: payload(30 + i)}); err != nil {

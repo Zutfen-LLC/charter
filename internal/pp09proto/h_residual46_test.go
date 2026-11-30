@@ -78,10 +78,11 @@ func TestPP09H1DetectableMissingExpectedMembership(t *testing.T) {
 	if adm == nil || adm.VersionID != rec.Transition.VersionID {
 		t.Fatalf("repaired membership wrong: %+v vs %+v", adm, rec.Transition)
 	}
-	// The effect for the repaired member was already delivered: no
-	// re-dispatch, no duplicate.
-	if n, _ := l.receiver.EffectCount(); n != 6 {
-		t.Fatalf("effects %d, want 6 (seed corpus only; the lost member's effect not re-dispatched)", n)
+	// The effect for the repaired member was already delivered before the
+	// loss: no re-dispatch, no duplicate (6 seed effects + the member's
+	// original effect = 7).
+	if n, _ := l.receiver.EffectCount(); n != 7 {
+		t.Fatalf("effects %d, want 7 (the lost member's effect not re-dispatched)", n)
 	}
 }
 

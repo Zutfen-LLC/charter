@@ -86,7 +86,11 @@ func TestPP09B2IndependentNativeVeto(t *testing.T) {
 	l.native.relay.FailRead(staged3.key, staged3.versionID, -1)
 	if _, err := l.service.Admit(ctx2, r3); err == nil {
 		t.Fatal("admission must be vetoed")
-	} else if !strings.Contains(err.Error(), "native evidence veto") {
+	} else if !strings.Contains(err.Error(), "native evidence veto") && !strings.Contains(err.Error(), "unreadable on resume") {
+		// Both shapes are the independent native veto: the readback
+		// verification failure inside the protocol, or the unreadable
+		// staged version discovered while resuming by stable identity.
+		// Either way the refusal happens before logical commit.
 		t.Fatalf("veto classification missing: %v", err)
 	}
 	if adm, _ := l.ledger.Admission(ctx2, "t1", "turn-001", "a3"); adm != nil {

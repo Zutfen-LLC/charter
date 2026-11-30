@@ -313,8 +313,8 @@ func (s *Service) resolveLostACK(ctx context.Context, res *ReservationRow, req A
 	refs, err := s.Native.rt.Versions(ctx, key)
 	if err != nil {
 		// One bounded retry: the read-only observation is safe to repeat,
-		// and stale keep-alive connections after a backend restart fail
-		// exactly once before the pool refreshes.
+		// and a transient failure on the first attempt after a backend
+		// restart does not establish the coordinate's state.
 		time.Sleep(200 * time.Millisecond)
 		refs, err = s.Native.rt.Versions(ctx, key)
 	}

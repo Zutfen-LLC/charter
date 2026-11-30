@@ -95,4 +95,4 @@ if (( ready == 0 )) && grep -q "ready to use" /out/native/server.log 2>/dev/null
 go run scripts/pp09-prototype/provision.go > /out/native/provision.log 2>&1
 { go version; printf 'repo_head=%s\n' "${PP09_PROTO_REPO_HEAD:-unknown}"; } > /out/native/pins-inner.txt 2>&1
 
-PP09_PROTO=disposable-loopback /out/prototype.test -test.v -test.timeout=1500s > /out/prototype.log 2>&1
+PP09_PROTO=disposable-loopback /out/prototype.test -test.v -test.timeout=1500s ${PP09_PROTO_TEST_FILTER:+-test.run "$PP09_PROTO_TEST_FILTER"} > /out/prototype.log 2>&1

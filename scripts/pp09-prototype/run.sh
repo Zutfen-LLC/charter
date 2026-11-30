@@ -64,6 +64,8 @@ docker run --rm --network "$net" --user "$(id -u):$(id -g)" \
   -e GOPATH=/out/gopath -e HOME=/out/home \
   -e PP09_PROTO_PG_URL="postgres://pp09proto:$pgpass@$pg:5432/postgres?sslmode=disable" \
   -e PP09_PROTO_REPO_HEAD="$(git -C "$root" rev-parse HEAD)" \
+  -e PP09_PROTO_TEST_FILTER="${PP09_PROTO_TEST_FILTER:-}" \
+  -e PP09_DEBUG="${PP09_DEBUG:-}" \
   golang:1.26-bookworm bash scripts/pp09-prototype/run-inner.sh
 rc=$?
 { go_pinned=$(grep '^go ' "$root/go.mod" | awk '{print $2}'); printf 'weed_sha256=%s\npg_image=%s\ngo_mod_pin=%s\nlocal_toolchain=golang:1.26-bookworm (hosted CI is authoritative)\n' "$want" "$pgimage" "$go_pinned"; } > "$out/pins.txt"
