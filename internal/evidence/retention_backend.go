@@ -239,9 +239,13 @@ func (b *RetentionBackend) admissionsRelaxed(ctx context.Context, refs []s3trans
 	var out []retainedEntry
 	for key := range keys {
 		e, err := b.slotRelaxed(ctx, key, refs)
-		if errors.Is(err, ErrNotFound) {
-			// Mid-deletion admission: the marker is already deleted; the
-			// durable disposal plan governs the turn's remaining versions.
+		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrAdmissionVanished) {
+			// Mid-deletion admission, or a vanished marker: neither is
+			// resolvable here, and the serving read only needs the entries
+			// it actually uses (the target admission must itself be
+			// durable below). Population completeness over admissions is
+			// the lifecycle inventory's contract (#46), not the serving
+			// path's.
 			continue
 		}
 		if err != nil {
@@ -390,7 +394,7 @@ func (b *RetentionBackend) VerifyRetainedTurn(ctx context.Context, tenant, turn 
 }
 func (b *RetentionBackend) slotRelaxed(ctx context.Context, key string, refs []s3transport.Ref) (retainedEntry, error) {
 	var selected *retainedEntry
-	present, readable := false, false
+	present, readable, listedLive := false, false, false
 	for _, r := range refs {
 		if r.Key != key {
 			continue
@@ -399,10 +403,12 @@ func (b *RetentionBackend) slotRelaxed(ctx context.Context, key string, refs []s
 		if r.DeleteMarker {
 			continue
 		}
+		listedLive = true
 		v, err := b.store.Read(ctx, key, r.VersionID)
 		if errors.Is(err, s3transport.ErrObjectAbsent) {
-			// Mid-deletion key: the version is gone; only its listing (or a
-			// delete marker) remains. Not an integrity violation.
+			// The exact version is verifiably gone while its listing ref
+			// survives: MARKER LOSS, not a mid-deletion key (the ref is
+			// durable evidence the admission existed). Recorded below.
 			continue
 		}
 		if err != nil {
@@ -424,9 +430,19 @@ func (b *RetentionBackend) slotRelaxed(ctx context.Context, key string, refs []s
 			// closed.
 			return retainedEntry{}, ErrConflict
 		}
+		if listedLive {
+			// A non-delete-marker listing ref survives while every one of
+			// its exact versions is verifiably gone: the admission marker
+			// VANISHED. This is not a mid-deletion key (a deleted key loses
+			// its live listing refs): verified absence of the exact version
+			// never establishes absence of the logical admission or its
+			// references, so the caller must surface the loss for durable
+			// reconciliation (#46).
+			return retainedEntry{}, ErrAdmissionVanished
+		}
 		if present {
-			// Only deleted/absent versions remain listed: the key is gone
-			// (mid-deletion), so it is NOT present for enumeration.
+			// Only delete markers remain listed: the key is explicitly
+			// deleted (mid-deletion), so it is NOT present for enumeration.
 			return retainedEntry{}, ErrNotFound
 		}
 		return retainedEntry{}, ErrNotFound
@@ -487,14 +503,18 @@ func (b *RetentionBackend) InventoryTurns(ctx context.Context, tenantID string) 
 
 // InventoryTurnsWithGaps enumerates the tenant's verifiable turn identities
 // and separately reports admission gaps: turns whose admission marker
-// SURVIVES while its event-zero identity bytes are verifiably GONE. A gap
-// turn is omitted from the identities (its exact versions, coverage and
-// fencing are governed by its durable disposal plan and lifecycle catalog);
-// the caller reconciles each gap against durable state and fails closed when
-// the loss is not plan-backed. Any OTHER identity failure - a present but
-// corrupt or unverifiable event-zero payload, an ambiguous admission, a
-// transient read failure - still fails the whole inventory: unknown identity
-// loss is never classified as authorized disposal.
+// SURVIVES while its event-zero identity bytes are verifiably GONE, and
+// turns whose admission marker VANISHED (a live listing ref survives while
+// the exact version is verifiably gone, #46). A gap turn is omitted from the
+// identities (its exact versions, coverage and fencing are governed by its
+// durable disposal plan and lifecycle catalog, or - for a vanished marker -
+// by whatever durable state the reconciliation binds); the caller reconciles
+// each gap against durable state and fails closed when the loss is not
+// plan-backed. Any OTHER identity failure - a present but corrupt or
+// unverifiable event-zero payload, an ambiguous admission, a transient read
+// failure - still fails the whole inventory: unknown identity loss is never
+// classified as authorized disposal, and a vanished admission marker is
+// never silently omitted from the population.
 func (b *RetentionBackend) InventoryTurnsWithGaps(ctx context.Context, tenantID string) ([]TurnIdentity, []AdmissionGap, error) {
 	if !idRe.MatchString(tenantID) {
 		return nil, nil, ErrNotFound
@@ -521,6 +541,27 @@ func (b *RetentionBackend) InventoryTurnsWithGaps(ctx context.Context, tenantID 
 		if errors.Is(err, ErrNotFound) {
 			// The admission marker is deleted (mid-deletion turn): the turn
 			// is no longer enumerable from live inventory.
+			continue
+		}
+		if errors.Is(err, ErrAdmissionVanished) {
+			// The admission marker VANISHED: a live listing ref survives
+			// while its exact version is verifiably gone (#46). The turn's
+			// identity is unknowable from live storage; the loss is
+			// reported as a MarkerVanished gap so the reconciling caller
+			// resolves it against durable disposal plans and fails closed
+			// when nothing authorizes the removal - never a silent
+			// omission from the population.
+			version := ""
+			for _, r := range refs {
+				if r.Key == key && !r.DeleteMarker {
+					version = r.VersionID
+					break
+				}
+			}
+			gaps = append(gaps, AdmissionGap{
+				TenantID: tenantID, AdmissionKey: key, AdmissionVersion: version,
+				Err: s3transport.ErrObjectAbsent, MarkerVanished: true,
+			})
 			continue
 		}
 		if err != nil {
@@ -575,9 +616,11 @@ func (b *RetentionBackend) TurnDisposalRefs(ctx context.Context, tenantID, turnI
 	var admission *retainedEntry
 	for key := range keys {
 		ent, err := b.slotRelaxed(ctx, key, refs)
-		if errors.Is(err, ErrNotFound) {
-			// Another turn's admission is mid-deletion; it cannot acquire
-			// new references and its own disposal plan governs it.
+		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrAdmissionVanished) {
+			// Another turn's admission is mid-deletion or vanished: it
+			// cannot acquire new references, its own disposal plan governs
+			// it, and the shared-reference fence covers its loss separately
+			// (#46: the inventory and the namespace fallback surface it).
 			continue
 		}
 		if err != nil {
@@ -730,10 +773,15 @@ func (b *RetentionBackend) TurnNamespaceRefs(ctx context.Context, tenantID, turn
 		out[VersionRef{Key: key, Version: version}] = true
 	}
 	complete := true
+	unknown := map[VersionRef]bool{}
 	// The turn's admission markers, verified by signature and coordinates.
 	// A present-but-unverifiable or ambiguous admission makes the reference
 	// set UNKNOWN (incomplete); a gone admission is a deleted root (the
-	// plan governs the turn).
+	// plan governs the turn); a VANISHED admission (live listing ref, exact
+	// version verifiably gone) has UNKNOWN references and also makes the
+	// enumeration incomplete (#46) - the admission commit is the only
+	// place a turn's input objects are referenced, and an unknown
+	// reference is never an absent one.
 	admissions := 0
 	for _, r := range refs {
 		p := strings.Split(strings.TrimPrefix(r.Key, b.prefix), "/")
@@ -748,6 +796,14 @@ func (b *RetentionBackend) TurnNamespaceRefs(ctx context.Context, tenantID, turn
 			// The admission marker is deleted (mid-deletion turn): the
 			// durable disposal plan governs the turn's versions; the
 			// remaining references are the best available truth.
+			continue
+		}
+		if errors.Is(serr, ErrAdmissionVanished) {
+			// The admission marker VANISHED: its references (admission-only
+			// input objects) are unknown, and the vanished admission may
+			// claim THIS turn as easily as any other. The enumeration of
+			// the remaining references stays usable but is INCOMPLETE.
+			unknown[VersionRef{Key: r.Key, Version: r.VersionID}] = true
 			continue
 		}
 		if serr != nil {
@@ -818,11 +874,11 @@ func (b *RetentionBackend) TurnNamespaceRefs(ctx context.Context, tenantID, turn
 			}
 		}
 	}
-	if len(out) == 0 {
+	if len(out) == 0 && len(unknown) == 0 {
 		// Authoritatively nothing left under the turn's namespaces. (An
 		// incomplete enumeration always has at least the listed slot
-		// version itself, so incompleteness can never be masked by this
-		// branch.)
+		// version itself or an unknown admission, so incompleteness can
+		// never be masked by this branch.)
 		return NamespaceEnumeration{}, ErrNotFound
 	}
 	res := make([]VersionRef, 0, len(out))
@@ -830,7 +886,12 @@ func (b *RetentionBackend) TurnNamespaceRefs(ctx context.Context, tenantID, turn
 		res = append(res, r)
 	}
 	sort.Slice(res, func(i, j int) bool { return res[i].Key < res[j].Key })
-	return NamespaceEnumeration{Refs: res, Complete: complete}, nil
+	unknownRefs := make([]VersionRef, 0, len(unknown))
+	for r := range unknown {
+		unknownRefs = append(unknownRefs, r)
+	}
+	sort.Slice(unknownRefs, func(i, j int) bool { return unknownRefs[i].Key < unknownRefs[j].Key })
+	return NamespaceEnumeration{Refs: res, Complete: complete && len(unknownRefs) == 0, UnknownAdmissions: unknownRefs}, nil
 }
 
 // TurnVersionRefs enumerates the exact versions that make up one turn with

@@ -21,29 +21,48 @@ type TurnInventory interface {
 	InventoryTurns(ctx context.Context, tenantID string) ([]TurnIdentity, error)
 }
 
-// AdmissionGap names one admitted turn whose admission marker SURVIVES while
-// its event-zero identity bytes are verifiably gone (an interrupted disposal
-// whose admission stayed protected while the deletion loop deleted the
-// event-zero data): the turn's identity is not resolvable from live storage
-// alone, and the reconciling caller resolves it from durable lifecycle state.
+// AdmissionGap names one admitted turn whose live enumeration is incomplete
+// and whose loss must be reconciled from durable state instead of being
+// silently skipped. Two loss shapes are reported:
+//
+//   - Event-zero gap (the original round-4 finding 2 shape): the admission
+//     marker SURVIVES while its event-zero identity bytes are verifiably
+//     gone (an interrupted disposal whose admission stayed protected while
+//     the deletion loop deleted the event-zero data). TenantID, ProjectID
+//     and TurnID are the admission commit's verified coordinates.
+//
+//   - Marker loss (issue #46, MarkerVanished): the admission marker's own
+//     exact version is verifiably gone while a non-delete-marker listing
+//     ref for it survives. The listing proves the admission existed, but
+//     the commit bytes are unreadable, so ProjectID and TurnID are EMPTY
+//     (unknowable from live storage); only a durable disposal plan row
+//     naming the exact AdmissionKey and AdmissionVersion can authorize the
+//     removal, and anything else must fail closed.
 type AdmissionGap struct {
 	// TenantID, ProjectID and TurnID are the admission commit's verified
-	// coordinates (the signed admission marker names them exactly).
+	// coordinates (the signed admission marker names them exactly). For a
+	// MarkerVanished gap only TenantID is known (from the key's tenant
+	// path); ProjectID and TurnID are empty.
 	TenantID, ProjectID, TurnID string
-	// AdmissionKey and AdmissionVersion identify the surviving admission
-	// marker version itself.
+	// AdmissionKey and AdmissionVersion identify the admission marker
+	// itself: the surviving marker version for an event-zero gap, the
+	// surviving LISTING ref's exact version for a MarkerVanished gap.
 	AdmissionKey, AdmissionVersion string
-	// Err is the verified identity-loss cause (ErrObjectAbsent for a
-	// deleted event-zero version).
+	// Err is the verified loss cause (ErrObjectAbsent for a deleted
+	// event-zero version or a vanished marker version).
 	Err error
+	// MarkerVanished marks the marker-loss shape of issue #46.
+	MarkerVanished bool
 }
 
 // TurnInventoryGaps is implemented by backends that can enumerate the live
 // inventory while separating admission gaps from hard failures: identities
 // are returned WITHOUT the gap turns (a gap turn's coverage, fencing and
 // disposal are governed by its durable disposal plan and lifecycle catalog),
-// and each gap is reported for durable reconciliation. Hard identity
-// failures (corrupt, ambiguous, transient) still fail the whole inventory.
+// and each gap is reported for durable reconciliation, which fails closed
+// when the loss is not plan-backed. Hard identity failures (corrupt,
+// ambiguous, transient) still fail the whole inventory; a vanished admission
+// marker is NEVER silently omitted from the population (#46).
 type TurnInventoryGaps interface {
 	InventoryTurnsWithGaps(ctx context.Context, tenantID string) (identities []TurnIdentity, gaps []AdmissionGap, err error)
 }
@@ -94,6 +113,17 @@ func DisposalVersionsOf(b Backend) (DisposalVersions, bool) {
 // namespaces with its completeness classification (C07 round-2 finding 3).
 type NamespaceEnumeration struct {
 	Refs []VersionRef
+	// UnknownAdmissions names the admission markers whose LISTING refs
+	// survive while their exact versions are verifiably gone (#46): the
+	// admission commit is the only place a turn's input objects are
+	// referenced, so a vanished admission leaves its reference set
+	// UNKNOWN - never silently absent. An unknown admission cannot be
+	// decoded, so it may belong to ANY turn of the tenant: the
+	// enumeration of the namespaces stays usable for the remaining refs
+	// but is classified INCOMPLETE whenever this is non-empty, and the
+	// reconciling caller must resolve each listed ref against durable
+	// disposal plans before trusting the enumeration.
+	UnknownAdmissions []VersionRef
 	// Complete reports whether every listed, non-delete-marker, readable
 	// event-slot version had its signed candidate VERIFIED. When false, at
 	// least one listed slot could be read but not verified: its object
@@ -105,7 +135,8 @@ type NamespaceEnumeration struct {
 	// the remaining references stays complete for them, and ErrNotFound
 	// remains reserved for authoritatively nothing at all under the
 	// namespaces (an incomplete enumeration always includes the listed
-	// slot version itself, so incompleteness is never masked as absence).
+	// slot version itself or an unknown admission, so incompleteness is
+	// never masked as absence).
 	Complete bool
 }
 

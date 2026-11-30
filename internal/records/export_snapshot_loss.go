@@ -49,7 +49,7 @@ func (s *Service) freezeExportPresence(ctx context.Context, tx pgx.Tx, item Item
 			return out, fmt.Errorf("complete export reference set not verifiable: %w", errors.Join(ErrExportConflict, err))
 		}
 	} else {
-		live, err = s.planCoverageRefs(ctx, item.TenantID, item.TurnID)
+		live, err = s.planCoverageRefs(ctx, tx, item.TenantID, item.TurnID, plan)
 		if err != nil {
 			return out, err
 		}

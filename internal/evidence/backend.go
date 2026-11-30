@@ -17,6 +17,16 @@ var (
 	ErrNotFound            = errors.New("evidence: not found")
 	// ErrNotDurable: the store could not guarantee a durable write.
 	ErrNotDurable = errors.New("evidence: durable write not guaranteed")
+	// ErrAdmissionVanished: an admission marker's listing ref survives (a
+	// non-delete-marker listing entry) while its exact version is
+	// verifiably gone (the read reports s3transport.ErrObjectAbsent).
+	// The listing ref is durable evidence the admission EXISTED, so this
+	// is NOT a mid-deletion key: verified absence of one exact version
+	// never establishes absence of the logical admission or its
+	// references. The admission's identity and references are unknowable
+	// from live storage alone; only a durable disposal plan row naming
+	// the exact key and version can authorize the removal (#46).
+	ErrAdmissionVanished = errors.New("evidence: admission marker vanished")
 )
 
 // Receipt is the storage receipt for a durable write. ID is a deterministic

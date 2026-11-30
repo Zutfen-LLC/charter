@@ -1832,6 +1832,46 @@ func planOfTx(ctx context.Context, q interface {
 	return scanPlanRows(rows)
 }
 
+// PlanAdmissionRef is one disposal-plan row that authorizes the removal of
+// one exact version: the row's turn owns the removal (issue #46
+// reconciliation of admission-marker loss).
+type PlanAdmissionRef struct {
+	TurnID, Disposition string
+}
+
+// planAdmissionRef resolves one exact (key, version) of the tenant's
+// namespace against the durable disposal plans: a row naming the exact
+// version authorizes its removal (the plan is committed from a VERIFIED
+// enumeration before any deletion, whatever the row's current disposition -
+// outstanding rows are the physically-deleted-but-undispositioned
+// interrupted-deletion shape and keep fencing). Returns nil when no plan
+// row names the version: the removal is unauthorized. More than one row
+// naming the same exact version would mean two turns claim the same
+// admission marker - an integrity violation that fails closed.
+func (s *Store) planAdmissionRef(ctx context.Context, q queryRunner, tenantID, key, version string) (*PlanAdmissionRef, error) {
+	rows, err := q.Query(ctx, `SELECT turn_id::text, disposition
+		FROM disposal_plans WHERE tenant_id=$1 AND key=$2 AND version=$3`, tenantID, key, version)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out *PlanAdmissionRef
+	for rows.Next() {
+		var r PlanAdmissionRef
+		if err := rows.Scan(&r.TurnID, &r.Disposition); err != nil {
+			return nil, err
+		}
+		if out != nil {
+			return nil, fmt.Errorf("records: disposal plans of tenant %s claim the same exact version %s|%s for turns %s and %s", tenantID, key, version, out.TurnID, r.TurnID)
+		}
+		out = &r
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // MarkPlanAbsent records STORAGE-VERIFIED physical absence of one planned
 // version observed outside a disposal transaction (hold coverage of a
 // partially disposed record): the plan keeps its durable version identity,
