@@ -35,6 +35,17 @@ func rewindReserveToPre0013(t *testing.T, pool *pgxpool.Pool) {
 	if _, err := pool.Exec(ctx, string(fn)); err != nil {
 		t.Fatal(err)
 	}
+	// 0006 applied this ACL immediately after creating the function (REVOKE
+	// FROM PUBLIC, GRANT EXECUTE to charter_budget_app). Restoring only the
+	// body would leave the SECURITY DEFINER function with the default ACL
+	// (EXECUTE granted to PUBLIC) for the rest of the test: charter_workspace_app
+	// is a cluster-wide role holding USAGE on every migrated test schema, so
+	// every concurrently running package that checks its serving credential
+	// would fail. Restore the exact 0006 grants.
+	if _, err := pool.Exec(ctx, `REVOKE ALL ON FUNCTION evidence_budget_reserve(uuid,uuid,uuid,text,text,text,text,text,bigint,bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION evidence_budget_reserve(uuid,uuid,uuid,text,text,text,text,text,bigint,bigint) TO charter_budget_app`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := pool.Exec(ctx, `ALTER TABLE evidence_budget_reservations ADD CONSTRAINT legacy_key_unique UNIQUE(tenant_id,project_id,idempotency_key);
 		DELETE FROM schema_migrations WHERE version='0013_reservation_turn_identity.sql'`); err != nil {
 		t.Fatal(err)
