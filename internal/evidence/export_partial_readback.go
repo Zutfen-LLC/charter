@@ -90,7 +90,7 @@ func (b *RetentionBackend) LoadPartialExportReadback(ctx context.Context, tenant
 	var total int
 	for _, r := range survivors {
 		if seq, marker := seqByMarker[r]; marker {
-			m, err := b.slotRelaxed(ctx, r.Key, []s3transport.Ref{{Key: r.Key, VersionID: r.Version}})
+			m, _, err := b.slotRelaxed(ctx, r.Key, []s3transport.Ref{{Key: r.Key, VersionID: r.Version}})
 			if err != nil {
 				return zero, err
 			}

@@ -203,10 +203,15 @@ func TestInventoryUnknownAdmissionReadStillFailsClosed(t *testing.T) {
 	}
 }
 
-// The namespace fallback enumeration must classify a vanished admission as
-// INCOMPLETE: the admission commit is the only place a turn's input objects
-// are referenced, so a vanished admission leaves its reference set unknown -
-// never silently absent (unsafe shared-reference deletion).
+// The namespace fallback enumeration must report a vanished admission as an
+// UNKNOWN ADMISSION: the admission commit is the only place a turn's input
+// objects are referenced, so a vanished admission leaves its reference set
+// unknown - never silently absent (unsafe shared-reference deletion).
+// Round-2 representation correction (finding 1): Complete reports INDEPENDENT
+// completeness only. The vanished-admission class is separately reported;
+// the enumeration is trustworthy only when Complete AND every unknown
+// admission resolves against durable disposal plans - so resolving one class
+// of uncertainty can never resolve the other.
 func TestNamespaceEnumerationVanishedAdmissionIsIncomplete(t *testing.T) {
 	ctx := context.Background()
 	b, mem, admission, _ := recoveryFixture(t, false, true)
@@ -217,8 +222,8 @@ func TestNamespaceEnumerationVanishedAdmissionIsIncomplete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("namespace enumeration errored: %v", err)
 	}
-	if enum.Complete {
-		t.Fatal("enumeration of a turn whose admission marker vanished reports COMPLETE: its admission-only references are silently absent")
+	if !enum.Complete {
+		t.Fatal("the slot verification itself succeeded: Complete must report the independent truth, never conflating the vanished-admission class with verification failure")
 	}
 	if len(enum.UnknownAdmissions) != 1 || enum.UnknownAdmissions[0] != (VersionRef{Key: admission.Key, Version: admission.Version}) {
 		t.Fatalf("the vanished admission must be reported as an unknown admission ref: %#v", enum.UnknownAdmissions)
@@ -241,8 +246,8 @@ func TestNamespaceEnumerationVanishedAdmissionOnlyIsNotAbsent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("namespace enumeration errored: %v", err)
 	}
-	if enum.Complete {
-		t.Fatal("enumeration reports COMPLETE despite the vanished admission marker")
+	if !enum.Complete {
+		t.Fatal("with no slots to verify, the enumeration is independently complete; the vanished admission is the separately reported class")
 	}
 	if len(enum.UnknownAdmissions) != 1 || enum.UnknownAdmissions[0].Key != admission.Key {
 		t.Fatalf("the vanished admission must be reported as an unknown admission ref: %#v", enum.UnknownAdmissions)

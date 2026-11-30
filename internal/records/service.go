@@ -246,8 +246,13 @@ const (
 // shared-reference fencing and required-version decisions. The verified
 // enumeration is authoritative; when it is unavailable, a durable disposal
 // plan supplies the exact version identity; the namespace fallback is used
-// only when it enumerates COMPLETELY. An unknown reference set is never
-// silently treated as an absent one.
+// only when it is trustworthy: INDEPENDENTLY complete (every listed,
+// non-delete-marker, readable slot verified; no ambiguous admission) AND
+// with every reported unknown admission resolved against a durable disposal
+// plan row naming its exact key and version (review round 2, finding 1:
+// resolving the vanished-admission class never resolves an independent
+// verification failure). An unknown reference set is never silently treated
+// as an absent one.
 //
 // Round-4 finding 1: a durable disposal plan remains authoritative
 // throughout interrupted disposal REGARDLESS of whether the live enumeration
@@ -296,9 +301,6 @@ func (s *Service) turnReferenceSet(ctx context.Context, q queryRunner, tenantID,
 	}
 	enum, nerr := s.namespaceRefs(ctx, tenantID, turnID)
 	if nerr == nil {
-		if enum.Complete {
-			return enum.Refs, refSetVerified, nil
-		}
 		if len(enum.UnknownAdmissions) > 0 {
 			// #46: admission markers whose listing refs survive while their
 			// exact versions are verifiably gone. Their references are
@@ -309,9 +311,16 @@ func (s *Service) turnReferenceSet(ctx context.Context, q queryRunner, tenantID,
 			if rerr := s.resolveVanishedAdmissions(ctx, q, tenantID, plan, enum.UnknownAdmissions); rerr != nil {
 				return nil, refSetUnknown, rerr
 			}
-			return enum.Refs, refSetVerified, nil
 		}
-		return nil, refSetUnknown, fmt.Errorf("records: turn %s: namespace references incomplete (verified enumeration: %v)", turnID, err)
+		if !enum.Complete {
+			// Independently incomplete (review round 2, finding 1): a
+			// readable but unverifiable slot, or an ambiguous admission.
+			// Resolving the vanished-admission class NEVER resolves this
+			// one - the true reference set is a strict superset of Refs,
+			// so the caller must refuse the irreversible action.
+			return nil, refSetUnknown, fmt.Errorf("records: turn %s: namespace references independently incomplete (unverifiable slot or ambiguous admission; verified enumeration: %v)", turnID, err)
+		}
+		return enum.Refs, refSetVerified, nil
 	}
 	if errors.Is(nerr, evidence.ErrNotFound) {
 		return nil, refSetAbsent, nil
@@ -908,7 +917,12 @@ func (s *Service) establish(ctx context.Context, h *Hold) (Report, error) {
 // gone, #46) is resolved against the durable plan first (the turn's own
 // plan rows name the admission's exact version and its references); a
 // vanished admission that no plan row authorizes keeps the coverage
-// population UNKNOWN and fails closed. The runner is the caller's
+// population UNKNOWN and fails closed. Independently incomplete
+// enumerations (an unverifiable slot, an ambiguous admission) fail closed
+// too (review round 2, finding 1): resolving the vanished-admission class
+// never resolves independent verification failure, and coverage must not
+// be accepted over a reference set that is a strict superset of what was
+// enumerated. The runner is the caller's
 // connection: in-transaction callers pass their transaction so the
 // vanished-marker plan lookups reuse its connection.
 func (s *Service) planCoverageRefs(ctx context.Context, q queryRunner, tenantID, turnID string, plan []PlanRow) ([]evidence.VersionRef, error) {
@@ -926,17 +940,19 @@ func (s *Service) planCoverageRefs(ctx context.Context, q queryRunner, tenantID,
 	if nerr != nil {
 		return nil, nerr
 	}
-	if !enum.Complete {
-		if len(enum.UnknownAdmissions) > 0 {
-			if rerr := s.resolveVanishedAdmissions(ctx, q, tenantID, plan, enum.UnknownAdmissions); rerr != nil {
-				return nil, rerr
-			}
-			// Plan-backed marker loss: the plan supplies the exact-version
-			// identity for the vanished admissions' references; the live
-			// side of the coverage union is the enumerated namespace set.
-			return enum.Refs, nil
+	if len(enum.UnknownAdmissions) > 0 {
+		if rerr := s.resolveVanishedAdmissions(ctx, q, tenantID, plan, enum.UnknownAdmissions); rerr != nil {
+			return nil, rerr
 		}
-		return nil, fmt.Errorf("records: turn %s: plan-backed namespace references incomplete", turnID)
+		// Plan-backed marker loss: the plan supplies the exact-version
+		// identity for the vanished admissions' references; the live
+		// side of the coverage union is the enumerated namespace set.
+	}
+	if !enum.Complete {
+		// Independently incomplete (review round 2, finding 1): the
+		// vanished-admission resolution above did not - and can never -
+		// resolve this class of uncertainty.
+		return nil, fmt.Errorf("records: turn %s: plan-backed namespace references independently incomplete (unverifiable slot or ambiguous admission)", turnID)
 	}
 	return enum.Refs, nil
 }

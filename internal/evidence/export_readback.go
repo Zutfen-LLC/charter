@@ -101,7 +101,7 @@ func (b *RetentionBackend) LoadExportReadback(ctx context.Context, tenant, proje
 		if !ok {
 			return ExportReadback{}, ErrConflict
 		}
-		m, err := b.slotRelaxed(ctx, r.Key, []s3transport.Ref{{Key: r.Key, VersionID: r.Version}})
+		m, _, err := b.slotRelaxed(ctx, r.Key, []s3transport.Ref{{Key: r.Key, VersionID: r.Version}})
 		if err != nil {
 			return ExportReadback{}, err
 		}
