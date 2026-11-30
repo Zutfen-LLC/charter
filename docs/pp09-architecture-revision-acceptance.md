@@ -1,5 +1,7 @@
 # PP09 — revised acceptance specification (proposed; blocked)
 
+> Historical blocked mapping. Use the [decision-scoped successor matrix](pp09-revision/decision-scoped-acceptance.md) for proposed PP09 acceptance, including the approved EQ-01 outcome delta. The text below remains the historical record.
+
 This maps every mandatory [R1 acceptance row](pp09-retained-storage-acceptance.md) plus the exact-root correction on #32. The original remains immutable. The replacements below are additional proof requirements where a mechanism changes, not exemptions from behavioral equivalence. This PR has no implementation qualification claim. Gate 0 is a hard dependency for all implementation; no gate may be waived by CI results on this investigation.
 
 ## Order and disposition

@@ -1,5 +1,7 @@
 # PP09 publication record — BLOCKED
 
+> Historical publication record. See the [successor adjudication](integrity-adjudication.md) for the independent dispositions and approved integrity scope; no production approval has been given. The original publication record is retained below.
+
 This draft publishes the investigation for maintainer review. It is not an approval, a new architecture trial, a production change or a capacity promotion. No additional native run or model review was performed for publication.
 
 ## Review is outstanding
