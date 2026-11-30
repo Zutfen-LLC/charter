@@ -100,11 +100,15 @@ func (s *Service) logf(format string, a ...any) {
 // while the admission marker survives (an interrupted disposal whose
 // admission stayed protected) is NOT a live-enumerable turn: its identity and
 // remaining versions are reconciled from the durable lifecycle catalog and
-// the exact-version disposal plan (round-4 finding 2). Reconciliation fails
+// the exact-version disposal plan (round-4 finding 2). An admission whose
+// marker VANISHED (a live listing ref survives while its exact version is
+// verifiably gone, #46) is likewise not live-enumerable and is reconciled
+// against the disposal plans by exact key and version. Reconciliation fails
 // closed when the loss is not plan-backed - arbitrary missing or unreadable
-// identity bytes are never treated as authorized disposal - so a verified
-// partial disposal never blocks unrelated valid lifecycle operations while
-// an unplanned identity loss keeps refusing them.
+// identity bytes, or an unauthorized marker removal, are never treated as
+// authorized disposal - so a verified partial disposal never blocks
+// unrelated valid lifecycle operations while an unplanned loss keeps
+// refusing them.
 //
 // The runner is the caller's connection: callers executing inside an open
 // transaction pass it so the gap reconciliation's plan and catalog reads
@@ -136,14 +140,41 @@ func (s *Service) inventory(ctx context.Context, q queryRunner, tenantID string)
 	return ids, nil
 }
 
-// reconcileAdmissionGap verifies that an admission whose event-zero identity
-// bytes are verifiably gone is a PLAN-BACKED interrupted disposal: a durable
-// disposal plan (committed by the authorized disposal lifecycle before any
-// irreversible deletion) and a durable lifecycle catalog record must both
-// exist and bind to the exact tenant, turn and project the surviving
-// admission names. Without that binding the identity loss is unplanned and
-// the operation fails closed (round-4 finding 2).
+// reconcileAdmissionGap verifies that a live-enumeration gap is a
+// PLAN-BACKED loss. Two shapes (see evidence.AdmissionGap):
+//
+//   - Event-zero gap: the admission marker survives while its event-zero
+//     identity bytes are verifiably gone. A durable disposal plan and a
+//     durable lifecycle catalog record must both exist and bind to the
+//     exact tenant, turn and project the surviving admission names
+//     (round-4 finding 2).
+//
+//   - Marker loss (#46, MarkerVanished): the admission marker's listing ref
+//     survives while its exact version is verifiably gone. The admission's
+//     identity is unknowable from live storage; a disposal plan row naming
+//     the exact key and version must authorize the removal (the row's turn
+//     is then governed by its plan exactly like a mid-deletion turn).
+//     Without such a row the loss is unplanned and the operation fails
+//     closed - a silently incomplete admission population must never back
+//     a completeness-dependent effect.
 func (s *Service) reconcileAdmissionGap(ctx context.Context, q queryRunner, tenantID string, g evidence.AdmissionGap) error {
+	if g.MarkerVanished {
+		if g.TenantID != tenantID || g.AdmissionKey == "" || g.AdmissionVersion == "" {
+			return fmt.Errorf("records: inventory: admission marker loss with foreign coordinates (tenant %q key %q version %q)", g.TenantID, g.AdmissionKey, g.AdmissionVersion)
+		}
+		row, err := s.Store.planAdmissionRef(ctx, q, tenantID, g.AdmissionKey, g.AdmissionVersion)
+		if err != nil {
+			return fmt.Errorf("records: admission %s: marker listing survives but its exact version is verifiably gone and the disposal plan lookup failed: %w", g.AdmissionKey, err)
+		}
+		if row == nil {
+			return fmt.Errorf("records: admission %s version %s: marker listing survives but its exact version is verifiably gone without any durable disposal plan row (unplanned admission loss: failing closed)", g.AdmissionKey, g.AdmissionVersion)
+		}
+		// Plan-backed marker removal: the turn named by the plan row is
+		// governed by its durable plan (mid-deletion semantics) and stays
+		// omitted from the live inventory; its exact versions, coverage
+		// and fencing flow through the plan and the catalog loops.
+		return nil
+	}
 	if g.TenantID != tenantID || g.TurnID == "" {
 		return fmt.Errorf("records: inventory: admission gap with foreign coordinates (tenant %q turn %q)", g.TenantID, g.TurnID)
 	}
@@ -215,8 +246,13 @@ const (
 // shared-reference fencing and required-version decisions. The verified
 // enumeration is authoritative; when it is unavailable, a durable disposal
 // plan supplies the exact version identity; the namespace fallback is used
-// only when it enumerates COMPLETELY. An unknown reference set is never
-// silently treated as an absent one.
+// only when it is trustworthy: INDEPENDENTLY complete (every listed,
+// non-delete-marker, readable slot verified; no ambiguous admission) AND
+// with every reported unknown admission resolved against a durable disposal
+// plan row naming its exact key and version (review round 2, finding 1:
+// resolving the vanished-admission class never resolves an independent
+// verification failure). An unknown reference set is never silently treated
+// as an absent one.
 //
 // Round-4 finding 1: a durable disposal plan remains authoritative
 // throughout interrupted disposal REGARDLESS of whether the live enumeration
@@ -265,15 +301,58 @@ func (s *Service) turnReferenceSet(ctx context.Context, q queryRunner, tenantID,
 	}
 	enum, nerr := s.namespaceRefs(ctx, tenantID, turnID)
 	if nerr == nil {
-		if enum.Complete {
-			return enum.Refs, refSetVerified, nil
+		if len(enum.UnknownAdmissions) > 0 {
+			// #46: admission markers whose listing refs survive while their
+			// exact versions are verifiably gone. Their references are
+			// unknown from live storage; a durable disposal plan row naming
+			// each exact key and version authorizes the loss (the plan
+			// governs those references), otherwise the reference set stays
+			// UNKNOWN and the caller must refuse the irreversible action.
+			if rerr := s.resolveVanishedAdmissions(ctx, q, tenantID, plan, enum.UnknownAdmissions); rerr != nil {
+				return nil, refSetUnknown, rerr
+			}
 		}
-		return nil, refSetUnknown, fmt.Errorf("records: turn %s: namespace references incomplete (verified enumeration: %v)", turnID, err)
+		if !enum.Complete {
+			// Independently incomplete (review round 2, finding 1): a
+			// readable but unverifiable slot, or an ambiguous admission.
+			// Resolving the vanished-admission class NEVER resolves this
+			// one - the true reference set is a strict superset of Refs,
+			// so the caller must refuse the irreversible action.
+			return nil, refSetUnknown, fmt.Errorf("records: turn %s: namespace references independently incomplete (unverifiable slot or ambiguous admission; verified enumeration: %v)", turnID, err)
+		}
+		return enum.Refs, refSetVerified, nil
 	}
 	if errors.Is(nerr, evidence.ErrNotFound) {
 		return nil, refSetAbsent, nil
 	}
 	return nil, refSetUnknown, fmt.Errorf("records: turn %s: verified enumeration: %w (namespace: %v)", turnID, err, nerr)
+}
+
+// resolveVanishedAdmissions authorizes every admission marker whose listing
+// ref survives while its exact version is verifiably gone (#46): own covers
+// refs already known plan-backed (this turn's disposal plan rows, committed
+// from a verified enumeration naming the admission's exact version); every
+// other ref must resolve to a tenant disposal plan row naming the exact key
+// and version. An unresolved loss keeps the affected population or
+// reference set UNKNOWN - never silently complete or absent.
+func (s *Service) resolveVanishedAdmissions(ctx context.Context, q queryRunner, tenantID string, own []PlanRow, unknown []evidence.VersionRef) error {
+	planned := make(map[evidence.VersionRef]bool, len(own))
+	for _, r := range own {
+		planned[evidence.VersionRef{Key: r.Key, Version: r.Version}] = true
+	}
+	for _, ref := range unknown {
+		if planned[ref] {
+			continue
+		}
+		row, err := s.Store.planAdmissionRef(ctx, q, tenantID, ref.Key, ref.Version)
+		if err != nil {
+			return fmt.Errorf("records: admission %s: vanished-marker disposal plan lookup: %w", ref.Key, err)
+		}
+		if row == nil {
+			return fmt.Errorf("records: admission %s version %s: listing survives but the exact version is verifiably gone without a durable disposal plan row (unplanned admission loss: failing closed)", ref.Key, ref.Version)
+		}
+	}
+	return nil
 }
 
 // planOutstanding projects the disposal plan's versions that are not yet
@@ -834,7 +913,19 @@ func (s *Service) establish(ctx context.Context, h *Hold) (Report, error) {
 // or missing chain can leave signed surviving markers outside the normal
 // walk. Require complete fallback enumeration, not merely a readable plan:
 // an unreadable surviving marker could identify a requirement not in it.
-func (s *Service) planCoverageRefs(ctx context.Context, tenantID, turnID string) ([]evidence.VersionRef, error) {
+// A VANISHED admission marker (live listing ref, exact version verifiably
+// gone, #46) is resolved against the durable plan first (the turn's own
+// plan rows name the admission's exact version and its references); a
+// vanished admission that no plan row authorizes keeps the coverage
+// population UNKNOWN and fails closed. Independently incomplete
+// enumerations (an unverifiable slot, an ambiguous admission) fail closed
+// too (review round 2, finding 1): resolving the vanished-admission class
+// never resolves independent verification failure, and coverage must not
+// be accepted over a reference set that is a strict superset of what was
+// enumerated. The runner is the caller's
+// connection: in-transaction callers pass their transaction so the
+// vanished-marker plan lookups reuse its connection.
+func (s *Service) planCoverageRefs(ctx context.Context, q queryRunner, tenantID, turnID string, plan []PlanRow) ([]evidence.VersionRef, error) {
 	live, err := s.disposalRefs(ctx, tenantID, turnID)
 	if err == nil {
 		return live, nil
@@ -849,8 +940,19 @@ func (s *Service) planCoverageRefs(ctx context.Context, tenantID, turnID string)
 	if nerr != nil {
 		return nil, nerr
 	}
+	if len(enum.UnknownAdmissions) > 0 {
+		if rerr := s.resolveVanishedAdmissions(ctx, q, tenantID, plan, enum.UnknownAdmissions); rerr != nil {
+			return nil, rerr
+		}
+		// Plan-backed marker loss: the plan supplies the exact-version
+		// identity for the vanished admissions' references; the live
+		// side of the coverage union is the enumerated namespace set.
+	}
 	if !enum.Complete {
-		return nil, fmt.Errorf("records: turn %s: plan-backed namespace references incomplete", turnID)
+		// Independently incomplete (review round 2, finding 1): the
+		// vanished-admission resolution above did not - and can never -
+		// resolve this class of uncertainty.
+		return nil, fmt.Errorf("records: turn %s: plan-backed namespace references independently incomplete (unverifiable slot or ambiguous admission)", turnID)
 	}
 	return enum.Refs, nil
 }
@@ -865,7 +967,7 @@ func (s *Service) coverPlanTurn(ctx context.Context, h *Hold, it Item, plan []Pl
 		report.Uncovered = append(report.Uncovered, it.TurnID)
 		return nil
 	}
-	live, err := s.planCoverageRefs(ctx, h.TenantID, it.TurnID)
+	live, err := s.planCoverageRefs(ctx, s.Store.DB, h.TenantID, it.TurnID, plan)
 	if err != nil {
 		return fmt.Errorf("records: turn %s: plan-backed live references: %w", it.TurnID, err)
 	}

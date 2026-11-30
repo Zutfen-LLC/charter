@@ -214,8 +214,12 @@ func (b *RetentionBackend) r1Admissions(ctx context.Context, pg pager, tenant st
 					return
 				}
 				key := keys[n]
-				e, err := b.slotRelaxed(vctx, key, groups[key])
-				if errors.Is(err, ErrNotFound) {
+				e, _, err := b.slotRelaxed(vctx, key, groups[key])
+				if errors.Is(err, ErrNotFound) || errors.Is(err, ErrAdmissionVanished) {
+					// Mid-deletion admission or a vanished marker: the
+					// serving read only needs the target turn's own
+					// admission (must be durable), matching the oracle
+					// readTurn's admissionsRelaxed contract (#46).
 					continue
 				}
 				if err == nil {

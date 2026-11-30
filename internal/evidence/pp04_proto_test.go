@@ -62,7 +62,7 @@ func (b *RetentionBackend) protoScopedReadTurn(ctx context.Context, tenant, turn
 	admRefs, err := b.store.Versions(ctx, hintKey)
 	if err == nil {
 		var a retainedEntry
-		a, err = b.slotRelaxed(ctx, hintKey, admRefs)
+		a, _, err = b.slotRelaxed(ctx, hintKey, admRefs)
 		if err == nil && a.commit.Turn == turn && a.commit.Tenant == tenant && a.commit.Seq == 0 && a.commit.Admission != nil &&
 			hintKey == b.prefix+a.commit.Tenant+"/admissions/"+a.commit.Admission.IdempotencyDigest {
 			var v s3transport.Version

@@ -118,7 +118,12 @@ func (b *fakeBackend) InventoryTurns(ctx context.Context, tenantID string) ([]ev
 // InventoryTurnsWithGaps mirrors the real backend's gap-separating walk:
 // turns whose admission marker SURVIVES while its event-zero data is
 // verifiably gone are reported as admission gaps and omitted from the
-// identities (round-4 finding 2's interrupted-disposal state).
+// identities (round-4 finding 2's interrupted-disposal state). The
+// marker-loss shape of issue #46 (a live listing ref whose exact version
+// read reports verified absence) is NOT expressible in this fake (its
+// listing model derives from storage presence, so a deleted admission
+// version is simply unlisted); the real-backend integration tests in
+// admission_marker_loss_test.go cover that contract.
 func (b *fakeBackend) InventoryTurnsWithGaps(ctx context.Context, tenantID string) ([]evidence.TurnIdentity, []evidence.AdmissionGap, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
