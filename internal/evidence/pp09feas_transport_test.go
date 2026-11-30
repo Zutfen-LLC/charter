@@ -4,10 +4,12 @@ package evidence
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,10 +23,17 @@ import (
 // error semantics.
 func newLoopbackTransport(t *testing.T) *s3transport.Client {
 	t.Helper()
+	var slowSeen atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Query().Get("versionId") != "v1" || !strings.HasPrefix(r.URL.Path, "/pp09bucket/") {
+			t.Errorf("expected exact-version GET for v1: %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		key := strings.TrimPrefix(r.URL.Path, "/pp09bucket/")
 		switch {
 		case strings.HasPrefix(key, "slow"):
+			slowSeen.Store(true)
 			select {
 			case <-r.Context().Done():
 			case <-time.After(10 * time.Second):
@@ -42,7 +51,12 @@ func newLoopbackTransport(t *testing.T) *s3transport.Client {
 			_, _ = w.Write([]byte("payload"))
 		}
 	}))
-	t.Cleanup(srv.Close)
+	t.Cleanup(func() {
+		srv.Close()
+		if !slowSeen.Load() {
+			t.Error("deadline fixture never received the delayed exact-version GET")
+		}
+	})
 	c, err := s3transport.New(s3transport.Config{Endpoint: srv.URL, Region: "us-east-1", Bucket: "pp09bucket", AccessKeyID: "AKIAFIXTURE", SecretAccessKey: "fixture", UseBucketDefault: true})
 	if err != nil {
 		t.Fatal(err)
@@ -83,11 +97,6 @@ func TestPP09HarnessClassifiesRealTransportOutcomes(t *testing.T) {
 		return err
 	}
 	res := runContention(3, 1, func(i int) string { return string(rune('a' + i)) }, op, 200*time.Millisecond)
-	got := map[string]string{}
-	for i, o := range res.Ops {
-		_ = i
-		got[o.Outcome] = o.Outcome
-	}
 	counts := map[string]int{}
 	for _, o := range res.Ops {
 		counts[o.Outcome]++
@@ -103,6 +112,38 @@ func TestPP09HarnessClassifiesRealTransportOutcomes(t *testing.T) {
 	if okOnly["n"].(int) != 1 {
 		t.Fatalf("timeout/error attempts leaked into ok-only statistics: %v", okOnly["n"])
 	}
+	all := rec["arrival_to_end_all_attempts"].(map[string]any)
+	if all["n"] != len(res.Ops) {
+		t.Fatalf("all-attempt sample count: %v", all["n"])
+	}
+	for i, a := range decodeAttemptLog(t, rec, len(res.Ops)) {
+		if a.Outcome != res.Ops[i].Outcome || a.ElapsedMS != ms(res.Ops[i].Total) {
+			t.Fatalf("contention attempt %d: %+v, want %+v", i, a, res.Ops[i])
+		}
+	}
+}
+
+type loggedAttempt struct {
+	Outcome   string  `json:"outcome"`
+	ElapsedMS float64 `json:"elapsed_ms"`
+}
+
+func decodeAttemptLog(t *testing.T, rec map[string]any, count int) []loggedAttempt {
+	t.Helper()
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var row struct {
+		Log []loggedAttempt `json:"attempt_log"`
+	}
+	if err := json.Unmarshal(raw, &row); err != nil {
+		t.Fatal(err)
+	}
+	if len(row.Log) != count {
+		t.Fatalf("emitted attempt log has %d observations, want %d", len(row.Log), count)
+	}
+	return row.Log
 }
 
 func TestPP09ClassifyOpTable(t *testing.T) {
@@ -129,14 +170,14 @@ func TestPP09ClassifyOpTable(t *testing.T) {
 // its elapsed time; timeouts continue the cell and never appear as successes; an
 // unrelated failure is recorded, ends the cell and is returned afterwards.
 func TestPP09MeasureAttemptsRecordsEveryAttemptThroughRealTransport(t *testing.T) {
-	c := newLoopbackTransport(t)
+	m := &meter{in: newLoopbackTransport(t)}
 	t.Setenv("PP09_DEADLINE", "120ms")
 	keys := []string{"ok-object", "slow-object", "ok-object", "slow-object", "fail-object", "ok-object"}
 	i := 0
 	atts, fatal := measureAttempts(context.Background(), len(keys), func(ctx context.Context) error {
 		k := keys[i]
 		i++
-		_, err := c.Read(ctx, k, "v1")
+		_, err := m.Read(ctx, k, "v1")
 		return err
 	})
 	got := []string{}
@@ -156,13 +197,22 @@ func TestPP09MeasureAttemptsRecordsEveryAttemptThroughRealTransport(t *testing.T
 	if o := outcomesOf(atts); o["ok"] != 2 || o["timeout"] != 2 || o["error"] != 1 {
 		t.Fatalf("accounting %v", o)
 	}
-	// every attempt participates in all-attempt reporting
-	var all []time.Duration
-	for _, a := range atts {
-		all = append(all, a.Dur)
+	// Five reads were attempted, not six. The cell-level transport counters
+	// must include the failed/timed-out reads and divide by actual attempts.
+	rec := ladderAttemptRecord(atts, len(keys), fatal, m.snap())
+	if rec["attempts"] != 5 || rec["attempts_requested"] != 6 || rec["aborted_on_unrelated_error"] != true || rec["timeouts"] != 2 {
+		t.Fatalf("ladder attempt counts: %v", rec)
 	}
-	if p := pcts(all); p["n"].(int) != 5 {
-		t.Fatalf("all-attempt stats n=%v", p["n"])
+	if rec["exact_reads_per_op"] != 1.0 {
+		t.Errorf("exact_reads_per_op = %v, want 1 (five reads / five attempts)", rec["exact_reads_per_op"])
+	}
+	if n := rec["all_attempts_elapsed"].(map[string]any)["n"]; n != 5 {
+		t.Fatalf("all-attempt stats n=%v", n)
+	}
+	for i, a := range decodeAttemptLog(t, rec, len(want)) {
+		if a.Outcome != want[i] || a.ElapsedMS != ms(atts[i].Dur) {
+			t.Fatalf("ladder attempt %d: %+v, want %+v", i, a, atts[i])
+		}
 	}
 }
 
@@ -170,7 +220,7 @@ func TestPP09MeasureAttemptsRecordsEveryAttemptThroughRealTransport(t *testing.T
 func TestPP09LateSuccessIsNotASuccess(t *testing.T) {
 	t.Setenv("PP09_DEADLINE", "30ms")
 	atts, fatal := measureAttempts(context.Background(), 2, func(ctx context.Context) error {
-		time.Sleep(60 * time.Millisecond) // ignores ctx, returns nil
+		<-ctx.Done() // returns nil only after the deadline has fired
 		return nil
 	})
 	if fatal != nil || len(atts) != 2 || atts[0].Outcome != "timeout" || atts[1].Outcome != "timeout" {

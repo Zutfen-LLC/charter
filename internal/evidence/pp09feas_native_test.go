@@ -239,6 +239,28 @@ func (e *nenv) seedRange(t *testing.T, tenant, prefix string, from, to int, comp
 
 func ms(d time.Duration) float64 { return float64(d) / 1e6 }
 
+func ladderAttemptRecord(atts []attempt, reps int, fatal error, d snap) map[string]any {
+	var allDur []time.Duration
+	log := make([]attemptObservation, 0, len(atts))
+	for _, a := range atts {
+		allDur = append(allDur, a.Dur)
+		log = append(log, attemptObservation{a.Outcome, ms(a.Dur)})
+	}
+	counts := outcomesOf(atts)
+	rec := map[string]any{
+		"attempts": len(atts), "attempts_requested": reps, "timeouts": counts["timeout"],
+		"attempt_outcomes": counts, "attempt_log": log, "all_attempts_elapsed": pcts(allDur), "aborted_on_unrelated_error": fatal != nil,
+		"stats_scope":                "total/census_list/verify/target_chain: successful operations only; transport counters and read_lat: all attempts; *_per_op divides by actual attempts",
+		"http_requests_per_op_basis": "estimate: one request per page and two per exact read; failed or partial reads may differ",
+	}
+	if n := float64(len(atts)); n > 0 {
+		rec["pages_per_op"], rec["refs_per_op"] = float64(d.pages)/n, float64(d.refs)/n
+		rec["exact_reads_per_op"], rec["bytes_read_per_op"] = float64(d.reads)/n, float64(d.bytes)/n
+		rec["http_requests_per_op"] = (float64(d.pages) + 2*float64(d.reads)) / n
+	}
+	return rec
+}
+
 // TestPP09NativeLadder: seed the hot tenant to PP09_TURNS complete turns, then
 // measure the corrected R1 candidate and the exhaustive oracle.
 func TestPP09NativeLadder(t *testing.T) {
@@ -268,45 +290,38 @@ func TestPP09NativeLadder(t *testing.T) {
 		e.m.readLat = nil
 		e.m.lat.Unlock()
 		s0 := e.m.snap()
-		type cellOp struct {
-			ents int
-			st   r1Stats
-		}
-		var pending []cellOp
+		var pending []r1Stats
 		var atts []attempt
 		var fatal error
 		heap, g := sample(func() {
 			atts, fatal = measureAttempts(ctx, reps, func(rc context.Context) error {
 				ents, st, err := e.b.r1Read(rc, e.pg, tenant, target, r1Opts{Workers: w, Limits: lim})
-				pending = append(pending, cellOp{len(ents), st})
+				pending = append(pending, st)
 				if err == nil && len(ents) != 2 {
 					return fmt.Errorf("unexpected entries %d", len(ents))
 				}
 				return err
 			})
 		})
-		var allDur []time.Duration
-		timeouts := 0
 		for i, a := range atts {
-			allDur = append(allDur, a.Dur)
-			switch a.Outcome {
-			case "ok":
-				st := pending[i].st
+			if a.Outcome == "ok" {
+				st := pending[i]
 				walls, cens, vers, tgts = append(walls, st.TotalDur), append(cens, st.CensusDur), append(vers, st.VerifyDur), append(tgts, st.TargetDur)
 				last = st
-			case "timeout":
-				timeouts++
 			}
 		}
 		d = e.m.snap().sub(s0)
 		e.m.lat.Lock()
 		readLat = append(readLat, e.m.readLat...)
 		e.m.lat.Unlock()
-		e.emit(map[string]any{"kind": "r1", "tenant": tenant, "tier": tier, "turns": want, "workers": w, "reps": reps, "page_size": lim.PageSize,
+		rec := map[string]any{"kind": "r1", "tenant": tenant, "tier": tier, "turns": want, "workers": w, "reps": reps, "page_size": lim.PageSize,
 			"total": pcts(walls), "census_list": pcts(cens), "verify": pcts(vers), "target_chain": pcts(tgts),
-			"pages_per_op": float64(d.pages) / float64(reps), "refs_per_op": float64(d.refs) / float64(reps), "exact_reads_per_op": float64(d.reads) / float64(reps), "http_requests_per_op": float64(d.pages)/float64(reps) + 2*float64(d.reads)/float64(reps),
-			"bytes_read_per_op": float64(d.bytes) / float64(reps), "admission_groups": last.Groups, "census_pages": last.Census.Pages, "max_page_refs": last.Census.MaxPageRefs,
-			"read_lat": pcts(readLat), "peak_heap_inuse_mb": float64(heap) / 1e6, "peak_goroutines": g, "vmhwm_mb": float64(vmHWMkB()) / 1024, "fixture": "complete(4 refs/turn)", "deadline": deadlineLabel(), "attempts": len(atts), "attempts_requested": reps, "timeouts": timeouts, "attempt_outcomes": outcomesOf(atts), "all_attempts_elapsed": pcts(allDur), "aborted_on_unrelated_error": fatal != nil, "stats_scope": "total/census/verify/target_chain and per-op rates use successful attempts only; per_op rates divide by requested reps"})
+			"admission_groups": last.Groups, "census_pages": last.Census.Pages, "max_page_refs": last.Census.MaxPageRefs,
+			"read_lat": pcts(readLat), "peak_heap_inuse_mb": float64(heap) / 1e6, "peak_goroutines": g, "vmhwm_mb": float64(vmHWMkB()) / 1024, "fixture": "complete(4 refs/turn)", "deadline": deadlineLabel()}
+		for k, v := range ladderAttemptRecord(atts, reps, fatal, d) {
+			rec[k] = v
+		}
+		e.emit(rec)
 		if fatal != nil {
 			t.Fatalf("unrelated failure after %d recorded attempts: %v", len(atts), fatal)
 		}

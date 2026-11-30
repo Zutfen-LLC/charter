@@ -5,7 +5,6 @@ package evidence
 import (
 	"context"
 	"errors"
-	"github.com/Zutfen-LLC/charter/internal/evidence/s3transport"
 	"math"
 	"os"
 	"sort"
@@ -13,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Zutfen-LLC/charter/internal/evidence/s3transport"
 )
 
 // ---- statistics (future measurements) -------------------------------------
@@ -110,7 +111,7 @@ func needNative(t *testing.T) {
 // matching lockedWrite withholding success after ctx expiry) or generic.
 // Conservative consequence: a genuinely unrelated failure that happens to
 // return after the deadline is also classed as a timeout. Parent cancellation
-// (context.Canceled) is not a deadline and stays an "error".
+// is not a deadline; a non-nil cancellation error stays an "error".
 func classifyOp(ctxErr, err error) string {
 	switch {
 	case errors.Is(ctxErr, context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded):
@@ -124,6 +125,11 @@ func classifyOp(ctxErr, err error) string {
 type attempt struct {
 	Outcome string // ok | timeout | error
 	Dur     time.Duration
+}
+
+type attemptObservation struct {
+	Outcome   string  `json:"outcome"`
+	ElapsedMS float64 `json:"elapsed_ms"`
 }
 
 func outcomesOf(a []attempt) map[string]int {
@@ -263,8 +269,10 @@ func runContention(submitters, perSub int, lockOf func(int) string, op func(cont
 func (r contResult) record() map[string]any {
 	var w, sv, tot, okTot []time.Duration
 	counts := map[string]int{}
+	log := make([]attemptObservation, 0, len(r.Ops))
 	for _, o := range r.Ops {
 		counts[o.Outcome]++
+		log = append(log, attemptObservation{o.Outcome, ms(o.Total)})
 		w, tot = append(w, o.Wait), append(tot, o.Total)
 		if o.Outcome != "timeout_waiting_for_lock" {
 			sv = append(sv, o.Svc)
@@ -279,7 +287,7 @@ func (r contResult) record() map[string]any {
 		occ[k] = float64(h) / float64(r.Wall)
 		maxOcc = math.Max(maxOcc, occ[k])
 	}
-	return map[string]any{"attempts": len(r.Ops), "outcomes": counts, "wall_ms": float64(r.Wall) / 1e6,
+	return map[string]any{"attempts": len(r.Ops), "outcomes": counts, "attempt_log": log, "wall_ms": float64(r.Wall) / 1e6,
 		"service_all_started": pcts(sv), "lock_wait_all": pcts(w), "arrival_to_end_all_attempts": pcts(tot), "arrival_to_response_ok_only": pcts(okTot),
 		"lock_occupancy_fraction": occ, "max_lock_occupancy_fraction": maxOcc, "max_in_flight_incl_queued": r.MaxInFlight}
 }
