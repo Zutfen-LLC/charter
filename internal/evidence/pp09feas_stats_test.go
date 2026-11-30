@@ -98,6 +98,65 @@ func needNative(t *testing.T) {
 	t.Skip("PP09_PRIV not set (native phases not requested)")
 }
 
+// ---- attempt accounting and conservative timeout classification ------------
+
+// classifyOp decides an operation's outcome from state captured BEFORE the
+// operation context is cancelled. The production transport (s3transport clean)
+// reduces SDK errors, including context deadline expiry, to a generic error, so
+// errors.Is(err, context.DeadlineExceeded) alone misses real timeouts. Rule: if
+// the operation context's deadline had expired when the call returned (ctxErr),
+// or the error itself carries deadline identity, the outcome is "timeout" even
+// when err is nil (a late success cannot count as a within-deadline success,
+// matching lockedWrite withholding success after ctx expiry) or generic.
+// Conservative consequence: a genuinely unrelated failure that happens to
+// return after the deadline is also classed as a timeout. Parent cancellation
+// (context.Canceled) is not a deadline and stays an "error".
+func classifyOp(ctxErr, err error) string {
+	switch {
+	case errors.Is(ctxErr, context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case err != nil:
+		return "error"
+	}
+	return "ok"
+}
+
+type attempt struct {
+	Outcome string // ok | timeout | error
+	Dur     time.Duration
+}
+
+func outcomesOf(a []attempt) map[string]int {
+	m := map[string]int{}
+	for _, x := range a {
+		m[x.Outcome]++
+	}
+	return m
+}
+
+// measureAttempts runs fn up to n times, each under opCtx (PP09_DEADLINE) and
+// records EVERY attempt with its elapsed time. Timeouts are recorded and the
+// cell continues; an unrelated error is recorded and ends the cell, returned as
+// fatal only after the attempt is in the returned slice so the caller can emit
+// the cell before failing.
+func measureAttempts(parent context.Context, n int, fn func(context.Context) error) ([]attempt, error) {
+	var out []attempt
+	for i := 0; i < n; i++ {
+		ctx, cancel := opCtx(parent)
+		t0 := time.Now()
+		err := fn(ctx)
+		ctxErr := ctx.Err() // captured before cancel() overwrites it with context.Canceled
+		d := time.Since(t0)
+		cancel()
+		o := classifyOp(ctxErr, err)
+		out = append(out, attempt{o, d})
+		if o == "error" {
+			return out, err
+		}
+	}
+	return out, nil
+}
+
 // ---- contention model --------------------------------------------------------
 
 // ctxMutex is a context-aware exclusive lock: waiting consumes the caller's
@@ -172,12 +231,13 @@ func runContention(submitters, perSub int, lockOf func(int) string, op func(cont
 					o.Wait = got.Sub(arrive)
 					err = op(ctx, s)
 					done := time.Now()
+					ctxErr := ctx.Err() // before cancel(): see classifyOp
 					lk.unlock()
 					o.Svc = done.Sub(got)
-					switch {
-					case errors.Is(err, context.DeadlineExceeded):
+					switch classifyOp(ctxErr, err) {
+					case "timeout":
 						o.Outcome = "timeout_in_service"
-					case err != nil:
+					case "error":
 						o.Outcome = "error"
 					}
 					mu.Lock()

@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -264,35 +263,40 @@ func TestPP09NativeLadder(t *testing.T) {
 		var walls, cens, vers, tgts []time.Duration
 		var last r1Stats
 		var d snap
-		var rerr error
 		var readLat []time.Duration
 		e.m.lat.Lock()
 		e.m.readLat = nil
 		e.m.lat.Unlock()
 		s0 := e.m.snap()
-		var timeouts int
-		var toObs []time.Duration
+		type cellOp struct {
+			ents int
+			st   r1Stats
+		}
+		var pending []cellOp
+		var atts []attempt
+		var fatal error
 		heap, g := sample(func() {
-			for r := 0; r < reps; r++ {
-				rc, cancel := opCtx(ctx)
-				t0 := time.Now()
+			atts, fatal = measureAttempts(ctx, reps, func(rc context.Context) error {
 				ents, st, err := e.b.r1Read(rc, e.pg, tenant, target, r1Opts{Workers: w, Limits: lim})
-				cancel()
-				if errors.Is(err, context.DeadlineExceeded) && opDeadline() > 0 {
-					timeouts++ // recorded, never dropped: the attempt and its elapsed time stay in the record
-					toObs = append(toObs, time.Since(t0))
-					continue
+				pending = append(pending, cellOp{len(ents), st})
+				if err == nil && len(ents) != 2 {
+					return fmt.Errorf("unexpected entries %d", len(ents))
 				}
-				if err != nil || len(ents) != 2 {
-					rerr = fmt.Errorf("entries=%d err=%v", len(ents), err)
-					return
-				}
+				return err
+			})
+		})
+		var allDur []time.Duration
+		timeouts := 0
+		for i, a := range atts {
+			allDur = append(allDur, a.Dur)
+			switch a.Outcome {
+			case "ok":
+				st := pending[i].st
 				walls, cens, vers, tgts = append(walls, st.TotalDur), append(cens, st.CensusDur), append(vers, st.VerifyDur), append(tgts, st.TargetDur)
 				last = st
+			case "timeout":
+				timeouts++
 			}
-		})
-		if rerr != nil {
-			t.Fatal(rerr)
 		}
 		d = e.m.snap().sub(s0)
 		e.m.lat.Lock()
@@ -302,7 +306,10 @@ func TestPP09NativeLadder(t *testing.T) {
 			"total": pcts(walls), "census_list": pcts(cens), "verify": pcts(vers), "target_chain": pcts(tgts),
 			"pages_per_op": float64(d.pages) / float64(reps), "refs_per_op": float64(d.refs) / float64(reps), "exact_reads_per_op": float64(d.reads) / float64(reps), "http_requests_per_op": float64(d.pages)/float64(reps) + 2*float64(d.reads)/float64(reps),
 			"bytes_read_per_op": float64(d.bytes) / float64(reps), "admission_groups": last.Groups, "census_pages": last.Census.Pages, "max_page_refs": last.Census.MaxPageRefs,
-			"read_lat": pcts(readLat), "peak_heap_inuse_mb": float64(heap) / 1e6, "peak_goroutines": g, "vmhwm_mb": float64(vmHWMkB()) / 1024, "fixture": "complete(4 refs/turn)", "deadline": deadlineLabel(), "attempts": reps, "timeouts": timeouts, "timeout_elapsed_ms": obsMs(toObs)})
+			"read_lat": pcts(readLat), "peak_heap_inuse_mb": float64(heap) / 1e6, "peak_goroutines": g, "vmhwm_mb": float64(vmHWMkB()) / 1024, "fixture": "complete(4 refs/turn)", "deadline": deadlineLabel(), "attempts": len(atts), "attempts_requested": reps, "timeouts": timeouts, "attempt_outcomes": outcomesOf(atts), "all_attempts_elapsed": pcts(allDur), "aborted_on_unrelated_error": fatal != nil, "stats_scope": "total/census/verify/target_chain and per-op rates use successful attempts only; per_op rates divide by requested reps"})
+		if fatal != nil {
+			t.Fatalf("unrelated failure after %d recorded attempts: %v", len(atts), fatal)
+		}
 	}
 	// oracle (legacy exhaustive read) equivalence + cost, bounded by the legacy 100k-ref cap.
 	var owalls []time.Duration
