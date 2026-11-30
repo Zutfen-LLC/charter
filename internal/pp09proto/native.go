@@ -131,9 +131,10 @@ func (s *Signer) signMarker(m marker, payload []byte) []byte {
 	return b
 }
 
-// verifyMarker checks a staged envelope's signature and coordinates and
+// verifyMarker checks a staged envelope's signature, coordinates, binding
+// and payload digest (the hex digest the admission committed to) and
 // returns the inner marker.
-func (s *Signer) verifyMarker(data []byte, deployment, tenant, turn, slot, opID string, sequence int64, predecessor string, payload []byte) (marker, error) {
+func (s *Signer) verifyMarker(data []byte, deployment, tenant, turn, slot, opID string, sequence int64, predecessor, payloadDigest string) (marker, error) {
 	var envelope struct {
 		Marker    marker `json:"marker"`
 		Signature string `json:"signature"`
@@ -153,7 +154,7 @@ func (s *Signer) verifyMarker(data []byte, deployment, tenant, turn, slot, opID 
 	if m.OpID != opID || m.Sequence != sequence || m.Predecessor != predecessor {
 		return marker{}, errors.New("pp09proto: marker binding mismatch")
 	}
-	if want := hex.EncodeToString(sha256Sum(payload)); m.Payload != want {
+	if m.Payload != payloadDigest {
 		return marker{}, errors.New("pp09proto: marker payload digest mismatch")
 	}
 	return m, nil

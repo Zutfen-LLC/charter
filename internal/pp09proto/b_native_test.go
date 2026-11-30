@@ -34,7 +34,7 @@ func TestPP09B1StagingAndExactVersionReadback(t *testing.T) {
 	if v.ID != adm.VersionID {
 		t.Fatalf("readback identity mismatch")
 	}
-	if _, err := l.native.signer.verifyMarker(v.Data, l.deployment, "t1", "turn-001", "a1", adm.OpID, 1, predecessorDigest(res.Reservation), markerPayload(v.Data)); err != nil {
+	if _, err := l.native.signer.verifyMarker(v.Data, l.deployment, "t1", "turn-001", "a1", adm.OpID, 1, predecessorDigest(res.Reservation), adm.PayloadDigest); err != nil {
 		t.Fatalf("signed coordinates: %v", err)
 	}
 	// Required preservation state.

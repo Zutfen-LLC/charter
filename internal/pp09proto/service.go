@@ -216,7 +216,7 @@ func (s *Service) resumeStaged(ctx context.Context, res *ReservationRow) (*stage
 		_ = s.Ledger.UpdateReservationStatus(ctx, res.OpID, resRefused)
 		return nil, fmt.Errorf("pp09proto: staged version unreadable on resume: %w", err)
 	}
-	if _, err := s.Native.signer.verifyMarker(version.Data, s.Ledger.Deployment(), res.Tenant, res.Turn, res.Slot, res.OpID, res.ExpectedHead+1, predecessorDigest(res), markerPayload(version.Data)); err != nil {
+	if _, err := s.Native.signer.verifyMarker(version.Data, s.Ledger.Deployment(), res.Tenant, res.Turn, res.Slot, res.OpID, res.ExpectedHead+1, predecessorDigest(res), res.PayloadDigest); err != nil {
 		_ = s.Ledger.UpdateReservationStatus(ctx, res.OpID, resRefused)
 		return nil, fmt.Errorf("pp09proto: staged marker binding failed on resume: %w", err)
 	}
@@ -236,31 +236,18 @@ func (s *Service) resumeStaged(ctx context.Context, res *ReservationRow) (*stage
 		VersionID:     res.StagedVersion,
 		PayloadDigest: res.PayloadDigest,
 		Sequence:      res.ExpectedHead + 1,
+		ExpectedHead:  res.ExpectedHead,
 		Epoch:         res.Epoch,
 		Bytes:         res.Bytes,
 	}
-	staged := &stagedAdmission{versionID: res.StagedVersion, key: key, markerBody: version.Data, payload: markerPayload(version.Data), admission: admission, refs: refs}
+	staged := &stagedAdmission{versionID: res.StagedVersion, key: key, markerBody: version.Data, admission: admission, refs: refs}
 	return staged, nil
-}
-
-// markerPayload extracts the payload bytes a marker commits to.
-func markerPayload(markerBody []byte) []byte {
-	var envelope struct {
-		Marker marker `json:"marker"`
-	}
-	if json.Unmarshal(markerBody, &envelope) == nil {
-		if d, err := hex.DecodeString(envelope.Marker.Payload); err == nil {
-			return d
-		}
-	}
-	return nil
 }
 
 type stagedAdmission struct {
 	versionID  string
 	key        string
 	markerBody []byte
-	payload    []byte
 	admission  *AdmissionRow
 	refs       []RefRow
 }
@@ -373,10 +360,11 @@ func (s *Service) stagedFrom(ctx context.Context, res *ReservationRow, req Admit
 		VersionID:     versionID,
 		PayloadDigest: res.PayloadDigest,
 		Sequence:      res.ExpectedHead + 1,
+		ExpectedHead:  res.ExpectedHead,
 		Epoch:         res.Epoch,
 		Bytes:         res.Bytes,
 	}
-	return &stagedAdmission{versionID: versionID, key: key, markerBody: body, payload: req.Payload, admission: admission, refs: refs}, nil
+	return &stagedAdmission{versionID: versionID, key: key, markerBody: body, admission: admission, refs: refs}, nil
 }
 
 // verifyStaged performs the exact-version readback: actual native version
@@ -395,7 +383,7 @@ func (s *Service) verifyStaged(ctx context.Context, res *ReservationRow, staged 
 	if !s.markerMatches(version.Data, staged.markerBody) {
 		return errors.New("readback bytes differ from staged marker")
 	}
-	if _, err := s.Native.signer.verifyMarker(version.Data, s.Ledger.Deployment(), res.Tenant, res.Turn, res.Slot, res.OpID, res.ExpectedHead+1, predecessorDigest(res), staged.payload); err != nil {
+	if _, err := s.Native.signer.verifyMarker(version.Data, s.Ledger.Deployment(), res.Tenant, res.Turn, res.Slot, res.OpID, res.ExpectedHead+1, predecessorDigest(res), res.PayloadDigest); err != nil {
 		return fmt.Errorf("marker verification: %w", err)
 	}
 	if version.Mode != "COMPLIANCE" {
