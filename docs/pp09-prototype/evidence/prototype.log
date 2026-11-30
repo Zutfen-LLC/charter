@@ -1,0 +1,99 @@
+=== RUN   TestPP09A1FullAdmissionProtocol
+--- PASS: TestPP09A1FullAdmissionProtocol (0.55s)
+=== RUN   TestPP09A2StableRetryIdentity
+--- PASS: TestPP09A2StableRetryIdentity (0.26s)
+=== RUN   TestPP09A3ConflictingAdmissionIdentities
+--- PASS: TestPP09A3ConflictingAdmissionIdentities (0.22s)
+=== RUN   TestPP09A4TransactionalUniqueness
+--- PASS: TestPP09A4TransactionalUniqueness (0.22s)
+=== RUN   TestPP09A5ExpectedHeadCAS
+--- PASS: TestPP09A5ExpectedHeadCAS (0.28s)
+=== RUN   TestPP09A6NoAppendBeyondTerminalHead
+--- PASS: TestPP09A6NoAppendBeyondTerminalHead (0.24s)
+=== RUN   TestPP09A7NativeWriteAloneCreatesNoMembership
+--- PASS: TestPP09A7NativeWriteAloneCreatesNoMembership (1.09s)
+=== RUN   TestPP09A8PendingAmbiguousAreExpectedInventory
+--- PASS: TestPP09A8PendingAmbiguousAreExpectedInventory (0.23s)
+=== RUN   TestPP09A9CapacityPauseVsUnknownAuthority
+--- PASS: TestPP09A9CapacityPauseVsUnknownAuthority (1.32s)
+=== RUN   TestPP09B1StagingAndExactVersionReadback
+--- PASS: TestPP09B1StagingAndExactVersionReadback (0.23s)
+=== RUN   TestPP09B2IndependentNativeVeto
+--- PASS: TestPP09B2IndependentNativeVeto (0.25s)
+=== RUN   TestPP09B3ConservativeAmbiguousWrite
+--- PASS: TestPP09B3ConservativeAmbiguousWrite (0.24s)
+=== RUN   TestPP09B3bAmbiguousForeignVersionRefuses
+--- PASS: TestPP09B3bAmbiguousForeignVersionRefuses (0.20s)
+=== RUN   TestPP09B4OrphansAccountedAndCharged
+--- PASS: TestPP09B4OrphansAccountedAndCharged (0.24s)
+=== RUN   TestPP09B5ExactIdentityRestorationLimit
+--- PASS: TestPP09B5ExactIdentityRestorationLimit (7.25s)
+=== RUN   TestPP09B6NativePreservationControl
+--- PASS: TestPP09B6NativePreservationControl (0.24s)
+=== RUN   TestPP09C1JournalBindingCompleteness
+--- PASS: TestPP09C1JournalBindingCompleteness (0.24s)
+=== RUN   TestPP09C2VerifiedACKBeforeEffect
+--- PASS: TestPP09C2VerifiedACKBeforeEffect (0.27s)
+=== RUN   TestPP09C4LossOfIndependentAuthority
+--- PASS: TestPP09C4LossOfIndependentAuthority (0.22s)
+=== RUN   TestPP09C5SeparationOfRestorationDomains
+--- PASS: TestPP09C5SeparationOfRestorationDomains (0.24s)
+=== RUN   TestPP09D1EpochEnforcement
+--- PASS: TestPP09D1EpochEnforcement (0.24s)
+=== RUN   TestPP09D2SingleGrantConsumption
+--- PASS: TestPP09D2SingleGrantConsumption (0.22s)
+=== RUN   TestPP09D3NoDuplicateLogicalPublication
+--- PASS: TestPP09D3NoDuplicateLogicalPublication (0.37s)
+=== RUN   TestPP09D4UncertainAcceptance
+--- PASS: TestPP09D4UncertainAcceptance (0.22s)
+=== RUN   TestPP09D6ObligationsPreserved
+--- PASS: TestPP09D6ObligationsPreserved (0.22s)
+=== RUN   TestPP09E1UnrelatedDamageDoesNotVeto
+--- PASS: TestPP09E1UnrelatedDamageDoesNotVeto (0.47s)
+=== RUN   TestPP09E2SameRequestRefusesWithoutProof
+--- PASS: TestPP09E2SameRequestRefusesWithoutProof (0.41s)
+=== RUN   TestPP09E2bSharedDamageBlocksDisposal
+--- PASS: TestPP09E2bSharedDamageBlocksDisposal (0.36s)
+=== RUN   TestPP09E3RelevantGapsPreventEffects
+--- PASS: TestPP09E3RelevantGapsPreventEffects (0.42s)
+=== RUN   TestPP09E4NoFalseAbsenceOrCompleteness
+--- PASS: TestPP09E4NoFalseAbsenceOrCompleteness (0.36s)
+=== RUN   TestPP09E5BoundedSynchronousScope
+--- PASS: TestPP09E5BoundedSynchronousScope (0.54s)
+=== RUN   TestPP09F1F2F3InterruptedProtocolStates
+--- PASS: TestPP09F1F2F3InterruptedProtocolStates (0.26s)
+=== RUN   TestPP09F4InterruptedIndependentDurability
+--- PASS: TestPP09F4InterruptedIndependentDurability (0.24s)
+=== RUN   TestPP09F5OwnershipChange
+--- PASS: TestPP09F5OwnershipChange (0.25s)
+=== RUN   TestPP09F7RecoveryBetweenAnchors
+--- PASS: TestPP09F7RecoveryBetweenAnchors (0.32s)
+=== RUN   TestPP09F8CoordinatedRollback
+--- PASS: TestPP09F8CoordinatedRollback (35.74s)
+=== RUN   TestPP09F9IndependentAuthorityLossDurableState
+--- PASS: TestPP09F9IndependentAuthorityLossDurableState (0.23s)
+=== RUN   TestPP09F10ExactIdentityRestorationLimitRefusal
+--- PASS: TestPP09F10ExactIdentityRestorationLimitRefusal (0.24s)
+=== RUN   TestPP09G1SeededCorpusVerificationBudget
+    g_monitor_test.go:38: G1: complete scrub generation over 6 members in 44ms
+--- PASS: TestPP09G1SeededCorpusVerificationBudget (0.41s)
+=== RUN   TestPP09G2G3IncidentQuarantineNotificationBudgets
+--- PASS: TestPP09G2G3IncidentQuarantineNotificationBudgets (6.04s)
+=== RUN   TestPP09G4StalledScrubDetectionBudget
+    g_monitor_test.go:150: G4: stalled scrub detected 59.907s after last complete coverage
+--- PASS: TestPP09G4StalledScrubDetectionBudget (65.83s)
+=== RUN   TestPP09G5IncidentCustodyAndClearance
+--- PASS: TestPP09G5IncidentCustodyAndClearance (0.51s)
+=== RUN   TestPP09G6UnestablishableMonitoringAuthority
+--- PASS: TestPP09G6UnestablishableMonitoringAuthority (0.35s)
+=== RUN   TestPP09G7NoSynchronousReadabilityGate
+--- PASS: TestPP09G7NoSynchronousReadabilityGate (0.39s)
+=== RUN   TestPP09H1DetectableMissingExpectedMembership
+--- PASS: TestPP09H1DetectableMissingExpectedMembership (0.42s)
+=== RUN   TestPP09H2PlanBackedRemovalIsLegitimateGap
+--- PASS: TestPP09H2PlanBackedRemovalIsLegitimateGap (9.45s)
+=== RUN   TestPP09H3UnknownUnresolvedMembership
+--- PASS: TestPP09H3UnknownUnresolvedMembership (9.39s)
+=== RUN   TestPP09H4HistoricalV1PopulationWithoutAuthority
+--- PASS: TestPP09H4HistoricalV1PopulationWithoutAuthority (8.43s)
+PASS

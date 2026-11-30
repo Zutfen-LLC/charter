@@ -139,3 +139,27 @@ Full C09 qualification; rejected R1 feasibility campaigns; Stage A or Stage B ca
 ## Resource envelope (bounded)
 
 Corpus ≤ 32 expected members and ≤ 64 physical versions; journal records ≤ 128; effects ≤ 16; single test-run wall budget ≤ 20 minutes; monitoring budgets per the ADR's synthetic test budgets (60 s / 5 s / 10 s / 60 s). No concurrent-load tiers, no multi-host topology.
+
+---
+
+## Actual dispositions (appended after execution; the frozen expectations above are unchanged)
+
+Executed at the prototype head via the disposable runner (`scripts/pp09-prototype/run.sh`) on the pinned topology. Full verbose log, measurements and cleanup receipts: [evidence/](evidence/). The private evidence root retains per-test journal/receiver/incident/metrics directories and native server logs (maintainer-accessible host custody, sealed SHA-256).
+
+| Group | Result |
+| --- | --- |
+| A1–A9 logical membership and uniqueness | 9/9 PASS |
+| B1–B6 native evidence authority | 6/6 PASS |
+| C1–C5 independent effect continuity | 5/5 PASS |
+| D1–D6 fenced publication and effect receiver | 6/6 PASS |
+| E1–E6 decision-scoped integrity | 7/7 PASS (E1, E2, E2b, E3, E4, E5, E6) |
+| F1–F10 recovery and continuity | 10/10 PASS (F1+F2+F3 combined, F5, F6 via D4/D6, F7, F8, F9, F10) |
+| G1–G7 monitoring and incident handling | 7/7 PASS |
+| H1–H4 residual v1 population limitation | 4/4 PASS |
+| **Total** | **48/48 PASS** (wall ~3.5 min; runner exit 0; teardown receipts `process_alive=0 listener7481=0 listener7491=0 scratch_absent=yes`, PostgreSQL container and network removed) |
+
+Every negative-control row refused at its intended decision point (classified refusals named in each test); no case passed via a generic error, endpoint misreach, unexpected skip or success-only sample; no acceptance criterion was weakened. Measured budgets: scrub 44 ms (≤60 s), incident+quarantine 28–38 ms (≤5 s), notification 1.4 ms (≤10 s), stalled-scrub detection 59.9 s (≤60 s).
+
+Findings during execution (all corrected in-tree before the passing run; each correction is a separately reviewable commit on this branch): a runner credential-order defect (provisioning used the records credential), a native readiness race (the mini's filer becomes ready ~3 s after the S3 listener), a missing schema column, per-test namespace isolation, a staged-admission CAS binding defect, a start-barrier deadlock, monitor cleanup blocking on never-started goroutines, and a 30 s context budget too small for the restart-heavy rollback drill. None weakened an acceptance criterion.
+
+**Deviation — failed-evidence retention:** intermediate runs 1–6 were removed during iteration (the runner requires a fresh output directory and the same names were reused); the preserved non-green evidence is prototype-run-7 (43/47 pass, its full log, per-test durable state and cleanup receipts) together with the branch's correction commits, and the final green prototype-run-8 (48/48). The private evidence root's SHA256SUMS-root.txt manifest covers exactly the retained files (verified, 0 failures).

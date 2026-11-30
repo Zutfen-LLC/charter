@@ -1,0 +1,173 @@
+# PP09 bounded decision-scoped architecture prototype — report
+
+**Status: PROTOTYPE_FEASIBLE (bounded prototype evaluation only).** This report records the measured feasibility findings of the bounded prototype authorized by the merged #45 design record and the maintainer instruction of 2026-11-30, executed at the prototype head on branch `prototype/pp09-decision-scoped` (base `8f8c15981900d2562f1cc88d8d1ea0732e229850`). A feasible prototype does not qualify Stage A/B, approve production implementation, or establish production readiness. No inherited mandatory qualification gate is qualified by this prototype. #32 remains open and blocked for production.
+
+- Frozen acceptance matrix and actual dispositions: [matrix.md](matrix.md). All 48 prototype cases PASS at the executed head; negative-control rows refuse at their intended decision points; no acceptance criterion was weakened to obtain a passing result.
+- Reproduction: [README.md](README.md).
+- Sanitized raw run outputs, per-test measurements and the sealed evidence manifest are published under `docs/pp09-prototype/evidence/`; the private evidence root (full outputs, native server logs, per-test journal/receiver/metrics directories) is retained in maintainer-accessible host custody and sealed with SHA-256 checksums.
+
+## Demonstrated properties (all against real components)
+
+Every property below was demonstrated with real PostgreSQL, the pinned native SeaweedFS backend through the repository's production `s3transport.Client`, an independently durable filesystem journal, and a durable synthetic effect receiver. No native storage semantics were mocked; the only injected faults are transport-level (dropped PUT acknowledgments after real server commits, per-object exact-read failures before storage) — the same fault-injection pattern as the merged pp09-revision native receipts — plus genuine native loss states (short synthetic retention expiry followed by authorized records-credential deletion) and genuine bypass writes (unconditional records-credential PUTs).
+
+### A — Logical membership and uniqueness (ADR §3, EQ-02/CA-01/CA-03/CA-04)
+
+- PostgreSQL is authoritative logical admission membership: dual identity (admission coordinate + request identity) is durably bound in one transaction; transactional uniqueness gives exactly one winner under concurrent same-coordinate admission; retries resolve by stable operation/request identity with no new append, version, journal record or effect.
+- Expected-head compare-and-swap publication: a stale expected head refuses; the resumed retry publishes exactly once at the correct position; no append beyond a committed terminal head (no native write occurs for the refused admission).
+- Full request and subject binding: the same request identity with a different request digest or a different coordinate refuses.
+- A direct native write through the records credential (bypass path) creates no logical membership; expected-set reconciliation reports it as an accounted orphan with an incomplete-coverage incident.
+- Pending and ambiguous intents remain expected inventory, never an admissible miss.
+- Capacity pause differs from unknown authority: at the tenant limit new reservations refuse while authorized historical reads and integrity checks still succeed; journal unavailability refuses dependent effects as an explicit unavailability state, never an empty-valid-frontier substitution.
+
+### B — Native evidence authority (ADR §2, authorities table, EQ-01/EQ-03/CA-02)
+
+- Staging followed by exact-version readback verifies the actual returned native version identity, bytes, signed deployment/tenant/turn/slot coordinates, payload digest, predecessor binding, COMPLIANCE retention mode and floor.
+- Independent native veto: an otherwise eligible operation whose target exact-version readback fails refuses before logical commit — no membership, no journal effect record, no effect.
+- Conservative ambiguous-write handling: a dropped PUT response (real server commit, dropped acknowledgment through the real transport) resolves only through the complete exact-coordinate observation (scoped listing + exact read); a foreign version at the exact coordinate quarantines and refuses; zero versions triggers exactly one bounded staging retry.
+- Orphaned physical versions are accounted (charged, reported, never absence or membership).
+- Exact-identity restoration limit: after genuine native absence (retention expiry + authorized deletion), re-uploading equal bytes produces a new version identity and the restoration refuses to certify the original identity; dependent readiness classifies the member only through its exact plan row.
+- Native preservation control: deletion of an actively retained version is refused by the native backend through the production transport with bytes and retention readback unchanged.
+
+### C — Independently durable effect continuity (ADR recovery, RC-01/RC-02)
+
+- Every effect-enabling journal record binds deployment, authority epoch, prior frontier, operation identity, exact logical commitment digest, expected membership/reference change, recoverable transition data (sufficient to reconstruct the committed ledger row — verified by digest re-computation) and governing-state digest; the digest chain verifies.
+- Dispatch happens only after journal append (fsync) and verified readback; an interrupted journal write authorizes no effect; a journal write whose protocol acknowledgment is lost is reconciled from the journal on recovery and dispatches exactly once.
+- Coordinated rollback between anchors: with PostgreSQL and native storage restored together to an older consistent state and the journal current, dependent operations refuse (the frontier proves the stale copy), recovery repairs forward from the journal's transition data, and already-delivered effects are not re-dispatched.
+- Loss of the independent authority refuses dependent operations with an explicit unavailability state.
+- Separation of restoration domains: a PostgreSQL restore leaves the journal byte-identical; the journal is not reconstructible from the ledger (after rollback the journal proves commits the ledger has lost — the basis of the missing-expected-membership detection).
+
+### D — Fenced publication and effect receiver (ADR §4, CA-02/CA-04/LC-01)
+
+- The receiver enforces the current owner/publication epoch (a stale-epoch grant is refused and recorded); the ledger refuses stale-epoch commits; ownership transfers are journaled as governing-state continuity and advance the receiver fence.
+- Single grant consumption: a duplicate grant submission is refused by the receiver with the duplicate attempt durably recorded for attribution and no second effect.
+- No duplicate logical publication: across interruption at every protocol point (staging, readback, commit, journal, grant, dispatch acknowledgment) followed by recovery and retry, exactly one admission row, head advance, journal commit record and effect exist per operation.
+- Uncertain acceptance: a receiver that durably records the effect but drops its acknowledgment produces an uncertain outcome with no blind resend; the durable receiver log resolves it; the recovery obligation survives repeated recovery passes; reserved capacity accounting is preserved.
+- No new effect under stale or unverifiable authority (the jointly-restored state refuses dispatch; authority loss refuses dispatch).
+
+### E — Decision-scoped integrity (ADR contract and proof boundary, EQ-01)
+
+- An unrelated damaged historical record does not veto an otherwise eligible operation when its independence is positively established from authoritative scope evidence (the closure computed from committed membership, reference index and pending intents): the hold goes effective, and the operation never synchronously reads the damaged record (measured: zero injected-read increments during the operation).
+- The paired negative control refuses: the same request with the damaged record inside the dependency closure (shared exact reference) refuses with the damaged member named; removing the fault restores the effect (paired-worlds discipline — only the fault differs).
+- Unresolved shared references block irreversible deletion; the shared version survives the refusal.
+- Relevant ambiguity (unknown reference), missing expected membership, and stale authority each prevent dependent effects at the intended decision point.
+- No false absence or completeness: expected-set classification produces explicit distinct states (present, version-absent-unplanned, plan-backed loss, unknown, pending, orphan, alias); unknown is never reported as absence.
+- Bounded synchronous scope: the measured native request count for a decision-scoped operation is bounded by the dependency closure size regardless of unrelated population growth (measured: 12 or fewer admission-scoped requests with a 6-member unrelated turn present; a full corpus scrub takes ~44 ms in the background, not on the operation path).
+
+### F — Recovery and continuity (ADR recovery, case F)
+
+Deterministic drills, each asserting durable resulting state (membership, heads, journal, effect counts, pending obligations):
+
+- Interrupted reservation and staging: recovery resolves by stable identity with no new identity; an interrupted-after-stage publication completes on recovery; orphans from abandoned staged writes are charged.
+- Interrupted logical publication and lost acknowledgments: committed-but-unjournaled rows are journaled from the authoritative ledger row then dispatched exactly once; journal and receiver acknowledgment losses both resolve conservatively.
+- Interrupted independent durability: a partial journal record is detected by the digest chain; dependent operations refuse; the truncation is recorded by recovery.
+- Ownership change: the old writer is fenced at both the ledger and the receiver; the new owner completes work; prior state is unchanged.
+- Recovery between periodic anchors: the journal chain is the anchor sequence; bounded suffix replay re-establishes the frontier with no gaps or forks (verified across repeated crash-recovery cycles).
+- Coordinated rollback of PostgreSQL and native storage (real restart of the private native instance from a consistent data-directory snapshot): refusal from the jointly stale state, forward repair from the journal, no re-dispatch of the already-delivered effect, new work proceeding only under the reconciled frontier.
+- Loss/unavailability of the independent continuity authority: refusal with no new membership or effects; prior committed state remains durable.
+- Exact-identity restoration limitation: the native retention control refuses deletion of the protected version; equal-byte re-upload cannot restore the original identity (B5).
+
+### G — Monitoring and incident handling (ADR monitoring, synthetic budgets)
+
+Measured against the ADR's synthetic test budgets (prototype measurements, not production SLOs):
+
+- Complete seeded-corpus verification (both directions, 100% of expected and physical inventory): 44 ms (budget 60 s).
+- Durable incident and quarantine of the smallest proved dependency closure (the damaged member's turn): 28–38 ms after classification (budget 5 s).
+- Operator notification: 1.4 ms after the incident receipt (budget 10 s thereafter).
+- Stalled scrub detection: 59.9 s after the last complete coverage (budget 60 s; the watchdog polls at 250 ms and fires one poll before the budget so detection lands within it).
+- Incident receipts are independently durable (journal domain; verified to survive a PostgreSQL rollback), attributable (scope, generation, coordinates, first detection, deadlines, outstanding obligations), and enforce containment (quarantined scopes refuse operations; unrelated scopes unaffected).
+- Clearance requires an authorized operator with a durable reason; a healthy re-read does not auto-clear; clearance without a reason is refused.
+- Unestablishable monitoring authority broadens containment to the deployment and fails closed.
+- No synchronous readability gate: healthy-path operations succeed with the monitor never started and zero background coverage.
+
+### H — Residual v1 fully-unlisted population limitation (#46 relationship)
+
+- Detectable missing v2 expected membership: an independently committed member whose logical row is lost is detected by journal-vs-ledger reconciliation (refusal with the missing-membership state, incident on recovery); repair is forward from the journal's proof, never synthesized; the already-delivered effect is not re-dispatched; the surviving physical version is accounted as an orphan, never as membership.
+- Legitimate plan-backed removal: an exact (key, version) plan row makes the verified physical absence a legitimate, attributable, plan-backed gap with no incident, no completeness loss, and unaffected effects for the rest of the population.
+- Unknown/unresolved membership: pending intents remain expected inventory; unplanned loss refuses completeness-dependent effects.
+- Historical v1 population without independent authority: a v1-shaped namespace population with no journal/expected record is explicitly classified `unverifiable_historical_population` — no membership is synthesized, no completeness is certified from repeated listings (a repeated assessment returns the same classification), and the record states that a separate compatibility-activation gate or separately scoped v1 remediation is required. The v2 expected-membership authority does not repair v1.
+
+**Disposition on the residual limitation:** the prototype demonstrates that v2's journal-backed expected membership detects omission of independently committed v2 members and distinguishes all four required classes (detectable missing, plan-backed removal, unknown/unresolved, historical-without-authority). It does not and cannot retroactively repair the v1 fully-unlisted population. The residual limitation therefore remains a separate decision: either a separately scoped v1 remediation (an expected-identity record at v1 admission publication, per the #46 follow-up proposal) or a compatibility-activation gate that accepts the documented limitation explicitly. This prototype recommends recording that decision as an explicit precondition on any v1→v2 compatibility activation; it does not silently expand into v1 redesign.
+
+## Measured findings (observed, not projections)
+
+All measurements from the executed full-suite run (48/48 PASS) on the disposable loopback topology (single host, containers, pinned versions below):
+
+| Measurement | Observed |
+| --- | --- |
+| Full admission protocol (reserve → stage → readback → commit → journal → dispatch) | p50 25.3 ms, max 240.3 ms (n=172; the max is a first-call connection setup outlier) |
+| Native conditional-create staging | p50 7.2 ms, max 211.3 ms (n=186) |
+| Native exact-version readback (data + retention) | p50 3.9 ms, max 8.6 ms (n=183) |
+| Ledger commit transaction | p50 2.5 ms, max 6.9 ms (n=183) |
+| Journal append + fsync | p50 1.4 ms, max 9.1 ms (n=188) |
+| Recovery pass | p50 5.8 ms, max 23.7 ms (n=18) |
+| Scrub generation (full seeded corpus) | p50 43.3 ms, max 51.8 ms (n=9) |
+| Incident durability after classification | 28–38 ms (n=4) |
+| Operator notification after incident receipt | 1.4 ms (n=4) |
+| Stalled-scrub detection after last complete coverage | 59.9 s (n=1, budget-bound by design) |
+| Coordinated-rollback drill (two native restarts + recovery + repair + new admission) | ~36 s wall (dominated by the two native instance restarts, ~15 s each including readiness) |
+| Native requests across the whole suite | 1,151 total (938 GET, 203 PUT; 203 = 1 conditional-create per admission attempt plus fixture/probe writes) |
+| Effects recorded (synthetic receiver) | 180 executed, 2 duplicate attempts refused, 2 uncertain acceptances resolved via the durable log, 1 lost PUT acknowledgment reconciled, 1 lost journal acknowledgment reconciled |
+| Incidents | 4 durable receipts (incomplete expected set ×2, stalled scrub, monitoring scope unavailable) — all in the journal domain |
+| Forward repairs from journal proof | 1 (the coordinated-rollback drill) |
+| Missing expected membership detections | 3 (H1, C5, F8) |
+
+Observed measurements are reported separately from projections: no whole-turn latency, throughput, concurrency-tier, high-water or Stage A/B capacity claim is made from this prototype. The per-operation latencies above are loopback single-host diagnostics, not representative production topology results.
+
+## Resource and storage observations
+
+- Per admission: 1 native PUT (marker payload = the synthetic evidence payload plus a ~350-byte signed envelope), 2 native GETs (data + retention), 1 journal record (~450 bytes JSONL, fsync), 1 PG reservation transaction + 1 PG commit transaction, 1 receiver effect record.
+- Journal write amplification: one durable append per effect-enabling commitment; no per-turn rewrite of prior records (the chain is append-only).
+- Corpus sizes: the seeded corpus (6 members + fixtures) occupies ~2.6 KiB of native object storage and ~2.7 KiB of journal; the full suite wrote 203 objects and 188 journal records.
+- The prototype's bounded resource envelope (≤32 expected members, ≤64 physical versions per test, ≤128 journal records, single-run wall ≤20 min) was respected; the full suite completed in ~3.5 minutes including the 60-second stalled-scrub budget test.
+
+## Trust domain instantiation and assumptions (distinct from demonstrated properties)
+
+| Domain | Prototype instantiation | Assumption / limitation |
+| --- | --- | --- |
+| PostgreSQL v2 logical ledger | Fresh disposable database per test; schema `v2` in pinned PostgreSQL 16.16 (Alpine image per the repository pin) | Single PG instance, single host; no HA/failover; the ledger is authoritative for logical membership only (demonstrated) |
+| Native evidence authority | Pinned SeaweedFS 4.55 loopback `mini` (hash-checked), versioned Object Lock bucket with 1-day default COMPLIANCE retention; production `s3transport.Client`; isolated synthetic ed25519 signer key | Single-node mini topology — no cross-node/failover, replication or multi-gateway claims (native.md's unresolved primitive list stands); per-object retention overrides used ONLY for loss fixtures (6-second synthetic intervals, documented, not legal retention periods) |
+| Governance authority | Ledger-held epoch/owner/holds/plans | Colocated with the ledger in the prototype database (the ADR's "distinct even if colocated" is satisfied at table/role level only — documented prototype simplification) |
+| Independent continuity authority | Append-only fsync'd digest-chained journal in its own directory; separately resettable | Directory/permission-level administrative isolation on ONE host under ONE OS account: a common-mode administrator compromise or joint restore including the journal is NOT independently detectable (the ADR's "two stores under one restorable admin" limitation applies verbatim); process separation is not claimed as production-grade independent custody |
+| Effect receiver | In-process synthetic receiver with a durable fsync'd effect log and injectable transport faults | Not a network service; external-provider exactly-once semantics are explicitly NOT claimed (uncertain acceptance is a durable recovery obligation) |
+| Monitoring | In-process scrub loop + independent watchdog + journal-domain incident store + notification file | Single-process monitoring; no independent watchdog PROCESS (goroutine separation only); notification is a recorded file, not a paging system |
+
+Prototype-only simplifications (documented, none weakening a demonstrated refusal property): crash injection is mid-protocol return with durable state rather than SIGKILL (state is fully durable, so the model is equivalent for the demonstrated properties); the F8 rollback lab restarts a dedicated private native instance from a stopped-and-copied data directory (a consistent snapshot, not a torn-media restore); fixture loss states use genuine native deletion after 6-second synthetic retention expiry.
+
+Deviations: (1) intermediate prototype runs 1–6 were removed during correction iterations (the runner requires a fresh output directory); the retained non-green evidence is prototype-run-7 (43/47, full log and durable state) plus the branch's per-defect correction commits, and the final green prototype-run-8 — disclosed rather than reconstructed. (2) The local Go toolchain is newer than the go.mod pin (the hosted exact-head CI run is the authoritative toolchain result; same documented deviation as the #46/#49 campaigns). (3) The pinned PostgreSQL 16.16 Debian image was used for the ordinary full-suite regression run (matching CI's service container) and the pinned 16.16 Alpine image for the prototype runner (matching the repository pin) — both 16.16.
+
+## Mapping to the 16 inherited mandatory qualification gates
+
+The prototype exercises mechanisms; **no gate is qualified**:
+
+- **EQ-01**: paired-worlds discipline (E1/E2/E6) and the explicit classification taxonomy (E4) exercise the revised outcome delta on the prototype's corpus. NOT qualified: the legacy operation corpus, exhaustive oracle equivalence, capture/append/load/replay sweeps, malformed-root regressions, the historical native counterexamples as tests.
+- **EQ-02**: dual identity, transactional uniqueness, stable retry identity (A2–A5) at prototype scale. NOT qualified: contending-writer corpora, page/segment splits, hint/locator loss, profile overlap.
+- **EQ-03**: expected-set join and explicit gap classes (E4, H2/H3) at prototype scale. NOT qualified: pagination ceilings, interrupted pagination, 100k-ref histories, trusted-listing limits.
+- **RC-01**: locator-free continuity through the journal chain (C2/C3, F7). NOT qualified: 4,000-history and >100,000-version recovery, concurrent stale repair.
+- **RC-02**: restore/membership/frontier recovery (F1–F3, F8). NOT qualified: torn-write matrices, settlement duplicates at capacity.
+- **RC-03**: readiness-refusal shapes (B5/F10). NOT qualified: A/B hard-history recovery timing, shard/anchor loss.
+- **CA-01**: reservation semantics and capacity (A1/A4/A9). NOT qualified: byte/partition/aggregate limit races, cross-tenant last-slot tiers.
+- **CA-02**: publication-boundary faults (F2/F3). NOT qualified: settlement/charge accounting at capacity.
+- **CA-03**: exact replay (A2). NOT qualified: post-restore replays with full counters, retirement rules.
+- **CA-04**: capacity-pause vs unknown authority (A9) and obligation preservation (D6). NOT qualified: paused-state lifecycle operations, reclaim accounting.
+- **LC-01**: hold/export/shared/disposal proof boundaries only (E2b, H2, B5/B6). NOT qualified: v1 lifecycle compatibility, overlapping holds, forced interleavings, v1 export readback.
+- **RB-01**: forward-repair-only shape (C3/F8). NOT qualified: dual-format rollback, prequalified build/config, above-cap legacy fallback.
+- **PF-01**: bounded synchronous scope (E5) and measured per-operation latencies. NOT qualified: whole-turn budgets, tiers, p50/p95/p99 with sample floors, 5 s operation bound at load.
+- **PF-02/PF-03/PF-04**: measured journal/readback/scrub overheads only. NOT qualified: queue-inclusive gates, concurrency tiers, cold-start/rebuild budgets, memory/CPU/disk caps, capacity headroom.
+
+## Remaining production policy decisions (not made by this prototype)
+
+1. Exact trust/adversary and administration domains for production: tolerated coordinated failures, privileged override controls, journal/anchor and recoverable-intent placement (a separate host/credential domain for the independent authority — the prototype's single-host simplification must be replaced), who may activate/restore, and independent failure behavior; explicit provider-uncertainty and external-effect durability objectives. (Integrity adjudication §1.)
+2. Candidate native backend/version selection, version-identity-preserving restore topology, and receiver/drain design; namespace/identity-domain/carryover closure proof; the approved restore objective and rollback candidate. (§2.)
+3. Records/security/key custody policy: signing grants, key retirement/escrow/recovery, verification roots, metadata/tombstone retention, identity reuse horizon. (§3.)
+4. Production scrub coverage periods, detection/containment/notification/repair windows, independent incident persistence and quarantine/clearance authority; Stage A queue bounds and Stage B lifecycle/restore/backup/throughput targets and headroom. (§4.)
+5. The residual v1 limitation decision: separately scoped v1 remediation (expected-identity record at v1 admission) versus a compatibility-activation gate accepting the documented limitation.
+
+## Compatibility implications
+
+- No v1 behavior, key, fence, protection interval, lifecycle or migration changed; the ordinary repository checks, the full existing test suite and the tagged lanes pass unchanged at the prototype head.
+- The prototype is entirely additive and build-tag isolated (`pp09proto`); routine CI does not compile or execute it.
+- The merged #46 correction's reconciliation contract (plan-backed exact key+version rows, fail-closed unplanned losses, the fully-unlisted historical limitation) is preserved unchanged; the v2 expected-membership authority is designed to SUBSUME that reconciliation without design change, and the prototype demonstrates the detection boundary both ways (plan-backed vs unplanned vs historical).
+
+## Recommended next gate
+
+Maintainer review of this prototype PR at the exact pushed head, then — if accepted — the separately reviewable sequence step 3 from the integrity adjudication: versioned readers, isolated keys, v1 compatibility and closure/restore under controlled lifecycle, with original v1 bytes unchanged; separately review dormant v2 admission/append/recovery, barriers, budget and physical accounting. Stage A qualification remains a separate explicit authorization with the full 16-gate matrix; nothing in this prototype promotes or pre-qualifies any profile.
