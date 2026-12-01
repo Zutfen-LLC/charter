@@ -39,6 +39,19 @@ jobs:
       - name: Static check
         run: go run honnef.co/go/tools/cmd/staticcheck@v0.6.1 ./...
       - name: Go tests
-        run: go test -count=1 ./...
+        shell: bash
+        run: |
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          if ! go list ./... >"$work/packages" 2>"$work/list.stderr"; then
+            echo 'Go package discovery failed; coverage cannot be verified.'
+            : >"$work/packages"
+          fi
+          go_status=0
+          go test -json -count=1 ./... >"$work/events" 2>"$work/test.stderr" || go_status=$?
+          report_status=0
+          python3 scripts/ci-go-report.py "$work/events" "$go_status" "$work/packages" || report_status=$?
+          if (( go_status != 0 )); then exit "$go_status"; fi
+          exit "$report_status"
       - name: Contract fixtures
         run: python3 -m unittest discover -s tests/contracts
