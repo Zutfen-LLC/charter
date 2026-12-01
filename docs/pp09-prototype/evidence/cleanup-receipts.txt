@@ -1,0 +1,15 @@
+=== native cleanup ===
+process_alive=0 listener7481=0 listener7491=0 scratch_absent=yes
+
+=== container cleanup ===
+pg_container=0 network=0
+
+=== pins ===
+weed_sha256=b0e48a0d0bd26d206cc4e96b3edcfebded8086b47d77f619b9a676f4f51abd36
+pg_image=a3c40a6a77a9
+go_mod_pin=1.24.7
+local_toolchain=golang:1.26-bookworm (hosted CI is authoritative)
+
+=== suite ===
+PASS
+PASS 48/48

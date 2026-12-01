@@ -1,0 +1,13 @@
+=== RUN   TestPP09R2RecoveryReadinessAfterUnrestorableRepair
+--- FAIL: TestPP09R2RecoveryReadinessAfterUnrestorableRepair (36.00s)
+=== RUN   TestPP09R2ZeroNativeStagingWithoutIntentBarrier
+--- FAIL: TestPP09R2ZeroNativeStagingWithoutIntentBarrier (0.45s)
+=== RUN   TestPP09R2ReceiverVerifiesAuthorizedCommitment
+--- FAIL: TestPP09R2ReceiverVerifiesAuthorizedCommitment (0.24s)
+=== RUN   TestPP09R2IntegrityConsultsIndependentExpectedMembership
+--- FAIL: TestPP09R2IntegrityConsultsIndependentExpectedMembership (0.42s)
+=== RUN   TestPP09R2ScrubWatermarkRequiresCompleteCoverage
+--- FAIL: TestPP09R2ScrubWatermarkRequiresCompleteCoverage (0.43s)
+=== RUN   TestPP09R2MonitorRestartPreservesQuarantine
+--- FAIL: TestPP09R2MonitorRestartPreservesQuarantine (0.37s)
+FAIL

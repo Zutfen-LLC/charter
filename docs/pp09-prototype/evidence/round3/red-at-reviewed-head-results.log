@@ -1,0 +1,25 @@
+=== RUN   TestPP09R3CommittedStateEquivalence
+=== RUN   TestPP09R3CommittedStateEquivalence/subject-identity-axis
+=== RUN   TestPP09R3CommittedStateEquivalence/request-identity-axis
+=== RUN   TestPP09R3CommittedStateEquivalence/missing-proven-reference
+=== RUN   TestPP09R3CommittedStateEquivalence/obligation-binding
+--- FAIL: TestPP09R3CommittedStateEquivalence (4.40s)
+=== RUN   TestPP09R3NativeEvidenceBindingNotVerified
+--- FAIL: TestPP09R3NativeEvidenceBindingNotVerified (0.22s)
+=== RUN   TestPP09R3StaleJournalPrefixAccepted
+--- FAIL: TestPP09R3StaleJournalPrefixAccepted (0.36s)
+=== RUN   TestPP09R3MissingAuthorityStateBootstraps
+--- FAIL: TestPP09R3MissingAuthorityStateBootstraps (0.30s)
+=== RUN   TestPP09R3PendingIntentNotAuthoritativePreRecovery
+--- FAIL: TestPP09R3PendingIntentNotAuthoritativePreRecovery (0.27s)
+=== RUN   TestPP09R3IntentBindingDisagreementAccepted
+--- FAIL: TestPP09R3IntentBindingDisagreementAccepted (0.24s)
+=== RUN   TestPP09R3ExportCompleteOnProofEvaluationError
+--- FAIL: TestPP09R3ExportCompleteOnProofEvaluationError (0.62s)
+=== RUN   TestPP09R3DisposalWithoutContinuityAuthority
+--- FAIL: TestPP09R3DisposalWithoutContinuityAuthority (6.89s)
+=== RUN   TestPP09R3ReceiverHistoricalCommitmentAfterRegression
+--- FAIL: TestPP09R3ReceiverHistoricalCommitmentAfterRegression (0.30s)
+=== RUN   TestPP09R3TerminalRecordRepair
+--- FAIL: TestPP09R3TerminalRecordRepair (0.26s)
+FAIL

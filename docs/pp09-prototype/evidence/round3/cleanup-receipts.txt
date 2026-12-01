@@ -1,0 +1,6 @@
+process_alive=0 listener7481=0 listener7491=0 scratch_absent=yes
+
+pg_container=0 network=0 authd_container=0 authroot_absent=yes
+
+go version go1.26.11 linux/amd64
+repo_head=d928fa9e7c166c9caece441a4d605adf9314c7b1
