@@ -171,3 +171,85 @@ The prototype exercises mechanisms; **no gate is qualified**:
 ## Recommended next gate
 
 Maintainer review of this prototype PR at the exact pushed head, then — if accepted — the separately reviewable sequence step 3 from the integrity adjudication: versioned readers, isolated keys, v1 compatibility and closure/restore under controlled lifecycle, with original v1 bytes unchanged; separately review dormant v2 admission/append/recovery, barriers, budget and physical accounting. Stage A qualification remains a separate explicit authorization with the full 16-gate matrix; nothing in this prototype promotes or pre-qualifies any profile.
+
+---
+
+## Round-2 correction record (maintainer NO-GO on the reviewed head)
+
+This section records the round-2 correction against the reviewed head `61292ce` per the maintainer
+correction charter. The original report above is preserved unchanged; corrections and additions are
+recorded here. The controlling contract is the merged #45 decision-scoped ADR, decision-scoped
+acceptance matrix and integrity adjudication, which take precedence over this prototype's
+round-1 assertions where they conflict.
+
+### Finding dispositions (charter §2–§7)
+
+| Finding | Charter § | Class | Disposition |
+| --- | --- | --- | --- |
+| F8 recovery readiness: logical repair treated as readiness; new work allowed after an unrestorable repair | §2 (CRITICAL) | Confirmed behavioral defect | Corrected. `RepairFromJournal` now verifies the exact native identity (exact-version readback, marker binding, retention) before claiming readiness and returns `repaired` vs `reconstructed-evidence-unrestorable` (plus a retryable error when the evidence state is unclassifiable). Unrestorable reconstruction records a durable incident; dependent effects refuse at the service's effect-boundary gate; delivered effects are never re-dispatched. F8 is now two paired worlds (F8a unrestorable refuses; F8b restorable recovers). RED at the reviewed head: `TestPP09R2RecoveryReadinessAfterUnrestorableRepair`. |
+| No independent pre-staging intent: reserve → stage → commit → journal ordering | §3 (CRITICAL) | Confirmed architectural gap (missing mechanism) | Implemented. Every native staging write is preceded by an independently durable, readback-verified write-ahead INTENT record binding operation/request identity, both reserved identity axes, the exact intended coordinate, expected head, epoch, payload digest, bytes, planned references and the bounded possible physical writes (2). Zero native staging while the barrier is unavailable or unverified; the barrier is idempotent by stable operation identity; recovery re-establishes pending obligations from intents across ordinary-domain rollback (reservation row, turn seed and pending capacity accounting). RED at the reviewed head: `TestPP09R2ZeroNativeStagingWithoutIntentBarrier`. |
+| Receiver accepted grants on epoch + dedup only; effect-log append errors ignored | §4 (CRITICAL) | Confirmed behavioral defect | Corrected. The receiver verifies the exact operation-bound authorized commitment (verified journal records: chain + authority signature + op/seq/digest binding), reconstructs its epoch fence conservatively from the authority across restart, returns errors on effect-log append failures (no acknowledgment without durable recording), and treats unreadable/corrupt effect-log observations as uncertain (never "no effect"). RED at the reviewed head: `TestPP09R2ReceiverVerifiesAuthorizedCommitment`. |
+| Reconciler derived completeness from current ledger rows and native observations only | §5 (CRITICAL) | Confirmed architectural gap | Implemented. Decision-scoped integrity now consults the independent continuity authority: verified chain and authority signatures; journal-proven expected membership must exist in the ledger (missing membership refuses); governing-state continuity (ledger epoch vs the authority's governing records); plan rows are validated (recorded authority + legitimate state — an executed plan does not authorize re-execution); expected exact versions are classified verified-absent only through the exact-read observation, never from a listing omission; relevant terminal/head completeness (sequence coverage + independently recorded terminal transitions); pending/ambiguous obligations are accounted. RED at the reviewed head: `TestPP09R2IntegrityConsultsIndependentExpectedMembership`. E1/E2/E6 paired-world fixtures corrected (same operation and identities, only the exclusion proof varies); E3's four named conditions exercised in-test. |
+| ScrubOnce marked incomplete generations complete and advanced the watermark; quarantine was memory-only | §6 (HIGH) | Confirmed behavioral defect | Corrected. Generations distinguish attempted vs independently complete (scope independently established from ledger turns UNION journal-proven scopes; every scope reconciled complete; invalid/omitted/unresolved scopes accounted). The complete-coverage watermark advances only for independently complete generations. Quarantine and incident state reconstruct from the journal on monitor restart; clearance requires verified repair (the scope verified in a complete generation after the incident) plus an authorized operator and durable reason; dependent effects observe containment through the real service and receiver. RED at the reviewed head: `TestPP09R2ScrubWatermarkRequiresCompleteCoverage`, `TestPP09R2MonitorRestartPreservesQuarantine`. |
+| Same-host, same-account directory separation did not demonstrate independently administered continuity authority | §7 | Missing proof (disclosed limitation at round 1) | Demonstrated within the approved bounded scope: the journal authority holds an isolated synthetic credential (dedicated ed25519 keypair generated at authority setup, stored only in the authority's separately controlled storage, distinct from the evidence signer and every native credential); every record is authority-signed and every read verifies chain + signature, so a write or modification by a holder of the other domains' credentials is detected (forged records fail verification and dependent operations refuse). Restoration-domain separation (journal byte-identical across ledger and native restores) remains demonstrated. The same-host/same-OS-account common-mode compromise remains an EXPLICITLY ASSUMED limitation — independence is NOT silently redefined. |
+
+### Round-2 validation evidence (private round-2 evidence root)
+
+- RED at the unchanged reviewed head `61292ce` (six executable reproductions, each failing at its
+  intended assertion): `red/red-run-1/prototype.log`.
+- GREEN at the corrected head: the focused round-2 regressions (12/12), the FULL corrected
+  prototype matrix — 61/61 PASS (the original 48-case matrix with the corrected expectations plus
+  the round-2 supplementary cases; runner exit 0; clean teardown receipts), ordinary repository
+  checks (gofmt whole-repo clean, plain vet and vet under every build tag in the tree, pinned
+  staticcheck v0.6.1 clean, full untagged suite against disposable pinned PostgreSQL, tagged
+  drill compile, `pp09feas` tagged lane, 115 contract fixtures), and the pinned-toolchain tagged
+  lane (below).
+- Round-2 aggregate measurements (corrected head, `evidence/round2/measurements.json`):
+  265 admit attempts; 241 write-ahead intent barriers; 511 journal appends; 232 receiver effects;
+  258 integrity checks (248 allowed, 10 refusals); 14 scrub generations of which 9 independently
+  complete; 7 durable incidents; 2 forward repairs; 1 pending obligation re-established from an
+  intent across rollback; observed latencies (loopback diagnostics, not production claims):
+  full-admission p50 56.5 ms (max 1,317 ms first-call outlier), journal append+fsync p50 1.9 ms,
+  ledger commit p50 2.3 ms, exact readback p50 3.4 ms, scrub p50 48.7 ms, incident durability
+  p50 45 ms, notification p50 1.2 ms, stalled-scrub detection 59.9 s (budget-bound). The
+  round-over-round latency increases (admission p50 25.3→56.5 ms; recovery p50 5.8→24.8 ms) are
+  the corrected mechanisms' costs: one extra verified journal append+readback per admission
+  (intent barrier) and the closure-scoped integrity verification at the dispatch boundary.
+- Every round-2 runner attempt (green or failed) is preserved under a never-reused output
+  directory in the round-2 evidence root (append-only).
+
+### Pinned-toolchain tagged validation lane (charter §8)
+
+The hosted ordinary CI does not compile or execute `pp09proto`-tagged code and is NOT represented
+as prototype qualification. `scripts/pp09-prototype/run-pinned.sh` provides a bounded reproducible
+lane that validates the tagged package with the EXACT repository-pinned Go toolchain: the
+go1.24.7 linux-amd64 distribution tarball, hash-verified against the OFFICIAL go.dev checksum
+(`da18191ddb7db8a9339816f3e2b54bdded8047cdc2a5d67059478f8d1595c43f`), extracted per-run, executing
+tagged vet + compile + the tagged test suite against the pinned PostgreSQL image and the pinned
+native binary. The lane's receipts (pins, log, cleanup) are retained in the round-2 evidence root.
+
+### Corrected evidence-custody statement
+
+The round-1 PR body's claim that failed intermediate runs were "preserved append-only" was
+inaccurate: runs 1–6 were deleted during round-1 iteration and are irrecoverable. The
+investigation, the recovered unmodified fragments (session records documenting the runs'
+existence, commands and exit codes), and the disposition for maintainer adjudication are in the
+round-2 evidence root (`CUSTODY-INVESTIGATION.md`). The retained non-green evidence
+(`prototype-run-7`, 43/47) and the final green run (`prototype-run-8`) are unchanged and remain
+covered by the round-1 sealed manifest. Round-2 practice preserves every attempt append-only.
+
+### Round-2 remaining assumptions and limitations (beyond the round-1 lists)
+
+- The dispatch effect-boundary gate verifies the operation's dependency closure (closure-sized
+  native reads) on every dispatch; the measured per-admission cost therefore grows with the
+  turn's committed membership. This is the decision-scoped design (bounded by closure, not
+  namespace) at prototype scale; it is not a throughput claim.
+- The intent record bounds physical writes at 2 (one conditional create plus one lost-ACK
+  resolution retry) as the prototype's bounded possible-write range; production would derive it
+  from the reservation's plan.
+- Governing-state continuity is checked as ledger-epoch == journal-derived governing epoch; a
+  crash between the ledger's ownership transfer and its journal record leaves a conservative
+  refusal (retryable) until the transfer is re-recorded — a disclosed boundary, not exercised as
+  a green path.
+- The trust-domain demonstration (§7) is the bounded administrative/credential separation
+  described above; it does not establish production-grade independent custody.

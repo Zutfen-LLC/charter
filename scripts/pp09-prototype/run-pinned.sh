@@ -103,6 +103,8 @@ export PP09_PROTO=disposable-loopback
 export PP09_PROTO_OUT="$out/proto"
 export PP09_PROTO_PG_URL="postgres://pp09proto:$pgpass@127.0.0.1:$pgport/postgres?sslmode=disable"
 export PP09_PROTO_REPO_HEAD="$(git -C "$root" rev-parse HEAD)"
+# Pinned-toolchain build environment (used by provisioning and the lane).
+export GOCACHE="$out/gocache" GOMODCACHE=/home/zutfen/go/pkg/mod GOTMPDIR="$out/gotmp" GOPATH="$out/gopath" HOME="$out"
 
 # Ports must be unoccupied on the host.
 if (exec 3<>/dev/tcp/127.0.0.1/7481) 2>/dev/null; then echo "port 7481 occupied" >&2; exit 1; fi
@@ -122,8 +124,12 @@ done
 if (( ready == 0 )) && grep -q "ready to use" "$out/native/server.log" 2>/dev/null; then ready=1; fi
 (( ready == 1 )) || { echo 'native instance not ready' >&2; exit 1; }
 
+# Provision the fresh v2 namespace bucket (admin credential; versioning +
+# Object Lock + 1-day default COMPLIANCE retention) with the pinned go.
+(cd "$root" && "$go" run scripts/pp09-prototype/provision.go) > "$out/native/provision.log" 2>&1
+grep -q "bucket ready" "$out/native/provision.log" || { echo 'bucket provisioning failed' >&2; cat "$out/native/provision.log" >&2; exit 1; }
+
 # Bounded pinned-toolchain tagged validation: vet + compile + test.
-export GOCACHE="$out/gocache" GOMODCACHE=/home/zutfen/go/pkg/mod GOTMPDIR="$out/gotmp" GOPATH="$out/gopath" HOME="$out"
 vet_rc=0; compile_rc=0; suite_rc=0
 {
   echo "=== PINNED TOOLCHAIN ==="

@@ -44,3 +44,30 @@ Expected result: 48/48 prototype cases PASS (A1–A9, B1–B6, C1–C5, D1–D6,
 ## Safety boundaries
 
 Synthetic data only: no customer records, no real provider calls, no live client delivery, no production credentials, no v1 data, no production deployment, no Stage A/B qualification. The private output directory contains per-test durable state (journals, effect logs, incident receipts, native server logs) and must stay outside the repository; only sanitized outputs are published under `docs/pp09-prototype/evidence/`.
+
+## Round-2 additions (maintainer NO-GO correction)
+
+- `scripts/pp09-prototype/run-pinned.sh` — the bounded PINNED-TOOLCHAIN tagged validation lane
+  (round-2 charter §8): the ordinary hosted CI does not compile or execute `pp09proto`-tagged
+  code, so this lane validates the tagged package with the EXACT repository-pinned Go toolchain.
+  It hash-verifies the go1.24.7 linux-amd64 distribution tarball against the official go.dev
+  checksum (`da18191ddb7db8a9339816f3e2b54bdded8047cdc2a5d67059478f8d1595c43f`), extracts it
+  per-run, and executes tagged vet + compile + the tagged test suite on the host against the
+  pinned PostgreSQL image and the pinned native binary:
+
+  ```sh
+  bash scripts/pp09-prototype/run-pinned.sh /path/to/weed /path/to/go1.24.7.linux-amd64.tar.gz /absolute/new/private-output-dir
+  ```
+
+  (`PP09_PROTO_TEST_FILTER` narrows the lane the same way as the ordinary runner.)
+
+- Round-2 regressions live in `internal/pp09proto/r2_regression_test.go` (the six RED-proven
+  behavioral corrections) and `internal/pp09proto/r2_mechanisms_test.go` (the new mechanisms:
+  intent barrier, receiver authorization, trust-domain separation, monitoring containment).
+
+- Expected result at the corrected head: the original 48 matrix cases (with the corrected
+  F8/F10/E1/E2/E3/E6/C1/C4 expectations recorded in matrix.md's round-2 section) plus the
+  round-2 supplementary cases all PASS. Evidence custody note: every round-2 runner attempt is
+  preserved append-only under its own never-reused output directory in the round-2 private
+  evidence root; the round-1 runs 1–6 deletion and its investigation are documented in the
+  round-2 report's corrected custody statement.

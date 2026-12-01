@@ -163,3 +163,73 @@ Every negative-control row refused at its intended decision point (classified re
 Findings during execution (all corrected in-tree before the passing run; each correction is a separately reviewable commit on this branch): a runner credential-order defect (provisioning used the records credential), a native readiness race (the mini's filer becomes ready ~3 s after the S3 listener), a missing schema column, per-test namespace isolation, a staged-admission CAS binding defect, a start-barrier deadlock, monitor cleanup blocking on never-started goroutines, and a 30 s context budget too small for the restart-heavy rollback drill. None weakened an acceptance criterion.
 
 **Deviation — failed-evidence retention:** intermediate runs 1–6 were removed during iteration (the runner requires a fresh output directory and the same names were reused); the preserved non-green evidence is prototype-run-7 (43/47 pass, its full log, per-test durable state and cleanup receipts) together with the branch's correction commits, and the final green prototype-run-8 (48/48). The private evidence root's SHA256SUMS-root.txt manifest covers exactly the retained files (verified, 0 failures).
+
+---
+
+## Round-2 correction record (maintainer NO-GO; the frozen expectations above are preserved unchanged)
+
+Round-2 executes the maintainer correction charter against the reviewed head `61292ce`. The frozen
+case tables above are PRESERVED verbatim; this section records, with justification, every change to
+an acceptance expectation or fixture required to correct them, plus the supplementary round-2
+cases. The controlling documents are the merged #45 decision-scoped ADR, decision-scoped acceptance
+matrix and integrity adjudication, which take precedence over the prototype's incorrect assertions.
+Every round-2 case was first proven RED at the unchanged reviewed head where the finding is a
+behavioral defect (six executable RED reproductions, preserved in the round-2 evidence root); the
+corrected head must be GREEN for every case. The supplementary regression criteria were frozen
+BEFORE any correction (round-2 evidence root, REGRESSION-CRITERIA.md).
+
+### Corrections to published acceptance expectations (originals preserved above)
+
+| Case | Original assertion (defect) | Corrected expectation | Justification (charter / ADR) |
+| --- | --- | --- | --- |
+| F8 | After coordinated rollback, repair from the journal is followed by new work proceeding "under the reconciled frontier" — asserted even when the native restore point predates the independently committed member (TestPP09F8CoordinatedRollback asserted a 4th effect). | Two paired worlds with the same protocol and journal proof: F8a — the exact native identity does NOT survive the restore: the repair outcome is `reconstructed-evidence-unrestorable`, a durable incident records the unresolved physical obligation, new same-turn work REFUSES at the effect boundary, the delivered effect is not re-dispatched; F8b — the exact native identity survives (ledger-only restore): the repair outcome is `repaired` (verified identity and authority), new work proceeds under the reconciled frontier. | Charter §2: logical reconstruction is not complete recovery or readiness; equal bytes under a new version ID are not restoration; the ADR's restore/readiness contract ("If the target cannot preserve exact identity and qualified custody, no dependent readiness or effect"). |
+| F10 | "As B5, refusing dependent readiness" — the case's own test asserted only the protected-deletion refusal; it qualified the case by reference to B5. | Exercised in-test: genuine native loss, equal-byte re-upload refusal, unplanned-loss classification, and dependent readiness/effects refusing at the intended decision boundary with the member named; the unrelated scope stays unaffected. | Charter §8: all assertions that qualify a case by reference to another test. |
+| E1/E2/E6 | E1 and E2 used different operations, different turns and different damaged records; the "paired worlds" claim was not established by the fixtures. | One fixed operation (hold on t1/turn-001) and one fixed damaged record B; the worlds differ ONLY in the exclusion proof (B outside the closure vs B joined to the closure by a shared exact reference); E6 additionally proves the fault — not the reference — caused the refusal (fault removed with the reference retained restores the effect). | Charter §5 / acceptance matrix EQ-01 "in each pair use the same otherwise eligible request and fixed identities; alter only the fault or proof facts listed". |
+| E3 | Only the unknown-reference condition was exercised in-test; missing expected membership was a comment referencing F8/H1, the incomplete-head condition was asserted only via a healthy path, and stale authority only via a fabricated receiver grant. | All four named conditions reach and exercise their intended decision boundary in-test: unknown reference (named refusal), missing expected membership (journal-proven member lost from the ledger, refusal naming the member, repair restores the boundary), incomplete head (independently recorded terminal transition not established in current ledger state — refusal; restoring it clears the boundary), stale authority (receiver fence refusal + governing-state continuity refusal naming the mismatch; restoring the epoch clears it). | Charter §5/§8: every named negative condition must reach and exercise its intended decision boundary; healthy-path assertions do not qualify missing refusal proofs. |
+| C1 | Commit-record binding only. | The write-ahead INTENT record is also asserted: operation/request identity binding, both reserved identity axes, exact intended key, expected head, epoch, payload digest, bytes, bounded possible physical writes, and journal order (intent sequence precedes the commit's). | Charter §3 (independently durable intent before native staging, established by the ADR §1 "Reserve before staging"). |
+| C4 | Authority loss refuses new admissions. | Additionally: a receiver REOPENED over the same durable effect log while the authority is unavailable refuses dispatch at the protected boundary (no verifiable authorized commitment). | Charter §4 (conservative restart and recovery behavior; C4 is named for loss of independent authority across reopen/restart). |
+
+### Supplementary round-2 cases (new mechanisms; frozen by the round-2 regression criteria)
+
+| Case | Contract | Round-2 test(s) |
+| --- | --- | --- |
+| R2-1 recovery readiness | Repair distinguishes verified-identity recovery from unrestorable reconstruction; dependent effects refuse while evidence cannot be restored. | TestPP09R2RecoveryReadinessAfterUnrestorableRepair (RED at reviewed head), TestPP09F8CoordinatedRollback (both subtests) |
+| R2-2 intent barrier | Zero native staging while the intent barrier is unavailable or unverified. | TestPP09R2ZeroNativeStagingWithoutIntentBarrier (RED), TestPP09R2IntentBarrierUnverifiedRefusesStaging |
+| R2-3 intent reconciliation | Interruption between intent and native write; idempotent barrier by stable operation identity; pending obligations survive ordinary-domain rollback. | TestPP09R2IntentBarrierIdempotentByStableIdentity, TestPP09R2PendingObligationsSurviveOrdinaryRollback |
+| R2-4 receiver authorization | The exact operation-bound authorized commitment is verified (chain + authority signature + binding); mismatched or absent proofs refuse; no effect from unverified journal state. | TestPP09R2ReceiverVerifiesAuthorizedCommitment (RED), TestPP09R2ReceiverRestartAndCommitmentVerification |
+| R2-5 receiver durable recording | Effect-log append failures return an error with no acknowledgment; uncertain effect-log observations refuse redispatch. | TestPP09R2ReceiverRestartAndCommitmentVerification |
+| R2-6 integrity continuity | Decision-scoped integrity consults the independent expected-membership and governing-state authority; unknown expected membership, stale authority and unverified continuity prevent dependent outcomes. | TestPP09R2IntegrityConsultsIndependentExpectedMembership (RED), TestPP09E3RelevantGapsPreventEffects |
+| R2-7 monitoring completeness | Incomplete coverage never marks a generation complete nor advances the complete-coverage watermark; quarantine survives monitor restart; dependent effects observe containment. | TestPP09R2ScrubWatermarkRequiresCompleteCoverage (RED), TestPP09R2MonitorRestartPreservesQuarantine (RED), TestPP09R2ContainmentObservedByServiceEffects |
+| R2-8 administrative separation | Isolated authority credential in separately controlled storage; non-authority writes detected; restoration-domain separation. | TestPP09R2TrustDomainAdministrativeSeparation |
+
+### Corrected acceptance-matrix mapping (qualification-by-reference audit)
+
+- F6 ("receiver uncertainty, as D4, additionally verifying the obligation survives a second recovery pass") is demonstrated by the pair TestPP09D4UncertainAcceptance + TestPP09D6ObligationsPreserved — both execute their own assertions (D4: uncertain acceptance resolution via the durable log; D6: the obligation survives two recovery passes with capacity preserved). The pair is the case's executable evidence; the mapping is now stated explicitly rather than implied.
+- No other case qualifies by reference alone: F10 and E3's referenced assertions are now exercised in-test (above).
+
+### Round-2 actual dispositions (appended after the round-2 final execution)
+
+Executed at the round-2 corrected head (additive on the reviewed `61292ce`) via the disposable
+runner (`scripts/pp09-prototype/run.sh`) on the pinned topology, from the clean committed tree.
+Full verbose log, per-test journal/receiver/incident/metrics directories, native server logs and
+cleanup receipts: round-2 private evidence root, `final-matrix/final-matrix-run-1/`. Every
+round-2 runner attempt (including failures) is preserved append-only in that root.
+
+| Group | Result |
+| --- | --- |
+| A1–A9 logical membership and uniqueness | 9/9 PASS |
+| B1–B6 native evidence authority | 6/6 PASS |
+| C1–C5 independent effect continuity (+ round-2 C4 reopen assertions) | 5/5 PASS |
+| D1–D6 fenced publication and effect receiver (D1 corrected: stale-epoch debris blocks its own scope's effects; the new owner works an independent scope) | 6/6 PASS |
+| E1–E6 decision-scoped integrity (paired worlds; E3's four conditions in-test) | 6/6 PASS |
+| F1–F10 recovery and continuity (F8 = paired worlds F8a/F8b; F10 exercised in-test) | 10/10 PASS |
+| G1–G7 monitoring and incident handling | 7/7 PASS |
+| H1–H4 residual v1 population limitation | 4/4 PASS |
+| R2-1..R2-8 round-2 supplementary cases (12 test functions) | 12/12 PASS |
+| **Total** | **61/61 PASS** (61 top-level test functions incl. 2 F8 subtests; runner exit 0; wall ~5.5 min; teardown receipts `process_alive=0 listener7481=0 listener7491=0 scratch_absent=yes`; PostgreSQL container and network removed) |
+
+RED evidence at the unchanged reviewed head `61292ce`: the six behavioral corrections each failed
+at their intended assertion (see the round-2 evidence root, `red/red-run-1/prototype.log`):
+recovery readiness after unrestorable repair, zero-native-staging intent barrier, receiver
+commitment verification, integrity consulting independent expected membership, scrub watermark
+under incomplete coverage, and monitor-restart quarantine preservation.

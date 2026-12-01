@@ -1,0 +1,11 @@
+=== final matrix (corrected head) ===
+PASS 61/61, runner exit 0 (full per-test result lines in final-matrix-results.log)
+
+=== RED at the unchanged reviewed head 61292ce ===
+6/6 intended failures (full per-test result lines in red-at-reviewed-head-results.log; private full logs in the round-2 evidence root)
+
+=== pins ===
+weed_sha256=b0e48a0d0bd26d206cc4e96b3edcfebded8086b47d77f619b9a676f4f51abd36
+pg_image=a3c40a6a77a9 (16.16 alpine)
+go_mod_pin=1.24.7
+local_toolchain=golang:1.26-bookworm (pinned-toolchain lane in run-pinned.sh uses the exact 1.24.7 distribution)

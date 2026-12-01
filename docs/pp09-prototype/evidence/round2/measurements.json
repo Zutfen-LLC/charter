@@ -1,0 +1,97 @@
+{
+  "run": "final-matrix-run-1",
+  "suite": "61/61 PASS",
+  "aggregate_counters": {
+    "admit_attempts": 265,
+    "dispatch_containment_refusals": 2,
+    "dispatch_integrity_refusals": 1,
+    "disposals_executed": 2,
+    "historical_population_assessments": 2,
+    "incidents": 7,
+    "incidents_cleared": 1,
+    "incidents_incomplete_expected_set": 5,
+    "incidents_monitoring_scope_unavailable": 1,
+    "incidents_stalled_scrub": 1,
+    "integrity_allows": 248,
+    "integrity_checks": 258,
+    "integrity_quarantine_refusals": 4,
+    "integrity_refusals": 10,
+    "intent_barrier_idempotent_hits": 2,
+    "intent_barriers_written": 241,
+    "journal_appends": 511,
+    "journal_interrupted_appends": 2,
+    "journal_interrupted_at_protocol": 1,
+    "journal_unavailability_events": 4,
+    "ledger_idempotent_reserve_hits": 18,
+    "ledger_restores": 7,
+    "ledger_transactions": 514,
+    "native_lost_ack_resolutions": 1,
+    "native_requests_DELETE": 10,
+    "native_requests_GET": 5178,
+    "native_requests_PUT": 260,
+    "native_requests_admission_scoped": 4942,
+    "native_requests_total": 5448,
+    "receiver_dropped_acks": 2,
+    "receiver_duplicate_refusals": 1,
+    "receiver_effect_log_append_failures": 1,
+    "receiver_effects": 232,
+    "receiver_epoch_advances": 4,
+    "receiver_stale_epoch_refusals": 2,
+    "receiver_uncertain_acceptances": 2,
+    "receiver_unverified_commitment_refusals": 4,
+    "recovery_forward_repairs": 2,
+    "recovery_intents_reestablished": 1,
+    "recovery_missing_expected_membership": 4,
+    "relay_dropped_put_acks": 1,
+    "relay_injected_read_failures": 12,
+    "scrub_generations": 14,
+    "scrub_independently_complete": 9
+  },
+  "latency_summaries": {
+    "admit_full_ms": {
+      "n": 223,
+      "p50_ms": 56.496,
+      "max_ms": 1317.695
+    },
+    "incident_durable_ms": {
+      "n": 7,
+      "p50_ms": 45.4,
+      "max_ms": 48.213
+    },
+    "journal_append_ms": {
+      "n": 511,
+      "p50_ms": 1.914,
+      "max_ms": 443.023
+    },
+    "ledger_commit_ms": {
+      "n": 238,
+      "p50_ms": 2.335,
+      "max_ms": 21.212
+    },
+    "native_readback_ms": {
+      "n": 238,
+      "p50_ms": 3.372,
+      "max_ms": 5.691
+    },
+    "native_stage_ms": {
+      "n": 241,
+      "p50_ms": 6.375,
+      "max_ms": 212.213
+    },
+    "notification_ms": {
+      "n": 7,
+      "p50_ms": 1.173,
+      "max_ms": 1.334
+    },
+    "recovery_duration_ms": {
+      "n": 23,
+      "p50_ms": 24.79,
+      "max_ms": 63.76
+    },
+    "scrub_generation_ms": {
+      "n": 14,
+      "p50_ms": 48.704,
+      "max_ms": 59.943
+    }
+  }
+}
