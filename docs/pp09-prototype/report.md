@@ -314,9 +314,12 @@ corrected), the receiver (no frontier-regression bound — corrected), and `Repa
   top-level test functions PASS (runner exit 0; clean teardown), the pinned-toolchain tagged
   lane, and the ordinary repository checks (below). Every runner attempt (green or failed) is
   preserved append-only under never-reused output directories.
-- Final matrix and measurements: `final-matrix/final-matrix-run-1/` (the authoritative run at the
-  final pushed head; measurements summarized in the final report section of the round-3 evidence
-  root).
+- Final matrix and measurements: `final-matrix/final-matrix-run-1/` in the round-3 private
+  evidence root (the authoritative complete-matrix run, executed at the corrected code head
+  `d928fa9` from the clean committed tree); the sanitized result lines, aggregate measurements
+  and cleanup receipts are published at `docs/pp09-prototype/evidence/round3/`. The final
+  published head additionally carries only this documentation and evidence publication (the
+  tagged prototype code is byte-identical); hosted CI ran green at BOTH heads.
 - The round-1 evidence-loss disclosure is RETAINED unchanged (round-2 CUSTODY-INVESTIGATION.md);
   no attempt was made to reconstruct the irrecoverable round-1 originals.
 

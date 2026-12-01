@@ -100,3 +100,7 @@ Synthetic data only: no customer records, no real provider calls, no live client
 - Evidence custody note: every round-3 runner attempt (green or failed) is preserved
   append-only under never-reused output directories in the round-3 private evidence root; the
   round-1 runs-1-6 loss and its investigation remain disclosed in the round-2 root, unchanged.
+- Sanitized round-3 evidence (RED result lines at the reviewed head, the final-matrix result
+  lines, aggregate measurements and cleanup receipts) is published under
+  `docs/pp09-prototype/evidence/round3/`; full logs and per-test durable state remain in the
+  private round-3 evidence root.
