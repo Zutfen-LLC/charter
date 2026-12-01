@@ -99,6 +99,14 @@ fi
 say "weed_sha256=$WEED_SHA256"
 
 # --- Docker images (historical C09 identities, digest-pinned) -------------
+# The historical C09 pins are classic-store image IDs (config digests). Docker
+# >= 28 defaults to the containerd image store on fresh installs, where those
+# IDs are unaddressable, so the classic store is a documented host
+# prerequisite; refuse closed instead of silently re-identifying the images.
+if docker info --format '{{json .DriverStatus}}' 2>/dev/null | grep -q 'io.containerd.snapshotter.v1'; then
+  die "Docker is using the containerd image store, which cannot address the historical C09 image IDs. Configure the classic image store (/etc/docker/daemon.json: {\"features\":{\"containerd-snapshotter\":false}}), restart Docker, and re-run (see docs/pp06-fresh-host-qualification.md)"
+fi
+say "docker_image_store=classic driver=$(docker info --format '{{.Driver}}')"
 record_image_prestate postgres "$PG_IMAGE_ID"
 record_image_prestate runner "$RUNNER_IMAGE_ID"
 if [[ ${PP06_VERIFY_ONLY:-} != 1 ]]; then
