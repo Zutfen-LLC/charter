@@ -1,0 +1,20 @@
+{"Time":"2026-12-01T20:33:05.093096822Z","Action":"start","Package":"github.com/Zutfen-LLC/charter/internal/example"}
+{"Time":"2026-12-01T20:33:05.095690295Z","Action":"run","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestPlainRequired"}
+{"Time":"2026-12-01T20:33:05.095769631Z","Action":"output","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestPlainRequired","Output":"=== RUN   TestPlainRequired\n"}
+{"Time":"2026-12-01T20:33:05.095788921Z","Action":"run","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestPlainRequired/required"}
+{"Time":"2026-12-01T20:33:05.095796167Z","Action":"output","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestPlainRequired/required","Output":"=== RUN   TestPlainRequired/required\n"}
+{"Time":"2026-12-01T20:33:05.09580714Z","Action":"output","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestPlainRequired/required","Output":"--- PASS: TestPlainRequired/required (0.00s)\n"}
+{"Time":"2026-12-01T20:33:05.09581482Z","Action":"pass","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestPlainRequired/required","Elapsed":0}
+{"Time":"2026-12-01T20:33:05.095824311Z","Action":"output","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestPlainRequired","Output":"--- PASS: TestPlainRequired (0.00s)\n"}
+{"Time":"2026-12-01T20:33:05.095831079Z","Action":"pass","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestPlainRequired","Elapsed":0}
+{"Time":"2026-12-01T20:33:05.0958371Z","Action":"run","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestPunctuationNames"}
+{"Time":"2026-12-01T20:33:05.095842278Z","Action":"output","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestPunctuationNames","Output":"=== RUN   TestPunctuationNames\n"}
+{"Time":"2026-12-01T20:33:05.09585267Z","Action":"run","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestPunctuationNames/retention=locked"}
+{"Time":"2026-12-01T20:33:05.095858371Z","Action":"output","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestPunctuationNames/retention=locked","Output":"=== RUN   TestPunctuationNames/retention=locked\n"}
+{"Time":"2026-12-01T20:33:05.095866558Z","Action":"output","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestPunctuationNames/retention=locked","Output":"--- PASS: TestPunctuationNames/retention=locked (0.00s)\n"}
+{"Time":"2026-12-01T20:33:05.095872874Z","Action":"pass","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestPunctuationNames/retention=locked","Elapsed":0}
+{"Time":"2026-12-01T20:33:05.09588221Z","Action":"output","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestPunctuationNames","Output":"--- PASS: TestPunctuationNames (0.00s)\n"}
+{"Time":"2026-12-01T20:33:05.09589284Z","Action":"pass","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestPunctuationNames","Elapsed":0}
+{"Time":"2026-12-01T20:33:05.09589905Z","Action":"output","Package":"github.com/Zutfen-LLC/charter/internal/example","Output":"PASS\n"}
+{"Time":"2026-12-01T20:33:05.09612096Z","Action":"output","Package":"github.com/Zutfen-LLC/charter/internal/example","Output":"ok  \tgithub.com/Zutfen-LLC/charter/internal/example\t0.003s\n"}
+{"Time":"2026-12-01T20:33:05.096158908Z","Action":"pass","Package":"github.com/Zutfen-LLC/charter/internal/example","Elapsed":0.003}
