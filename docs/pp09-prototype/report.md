@@ -1,5 +1,7 @@
 # PP09 bounded decision-scoped architecture prototype — report
 
+> **Current disposition: `ARCHITECTURE_REVISION_REQUIRED` (maintainer NO-GO).** See the [closeout and architecture reassessment](architecture-reassessment.md). It withdraws the unqualified `PROTOTYPE_FEASIBLE` and supersedes the architecture and complete-custody claims below without changing any observed test result. The historical report is retained verbatim below this notice. Round-3 ordinary-checks run 2 timed out and its partial directory was deleted during recovery; run 3 is the retained completed attempt. No missing original was reconstructed. No architecture acceptance or downstream authorization follows from this PR.
+
 **Status: PROTOTYPE_FEASIBLE (bounded prototype evaluation only).** This report records the measured feasibility findings of the bounded prototype authorized by the merged #45 design record and the maintainer instruction of 2026-11-30, executed at the prototype head on branch `prototype/pp09-decision-scoped` (base `8f8c15981900d2562f1cc88d8d1ea0732e229850`). A feasible prototype does not qualify Stage A/B, approve production implementation, or establish production readiness. No inherited mandatory qualification gate is qualified by this prototype. #32 remains open and blocked for production.
 
 - Frozen acceptance matrix and actual dispositions: [matrix.md](matrix.md). All 48 prototype cases PASS at the executed head; negative-control rows refuse at their intended decision points; no acceptance criterion was weakened to obtain a passing result.
