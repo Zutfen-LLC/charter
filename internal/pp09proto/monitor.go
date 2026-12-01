@@ -21,6 +21,18 @@ import (
 // verification, 5 s incident+quarantine after classification, 10 s
 // notification, 60 s stalled-scrub detection); they are prototype
 // measurements, not production SLOs.
+//
+// Round-2 §6: attempted, completed and independently complete verification
+// generations are SEPARATE. A generation is independently complete only
+// when the expected-set scope was independently established (ledger turns
+// UNION the journal's proven expected scopes) and every in-scope scope
+// reconciled complete; invalid, omitted and unresolved expected scopes are
+// accounted, never silently skipped. The complete-coverage watermark
+// advances ONLY for independently complete generations. Quarantine state is
+// reconstructed from the journal's durable incident records on
+// construction, so a monitor restart preserves containment, and clearance
+// requires verified repair (the scope verified in a complete generation
+// AFTER the incident) plus an authorized operator and durable reason.
 type Monitor struct {
 	rec           *Reconciler
 	journal       *Journal
@@ -30,9 +42,9 @@ type Monitor struct {
 	stallBudget time.Duration
 
 	mu              sync.Mutex
-	generation      int64
+	generation      int64 // attempted generations
+	completeGen     int64 // last independently complete generation
 	lastComplete    time.Time
-	completeGen     int64
 	running         bool
 	stop            chan struct{}
 	done            chan struct{}
@@ -42,12 +54,15 @@ type Monitor struct {
 	stalledReported bool
 	quarantine      map[string]string // scope -> incident ID
 	scopeSource     func(ctx context.Context) ([]string, error)
+	lastVerified    map[string]time.Time // scope -> last verified in an independently complete generation
 
 	notifyMu sync.Mutex
 }
 
-// NewMonitor wires the monitor. ScopeSource defaults to the ledger's turn
-// listing (authoritative expected-set source).
+// NewMonitor wires the monitor and reconstructs independently durable
+// quarantine state from the journal's incident records (a restart must not
+// lose containment). ScopeSource defaults to the ledger's turn listing
+// UNION the journal's proven expected scopes.
 func NewMonitor(rec *Reconciler, j *Journal, notificationsPath string, m *Metrics) *Monitor {
 	mon := &Monitor{
 		rec:           rec,
@@ -56,13 +71,42 @@ func NewMonitor(rec *Reconciler, j *Journal, notificationsPath string, m *Metric
 		metrics:       m,
 		stallBudget:   60 * time.Second,
 		quarantine:    map[string]string{},
+		lastVerified:  map[string]time.Time{},
 		stop:          make(chan struct{}),
 		done:          make(chan struct{}),
 		watchdogStop:  make(chan struct{}),
 		watchdogDone:  make(chan struct{}),
 	}
-	mon.scopeSource = mon.ledgerScope
+	mon.scopeSource = mon.expectedScope
+	mon.reconstructQuarantine()
 	return mon
+}
+
+// reconstructQuarantine rebuilds open quarantines from the journal's
+// incident records: a quarantined receipt opens containment for its scope;
+// a later cleared receipt for the same scope closes it (journal order is
+// the authoritative sequence).
+func (m *Monitor) reconstructQuarantine() {
+	if m.journal == nil {
+		return
+	}
+	records, err := m.journal.Records()
+	if err != nil {
+		// The authority is unavailable: monitoring will fail closed on the
+		// next scrub (scope derivation includes the journal); no silent
+		// reconstruction is attempted.
+		return
+	}
+	for _, rec := range records {
+		if rec.Kind != "incident" || rec.Incident == nil || rec.Incident.Scope == "" {
+			continue
+		}
+		if rec.Incident.Quarantined {
+			m.quarantine[rec.Incident.Scope] = rec.Incident.ID
+		} else {
+			delete(m.quarantine, rec.Incident.Scope)
+		}
+	}
 }
 
 // SetStallBudget configures the stalled-scrub detection budget.
@@ -75,24 +119,59 @@ func (m *Monitor) SetScopeSource(f func(ctx context.Context) ([]string, error)) 
 	m.mu.Unlock()
 }
 
-func (m *Monitor) ledgerScope(ctx context.Context) ([]string, error) {
+// expectedScope derives the in-scope expected scopes from BOTH authorities:
+// the ledger's turns and the independent journal's proven expected
+// membership and terminal records (round-2 §6: omitted journal-proven
+// scopes are accounted, never silently skipped; an unreadable journal
+// means the expected set cannot be established).
+func (m *Monitor) expectedScope(ctx context.Context) ([]string, error) {
+	scopes := map[string]bool{}
 	rows, err := m.rec.ledger.pool.Query(ctx, `SELECT DISTINCT tenant || '/' || turn FROM v2.turns ORDER BY 1`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var scopes []string
 	for rows.Next() {
 		var s string
 		if err := rows.Scan(&s); err != nil {
 			return nil, err
 		}
-		scopes = append(scopes, s)
+		scopes[s] = true
 	}
-	return scopes, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if m.journal == nil {
+		return nil, errors.New("monitoring: continuity authority not wired")
+	}
+	journalScopes, err := m.journal.ExpectedScopes()
+	if err != nil {
+		return nil, fmt.Errorf("monitoring: expected scope unavailable from the independent authority: %w", err)
+	}
+	for _, s := range journalScopes {
+		scopes[s] = true
+	}
+	out := make([]string, 0, len(scopes))
+	for s := range scopes {
+		out = append(out, s)
+	}
+	sortStrings(out)
+	return out, nil
 }
 
-// ScrubResult is one complete scrub generation.
+func sortStrings(s []string) {
+	for i := 1; i < len(s); i++ {
+		for j := i; j > 0 && s[j] < s[j-1]; j-- {
+			s[j], s[j-1] = s[j-1], s[j]
+		}
+	}
+}
+
+// ScrubResult is one scrub generation. Complete reports INDEPENDENT
+// completeness: the expected-set scope was independently established and
+// every in-scope expected scope reconciled complete. An attempted
+// generation that observed incomplete or unverified coverage returns
+// Complete=false and never advances the complete-coverage watermark.
 type ScrubResult struct {
 	Generation int64
 	Started    time.Time
@@ -101,6 +180,13 @@ type ScrubResult struct {
 	Faults     []MemberReport
 	Scopes     []string
 	Complete   bool
+	// AttemptedScopes counts scopes the generation actually attempted.
+	AttemptedScopes int
+	// InvalidScopes, MissingExpectedScopes and UnresolvedScopes account for
+	// scopes that could not be covered (round-2 §6).
+	InvalidScopes         []string
+	MissingExpectedScopes []string
+	UnresolvedScopes      []string
 }
 
 // ScrubOnce performs one complete verification generation across every
@@ -124,17 +210,41 @@ func (m *Monitor) ScrubOnce(ctx context.Context) (*ScrubResult, error) {
 		return result, err
 	}
 	result.Scopes = scopes
+	// Journal-proven scopes omitted by a custom scope source are accounted
+	// as missing expected coverage, never silently skipped; an unreadable
+	// journal means the expected set cannot be established at all.
+	journalScopes, jerr := m.journal.ExpectedScopes()
+	if jerr != nil {
+		m.classifyAndQuarantine(ctx, "deployment", "monitoring_authority_unavailable", nil,
+			fmt.Sprintf("expected scope unavailable from the independent authority: %v", jerr), start)
+		return result, jerr
+	}
+	inScopes := map[string]bool{}
+	for _, s := range scopes {
+		inScopes[s] = true
+	}
+	for _, s := range journalScopes {
+		if !inScopes[s] {
+			result.MissingExpectedScopes = append(result.MissingExpectedScopes, s)
+		}
+	}
+	scopeComplete := map[string]bool{}
 	for _, scope := range scopes {
 		tenant, turn, ok := splitScope(scope)
 		if !ok {
+			// An invalid expected scope is accounted, never skipped.
+			result.InvalidScopes = append(result.InvalidScopes, scope)
 			continue
 		}
+		result.AttemptedScopes++
 		reports, complete, err := m.rec.ReconcileTurn(ctx, tenant, turn)
 		if err != nil {
 			m.classifyAndQuarantine(ctx, scope, "scrub_error", nil,
 				fmt.Sprintf("scrub of %s failed: %v", scope, err), start)
-			return result, err
+			result.UnresolvedScopes = append(result.UnresolvedScopes, scope)
+			continue
 		}
+		scopeComplete[scope] = complete
 		for _, rep := range reports {
 			if rep.State == StatePresent {
 				result.Verified++
@@ -148,13 +258,34 @@ func (m *Monitor) ScrubOnce(ctx context.Context) (*ScrubResult, error) {
 		}
 	}
 	result.Completed = time.Now()
-	result.Complete = true
-	m.mu.Lock()
-	m.lastComplete = result.Completed
-	m.completeGen = gen
-	m.mu.Unlock()
+	// Independently complete: every attempted scope complete, no invalid,
+	// missing or unresolved scopes, and every scope the journal proves was
+	// covered.
+	result.Complete = result.AttemptedScopes == len(result.Scopes) &&
+		len(result.InvalidScopes) == 0 && len(result.MissingExpectedScopes) == 0 &&
+		len(result.UnresolvedScopes) == 0
+	if result.Complete {
+		for _, complete := range scopeComplete {
+			if !complete {
+				result.Complete = false
+				break
+			}
+		}
+	}
 	m.metrics.observe("scrub_generation_ms", result.Completed.Sub(start))
 	m.metrics.add("scrub_generations", 1)
+	// The complete-coverage watermark advances ONLY for independently
+	// complete generations (round-2 §6).
+	if result.Complete {
+		m.mu.Lock()
+		m.lastComplete = result.Completed
+		m.completeGen = gen
+		for scope := range scopeComplete {
+			m.lastVerified[scope] = result.Completed
+		}
+		m.mu.Unlock()
+		m.metrics.add("scrub_independently_complete", 1)
+	}
 	return result, nil
 }
 
@@ -229,7 +360,8 @@ func (m *Monitor) StopWatchdog() {
 }
 
 // watchdog independently detects stalled or truncated scrubs: no complete
-// coverage within the stall budget of the last complete coverage.
+// coverage within the stall budget of the last INDEPENDENTLY COMPLETE
+// coverage.
 func (m *Monitor) watchdog() {
 	const poll = 250 * time.Millisecond
 	tick := time.NewTicker(poll)
@@ -363,9 +495,10 @@ func (m *Monitor) Quarantined(scope string) bool {
 	return false
 }
 
-// Clear authorizes incident clearance: only after verified repair, with an
-// operator identity and durable reason. Timeout, new signature or one
-// healthy read never clears.
+// Clear authorizes incident clearance: only after VERIFIED REPAIR (the
+// scope verified in an independently complete generation AFTER the
+// incident's first detection), with an operator identity and durable
+// reason. Timeout, new signature or one healthy read never clears.
 func (m *Monitor) Clear(ctx context.Context, scope, operator, reason string) error {
 	if operator == "" || reason == "" {
 		return errors.New("clearance requires an authorized operator and a durable reason")
@@ -373,10 +506,21 @@ func (m *Monitor) Clear(ctx context.Context, scope, operator, reason string) err
 	m.mu.Lock()
 	id, ok := m.quarantine[scope]
 	delete(m.quarantine, scope)
+	verified := m.lastVerified[scope]
 	m.stalledReported = false
 	m.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("no incident quarantining scope %s", scope)
+	}
+	// Verified repair: the scope must have been verified complete in an
+	// independently complete generation after the incident was detected.
+	if incident, detected := m.incidentDetected(ctx, id); detected {
+		if verified.IsZero() || !verified.After(incident.FirstDetected) {
+			m.mu.Lock()
+			m.quarantine[scope] = id
+			m.mu.Unlock()
+			return fmt.Errorf("clearance refused for %s: verified repair not established (last verified %v, incident detected %v)", scope, verified, incident.FirstDetected)
+		}
 	}
 	receipt := &IncidentReceipt{
 		ID:            id,
@@ -391,6 +535,24 @@ func (m *Monitor) Clear(ctx context.Context, scope, operator, reason string) err
 	}
 	m.metrics.add("incidents_cleared", 1)
 	return nil
+}
+
+// incidentDetected loads the durable receipt for an incident ID from the
+// journal (the authority for incident custody).
+func (m *Monitor) incidentDetected(ctx context.Context, id string) (IncidentReceipt, bool) {
+	if m.journal == nil {
+		return IncidentReceipt{}, false
+	}
+	records, err := m.journal.Records()
+	if err != nil {
+		return IncidentReceipt{}, false
+	}
+	for _, rec := range records {
+		if rec.Kind == "incident" && rec.Incident != nil && rec.Incident.ID == id {
+			return *rec.Incident, true
+		}
+	}
+	return IncidentReceipt{}, false
 }
 
 // Notifications returns the recorded operator notifications.

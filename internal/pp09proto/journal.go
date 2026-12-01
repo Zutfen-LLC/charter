@@ -4,6 +4,8 @@ package pp09proto
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -24,12 +26,27 @@ import (
 // change, recoverable transition data, governing-state digest) and its
 // verified readback gates every effect.
 //
-// Administrative isolation is prototype-level (separate directory and reset
-// control, same host account); it is not represented as production-grade
-// independent custody.
+// Round-2 administrative separation (charter §7): the authority holds an
+// ISOLATED synthetic credential — a dedicated ed25519 keypair generated at
+// authority setup and stored only in the authority's own separately
+// controlled storage directory (never in the ledger database, the native
+// namespace or the receiver directory, and never shared with the runtime,
+// records or admin native credentials). Every record is signed with the
+// authority key over its sequence and chain digest; verification fails on
+// any write or modification by a holder of the other domains' credentials.
+// The key lives on the same host and OS account as the other prototype
+// domains, so a common-mode administrator compromise remains an explicitly
+// ASSUMED limitation (documented, not silently redefined as independence).
+//
+// Round-2 write-ahead intents (charter §3): an "intent" record is the
+// independently durable write-ahead intent appended and verified BEFORE any
+// native staging write; "terminal" records bind independently observed
+// terminal head transitions.
 type Journal struct {
 	dir    string
 	path   string
+	priv   ed25519.PrivateKey
+	pub    ed25519.PublicKey
 	mu     sync.Mutex
 	f      *os.File
 	broken bool // set when an append fails mid-write (injected durability fault)
@@ -40,7 +57,7 @@ type Journal struct {
 // JournalRecord is one durable continuity record.
 type JournalRecord struct {
 	Seq   int64  `json:"seq"`
-	Kind  string `json:"kind"` // "commit" | "epoch" | "incident"
+	Kind  string `json:"kind"` // "commit" | "intent" | "epoch" | "incident" | "terminal"
 	OpID  string `json:"op_id,omitempty"`
 	Epoch int64  `json:"epoch"`
 
@@ -53,12 +70,22 @@ type JournalRecord struct {
 	// Recoverable transition data (full logical commitment, not a digest).
 	Transition *TransitionData `json:"transition,omitempty"`
 
+	// Write-ahead intent (independently durable before native staging).
+	Intent *IntentData `json:"intent,omitempty"`
+
+	// Terminal head transitions (independently observed).
+	Terminal *TerminalData `json:"terminal,omitempty"`
+
 	// Epoch transfers.
 	NewEpoch int64  `json:"new_epoch,omitempty"`
 	NewOwner string `json:"new_owner,omitempty"`
 
 	// Incident receipts.
 	Incident *IncidentReceipt `json:"incident,omitempty"`
+
+	// Authority authentication: ed25519 over seq||chain with the
+	// authority's isolated key (round-2 §7).
+	AuthoritySig string `json:"authority_sig,omitempty"`
 
 	Chain string    `json:"chain"`
 	Time  time.Time `json:"time"`
@@ -81,6 +108,40 @@ type TransitionData struct {
 	Bytes         int64        `json:"bytes"`
 	Refs          []PlannedRef `json:"refs"`
 	Fixture       bool         `json:"fixture"`
+}
+
+// IntentData is the independently durable write-ahead intent recorded
+// BEFORE native staging (ADR §1: "the exact intent and bounded possible
+// write range must also be independently recoverable so a joint rollback
+// cannot erase a physical obligation").
+type IntentData struct {
+	Tenant        string `json:"tenant"`
+	Turn          string `json:"turn"`
+	Slot          string `json:"slot"`
+	OpID          string `json:"op_id"`
+	RequestID     string `json:"request_id"`
+	RequestDigest string `json:"request_digest"`
+	SubjectDigest string `json:"subject_digest"`
+	// Key is the exact intended native coordinate.
+	Key string `json:"key"`
+	// Both identity reservations: the admission coordinate above plus the
+	// request identity (request ID + digest binding).
+	ExpectedHead  int64        `json:"expected_head"`
+	Epoch         int64        `json:"epoch"`
+	PayloadDigest string       `json:"payload_digest"`
+	Bytes         int64        `json:"bytes"`
+	Refs          []PlannedRef `json:"refs"`
+	// MaxPhysicalWrites bounds the possible physical writes at the exact
+	// coordinate (one conditional create plus at most one lost-ACK
+	// resolution retry).
+	MaxPhysicalWrites int64 `json:"max_physical_writes"`
+}
+
+// TerminalData binds an independently observed terminal head transition.
+type TerminalData struct {
+	Tenant string `json:"tenant"`
+	Turn   string `json:"turn"`
+	Head   int64  `json:"head"`
 }
 
 // PlannedRef is one expected reference binding.
@@ -106,7 +167,8 @@ type IncidentReceipt struct {
 	ClearedReason string    `json:"cleared_reason,omitempty"`
 }
 
-// NewJournal opens (creating if needed) the journal at dir.
+// NewJournal opens (creating if needed) the journal at dir, generating the
+// authority's isolated synthetic credential if absent.
 func NewJournal(dir string, m *Metrics) (*Journal, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
@@ -117,7 +179,45 @@ func NewJournal(dir string, m *Metrics) (*Journal, error) {
 		return nil, err
 	}
 	j := &Journal{dir: dir, path: path, f: f, metrics: m}
+	if err := j.loadAuthorityKey(); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
 	return j, nil
+}
+
+// loadAuthorityKey loads or generates the authority's isolated credential
+// in its own separately controlled storage (the authority directory).
+func (j *Journal) loadAuthorityKey() error {
+	keyPath := filepath.Join(j.dir, "authority.key")
+	if raw, err := os.ReadFile(keyPath); err == nil {
+		seed, err := hex.DecodeString(string(bytes.TrimSpace(raw)))
+		if err != nil || len(seed) != ed25519.SeedSize {
+			return fmt.Errorf("journal: authority credential malformed")
+		}
+		j.priv = ed25519.NewKeyFromSeed(seed)
+		j.pub = j.priv.Public().(ed25519.PublicKey)
+		return nil
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return err
+	}
+	j.priv, j.pub = priv, pub
+	if err := os.WriteFile(keyPath, []byte(hex.EncodeToString(priv.Seed())), 0o600); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(j.dir, "authority.pub"), []byte(hex.EncodeToString(pub)), 0o600)
+}
+
+// AuthorityPubHex exposes the authority's public verification key (for the
+// round-2 trust-domain separation assertions).
+func (j *Journal) AuthorityPubHex() string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return hex.EncodeToString(j.pub)
 }
 
 // Close releases the journal file.
@@ -165,7 +265,9 @@ func (j *Journal) Restore() error {
 	return nil
 }
 
-// Append writes one record durably (fsync) with its chain digest.
+// Append writes one record durably (fsync) with its chain digest and
+// authority signature. Appending onto an unverified chain is refused: no
+// record may extend continuity state that does not itself verify.
 // partialBytes > 0 injects an interrupted write: only the first partialBytes
 // of the record are written before the append fails (the file is left with
 // a truncated final line).
@@ -186,6 +288,7 @@ func (j *Journal) Append(r JournalRecord) (JournalRecord, error) {
 	if r.Chain, err = chainDigest(records, r); err != nil {
 		return r, err
 	}
+	r.AuthoritySig = hex.EncodeToString(ed25519.Sign(j.priv, signedPayload(r)))
 	body, err := json.Marshal(r)
 	if err != nil {
 		return r, err
@@ -210,6 +313,13 @@ func (j *Journal) Append(r JournalRecord) (JournalRecord, error) {
 	j.metrics.add("journal_appends", 1)
 	j.metrics.observe("journal_append_ms", time.Since(start))
 	return r, nil
+}
+
+// signedPayload is the authority-signature input: sequence || chain digest.
+func signedPayload(r JournalRecord) []byte {
+	var seq [8]byte
+	binary.BigEndian.PutUint64(seq[:], uint64(r.Seq))
+	return append(seq[:], []byte(r.Chain)...)
 }
 
 // injectedPartial returns the configured partial-write size for an append
@@ -243,6 +353,7 @@ var (
 	errJournalUnavailable = errors.New("journal: independent authority unavailable")
 	errJournalInterrupted = errors.New("journal: append interrupted before durability")
 	errJournalChain       = errors.New("journal: continuity chain verification failed")
+	errJournalAuthority   = errors.New("journal: authority signature verification failed")
 )
 
 // IsUnavailable reports whether err is the unavailability sentinel.
@@ -251,41 +362,39 @@ func IsUnavailable(err error) bool { return errors.Is(err, errJournalUnavailable
 // IsInterrupted reports whether err is the interrupted-append sentinel.
 func IsInterrupted(err error) bool { return errors.Is(err, errJournalInterrupted) }
 
-// Verify reads the journal back, verifies the digest chain, and returns the
-// verified frontier record (or a chain error naming the truncation/tamper).
-// The empty journal is a valid zero frontier.
+// IsChainFailure reports whether err is a chain-verification failure.
+func IsChainFailure(err error) bool { return errors.Is(err, errJournalChain) }
+
+// IsAuthorityFailure reports whether err is an authority-signature failure.
+func IsAuthorityFailure(err error) bool { return errors.Is(err, errJournalAuthority) }
+
+// Verify reads the journal back, verifies the digest chain AND every
+// authority signature, and returns the verified frontier record (or a
+// chain/authority error naming the truncation/tamper). The empty journal is
+// a valid zero frontier. A parseable record is not a verified commitment
+// until it survives this check.
 func (j *Journal) Verify() (JournalRecord, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	records, err := j.recordsLocked()
-	if err != nil {
-		return JournalRecord{}, err
-	}
-	var prev JournalRecord
-	for i, r := range records {
-		if r.Seq != int64(i+1) {
-			return JournalRecord{}, fmt.Errorf("%w: seq %d at position %d", errJournalChain, r.Seq, i+1)
-		}
-		if i > 0 && r.PriorFrontier != prev.Seq {
-			return JournalRecord{}, fmt.Errorf("%w: frontier gap before seq %d", errJournalChain, r.Seq)
-		}
-		want, err := chainDigest(records[:i], r)
-		if err != nil || want != r.Chain {
-			return JournalRecord{}, fmt.Errorf("%w: digest mismatch at seq %d", errJournalChain, r.Seq)
-		}
-		prev = r
-	}
-	return prev, nil
+	return j.verifyLocked()
 }
 
-// Records returns a copy of all verified records.
+// VerifiedRecords returns all records after full chain and authority
+// verification (the receiver's read-only authority view).
+func (j *Journal) VerifiedRecords() ([]JournalRecord, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.recordsLocked()
+}
+
+// Records returns a copy of all records after verification.
 func (j *Journal) Records() ([]JournalRecord, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	return j.recordsLocked()
 }
 
-// Lookup returns the commit record for opID, if present.
+// Lookup returns the commit record for opID, if present (verified).
 func (j *Journal) Lookup(opID string) (JournalRecord, bool, error) {
 	records, err := j.Records()
 	if err != nil {
@@ -293,6 +402,21 @@ func (j *Journal) Lookup(opID string) (JournalRecord, bool, error) {
 	}
 	for _, r := range records {
 		if r.Kind == "commit" && r.OpID == opID {
+			return r, true, nil
+		}
+	}
+	return JournalRecord{}, false, nil
+}
+
+// LookupIntent returns the write-ahead intent record for opID, if present
+// (verified).
+func (j *Journal) LookupIntent(opID string) (JournalRecord, bool, error) {
+	records, err := j.Records()
+	if err != nil {
+		return JournalRecord{}, false, err
+	}
+	for _, r := range records {
+		if r.Kind == "intent" && r.OpID == opID {
 			return r, true, nil
 		}
 	}
@@ -314,6 +438,79 @@ func (j *Journal) Commits() ([]JournalRecord, error) {
 	return out, nil
 }
 
+// Intents returns all write-ahead intent records in order.
+func (j *Journal) Intents() ([]JournalRecord, error) {
+	records, err := j.Records()
+	if err != nil {
+		return nil, err
+	}
+	var out []JournalRecord
+	for _, r := range records {
+		if r.Kind == "intent" {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+// GoverningEpoch derives the current governing epoch from the journal's
+// governing-state records: the highest recorded epoch transfer, or the
+// initial epoch (1) when no transfer has been journaled.
+func (j *Journal) GoverningEpoch() (int64, error) {
+	records, err := j.Records()
+	if err != nil {
+		return 0, err
+	}
+	epoch := int64(1)
+	for _, r := range records {
+		if r.Kind == "epoch" && r.NewEpoch > epoch {
+			epoch = r.NewEpoch
+		}
+	}
+	return epoch, nil
+}
+
+// ExpectedScopes returns the distinct "tenant/turn" scopes the independent
+// authority proves (committed membership and recorded terminal
+// transitions). Monitoring unions these with the ledger's turn listing so
+// omitted expected scopes are accounted (round-2 §6).
+func (j *Journal) ExpectedScopes() ([]string, error) {
+	records, err := j.Records()
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	for _, r := range records {
+		switch {
+		case r.Kind == "commit" && r.Transition != nil:
+			seen[r.Transition.Tenant+"/"+r.Transition.Turn] = true
+		case r.Kind == "terminal" && r.Terminal != nil:
+			seen[r.Terminal.Tenant+"/"+r.Terminal.Turn] = true
+		case r.Kind == "intent" && r.Intent != nil:
+			seen[r.Intent.Tenant+"/"+r.Intent.Turn] = true
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for s := range seen {
+		out = append(out, s)
+	}
+	return out, nil
+}
+
+func (j *Journal) verifyLocked() (JournalRecord, error) {
+	records, err := j.recordsLocked()
+	if err != nil {
+		return JournalRecord{}, err
+	}
+	if len(records) == 0 {
+		return JournalRecord{}, nil
+	}
+	return records[len(records)-1], nil
+}
+
+// recordsLocked parses AND verifies every record: sequence continuity,
+// prior-frontier linkage, chain digests and authority signatures. Reading
+// is a verified read; a broken or tampered chain fails every consumer.
 func (j *Journal) recordsLocked() ([]JournalRecord, error) {
 	if j.broken {
 		return nil, errJournalUnavailable
@@ -339,9 +536,32 @@ func (j *Journal) recordsLocked() ([]JournalRecord, error) {
 			}
 			return nil, fmt.Errorf("%w: unparseable record at position %d", errJournalChain, i+1)
 		}
+		if err := verifyRecord(records, r, j.pub); err != nil {
+			return nil, err
+		}
 		records = append(records, r)
 	}
 	return records, nil
+}
+
+// verifyRecord checks one record's chain linkage, digest and authority
+// signature against the verified prefix.
+func verifyRecord(prev []JournalRecord, r JournalRecord, pub ed25519.PublicKey) error {
+	if r.Seq != int64(len(prev)+1) {
+		return fmt.Errorf("%w: seq %d at position %d", errJournalChain, r.Seq, len(prev)+1)
+	}
+	if len(prev) > 0 && r.PriorFrontier != prev[len(prev)-1].Seq {
+		return fmt.Errorf("%w: frontier gap before seq %d", errJournalChain, r.Seq)
+	}
+	want, err := chainDigest(prev, r)
+	if err != nil || want != r.Chain {
+		return fmt.Errorf("%w: digest mismatch at seq %d", errJournalChain, r.Seq)
+	}
+	sig, err := hex.DecodeString(r.AuthoritySig)
+	if err != nil || !ed25519.Verify(pub, signedPayload(r), sig) {
+		return fmt.Errorf("%w: at seq %d", errJournalAuthority, r.Seq)
+	}
+	return nil
 }
 
 func chainDigest(prev []JournalRecord, r JournalRecord) (string, error) {
@@ -364,10 +584,12 @@ func chainDigest(prev []JournalRecord, r JournalRecord) (string, error) {
 		HeadAfter  int64            `json:"head_after,omitempty"`
 		Governing  string           `json:"governing_digest,omitempty"`
 		Transition *TransitionData  `json:"transition,omitempty"`
+		Intent     *IntentData      `json:"intent,omitempty"`
+		Terminal   *TerminalData    `json:"terminal,omitempty"`
 		NewEpoch   int64            `json:"new_epoch,omitempty"`
 		NewOwner   string           `json:"new_owner,omitempty"`
 		Incident   *IncidentReceipt `json:"incident,omitempty"`
-	}{r.Kind, r.OpID, r.Epoch, r.LogicalDigest, r.HeadAfter, r.GoverningDigest, r.Transition, r.NewEpoch, r.NewOwner, r.Incident})
+	}{r.Kind, r.OpID, r.Epoch, r.LogicalDigest, r.HeadAfter, r.GoverningDigest, r.Transition, r.Intent, r.Terminal, r.NewEpoch, r.NewOwner, r.Incident})
 	if err != nil {
 		return "", err
 	}

@@ -27,12 +27,25 @@ func TestPP09C1JournalBindingCompleteness(t *testing.T) {
 	if len(commits) != 2 {
 		t.Fatalf("commits %d, want 2", len(commits))
 	}
+	// Round-2 §3: every admission first writes an independently durable
+	// write-ahead INTENT record binding the operation, request identity,
+	// both reserved identity axes, exact intended coordinates, expected
+	// head, epoch, payload digest, bytes, references and the bounded
+	// possible physical writes — BEFORE the native write (its journal
+	// sequence precedes the commit's).
+	intents, err := l.journal.Intents()
+	if err != nil {
+		t.Fatalf("intents: %v", err)
+	}
+	if len(intents) != 2 {
+		t.Fatalf("intents %d, want 2", len(intents))
+	}
 	gov, err := l.ledger.GoverningDigest(mustCtx(t))
 	if err != nil {
 		t.Fatalf("governing digest: %v", err)
 	}
 	for i, rec := range commits {
-		if rec.Seq != int64(i+1) || rec.PriorFrontier != int64(i) {
+		if rec.Seq != int64(2*i+2) || rec.PriorFrontier != int64(2*i+1) {
 			t.Fatalf("frontier chain broken: %+v", rec)
 		}
 		if rec.Epoch != 1 || rec.OpID == "" || rec.LogicalDigest == "" || rec.HeadAfter == 0 {
@@ -50,10 +63,22 @@ func TestPP09C1JournalBindingCompleteness(t *testing.T) {
 		if logical != rec.LogicalDigest {
 			t.Fatalf("logical digest mismatch: %s vs %s", logical, rec.LogicalDigest)
 		}
+		// The intent record binds the same operation identity, exactly.
+		in := intents[i]
+		if in.Seq != int64(2*i+1) || in.OpID != rec.OpID || in.Intent == nil {
+			t.Fatalf("intent record not bound to the commit's operation: %+v vs %+v", in, rec)
+		}
+		if in.Intent.Key != td.Key || in.Intent.RequestID != td.RequestID || in.Intent.PayloadDigest != td.PayloadDigest || in.Intent.Bytes != td.Bytes {
+			t.Fatalf("intent binding incomplete: %+v vs %+v", in.Intent, td)
+		}
+		if in.Intent.MaxPhysicalWrites != 2 || in.Intent.ExpectedHead != td.Sequence-1 || in.Intent.Epoch != rec.Epoch {
+			t.Fatalf("intent bounds incomplete: %+v", in.Intent)
+		}
 	}
-	// Verified readback: the whole chain verifies and reports the frontier.
+	// Verified readback: the whole chain (with authority signatures)
+	// verifies and reports the frontier.
 	frontier, err := l.journal.Verify()
-	if err != nil || frontier.Seq != 2 {
+	if err != nil || frontier.Seq != 4 {
 		t.Fatalf("verify: %v %+v", err, frontier)
 	}
 }
@@ -130,6 +155,23 @@ func TestPP09C4LossOfIndependentAuthority(t *testing.T) {
 	// unavailability state is explicit, never "zero frontier".
 	if _, err := l.journal.Records(); !IsUnavailable(err) {
 		t.Fatalf("journal reads must refuse: %v", err)
+	}
+	// Round-2 §4: conservative REOPEN/RESTART behavior. A receiver
+	// reopened over the same durable effect log while the independent
+	// authority is unavailable refuses dispatch at the protected boundary:
+	// the exact authorized commitment cannot be verified.
+	reopened, err := NewReceiver(l.dir+"/receiver", 1, l.metrics)
+	if err != nil {
+		t.Fatalf("reopen receiver: %v", err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	reopened.SetAuthority(l.journal)
+	probe := Grant{OpID: "op-c4-reopen-probe", Epoch: 1, JournalSeq: 2, CommitDigest: "probe"}
+	if err := reopened.Dispatch(probe); !IsUnverifiedCommitment(err) {
+		t.Fatalf("reopened receiver must refuse without a verifiable authority: %v", err)
+	}
+	if n, _ := l.receiver.EffectCount(); n != 1 {
+		t.Fatalf("effects %d, want 1 (no effect from unverified grants)", n)
 	}
 }
 

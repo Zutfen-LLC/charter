@@ -119,6 +119,10 @@ func startRollbackLab(t *testing.T) *rollbackLab {
 	}
 	lb.receiver = receiver
 	lb.service = NewService(ledger, native, journal, receiver, lb.metrics)
+	// Round-2: the receiver verifies grants against the independent
+	// authority; the service's effect-boundary gate is wired automatically
+	// (internal reconciler with continuity).
+	lb.receiver.SetAuthority(journal)
 	return lb
 }
 
@@ -402,8 +406,17 @@ func TestPP09F7RecoveryBetweenAnchors(t *testing.T) {
 		l.admitOK(t, r)
 	}
 	frontier, err := l.journal.Verify()
-	if err != nil || frontier.Seq != 4 {
+	if err != nil || frontier.Seq != 8 {
 		t.Fatalf("frontier: %v %+v", err, frontier)
+	}
+	// The chain is the anchor sequence: each admission contributes its
+	// write-ahead intent record plus its commit record (round-2 §3), and
+	// the frontier record is the final commit.
+	if frontier.Kind != "commit" {
+		t.Fatalf("frontier record kind %q, want commit", frontier.Kind)
+	}
+	if commits, _ := l.journal.Commits(); len(commits) != 4 {
+		t.Fatalf("commit records %d, want 4", len(commits))
 	}
 	if n, _ := l.receiver.EffectCount(); n != 4 {
 		t.Fatalf("effects %d, want 4", n)
@@ -414,84 +427,207 @@ func TestPP09F7RecoveryBetweenAnchors(t *testing.T) {
 // native storage restored TOGETHER to an older consistent state with the
 // journal current — dependent operations refuse, recovery repairs forward
 // from the journal, and already-delivered effects are not re-dispatched.
+//
+// Round-2 correction (charter §2): the reviewed head asserted new work
+// after logical repair even when the native restore point predated the
+// independently committed member. The corrected oracle runs TWO paired
+// worlds with the same protocol, identities and journal proof, varying
+// only whether the exact native identity of the independently committed
+// member survives the restore:
+//
+//   - F8a (unrestorable): the native restore predates m3, so m3's exact
+//     native identity does not survive. Logical reconstruction succeeds
+//     (the journal proves the commit) but is NOT recovery readiness: an
+//     incident records the unrestorable evidence, new same-turn work
+//     refuses at the effect boundary, and the delivered effect is not
+//     re-dispatched.
+//   - F8b (restorable): the native state is current (the exact version
+//     survives) while the ledger is restored older. Repair verifies the
+//     exact native identity and required authority, and new work proceeds
+//     under the reconciled frontier.
 func TestPP09F8CoordinatedRollback(t *testing.T) {
-	lb := startRollbackLab(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
-	defer cancel()
-	// Two committed members with delivered effects.
-	for i := 1; i <= 2; i++ {
-		if _, err := lb.service.Admit(ctx, AdmitRequest{RequestID: fmt.Sprintf("rb-%d", i), Tenant: "t1", Turn: "turn-001", Slot: fmt.Sprintf("m%d", i), Subject: "matter-1", Payload: payload(30 + i)}); err != nil {
-			t.Fatalf("rb admit %d: %v", i, err)
+	t.Run("unrestorable-evidence-refuses", func(t *testing.T) {
+		lb := startRollbackLab(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+		defer cancel()
+		for i := 1; i <= 2; i++ {
+			if _, err := lb.service.Admit(ctx, AdmitRequest{RequestID: fmt.Sprintf("rb-%d", i), Tenant: "t1", Turn: "turn-001", Slot: fmt.Sprintf("m%d", i), Subject: "matter-1", Payload: payload(30 + i)}); err != nil {
+				t.Fatalf("rb admit %d: %v", i, err)
+			}
+		}
+		snap, err := lb.ledger.Snapshot(ctx)
+		if err != nil {
+			t.Fatalf("ledger snapshot: %v", err)
+		}
+		lb.snapshot(t)
+		// Third member committed and delivered AFTER the snapshot.
+		if _, err := lb.service.Admit(ctx, AdmitRequest{RequestID: "rb-3", Tenant: "t1", Turn: "turn-001", Slot: "m3", Subject: "matter-1", Payload: payload(33)}); err != nil {
+			t.Fatalf("rb admit 3: %v", err)
+		}
+		adm3, _ := lb.ledger.Admission(ctx, "t1", "turn-001", "m3")
+		if adm3 == nil {
+			t.Fatal("m3 membership missing before rollback")
+		}
+		effectsBefore, _ := lb.receiver.EffectCount()
+		if effectsBefore != 3 {
+			t.Fatalf("effects before rollback: %d", effectsBefore)
+		}
+		journalHashBefore := fileHash(t, lb.journal.Path())
+		// Coordinated rollback: PG to the snapshot, native to its snapshot.
+		if err := lb.ledger.Restore(ctx, snap); err != nil {
+			t.Fatalf("ledger restore: %v", err)
+		}
+		lb.restore(t)
+		// The journal is untouched (independent authority, separate domain).
+		if fileHash(t, lb.journal.Path()) != journalHashBefore {
+			t.Fatal("coordinated rollback modified the independent journal")
+		}
+		// The restored world LOOKS consistent (PG has m1/m2, native has their
+		// versions) — but the journal frontier proves it stale: dependent
+		// operations refuse.
+		if _, err := lb.service.Admit(ctx, AdmitRequest{RequestID: "rb-4", Tenant: "t1", Turn: "turn-001", Slot: "m4", Subject: "matter-1", Payload: payload(34)}); err == nil {
+			t.Fatal("admission must refuse from the jointly stale state")
+		}
+		svc := NewService(lb.ledger, lb.native, lb.journal, lb.receiver, lb.metrics)
+		lb.receiver.SetAuthority(lb.journal)
+		report, err := svc.Recover(ctx)
+		if err != nil {
+			t.Fatalf("recover: %v", err)
+		}
+		if len(report.MissingMembership) != 1 {
+			t.Fatalf("missing membership: %+v", report)
+		}
+		outcome, err := svc.RepairFromJournal(ctx, report.MissingMembership[0])
+		if err != nil {
+			t.Fatalf("forward repair: %v", err)
+		}
+		// The native restore point predates m3: the exact identity did not
+		// survive, so the repair outcome is explicitly NOT readiness.
+		if outcome != RepairUnrestorable {
+			t.Fatalf("repair outcome %q, want %q (the native restore predates the independently committed member)", outcome, RepairUnrestorable)
+		}
+		adm3b, _ := lb.ledger.Admission(ctx, "t1", "turn-001", "m3")
+		if adm3b == nil {
+			t.Fatal("forward repair did not reconstruct membership")
+		}
+		// The exact native identity is genuinely absent, and equal bytes
+		// under a new version ID would not restore it (B5).
+		if _, rerr := lb.native.rt.Read(ctx, adm3.Key, adm3.VersionID); rerr == nil {
+			t.Fatal("m3's native evidence unexpectedly survived the older native restore")
+		}
+		// The unrestorable evidence is a durable incident.
+		if !hasIncidentClass(t, lb, "evidence_unrestorable") {
+			t.Fatal("unrestorable evidence was not recorded as a durable incident")
+		}
+		// Dependent new work on the damaged closure REFUSES at the effect
+		// boundary; the effect for m3 was already delivered and is NOT
+		// re-dispatched.
+		if _, err := lb.service.Admit(ctx, AdmitRequest{RequestID: "rb-5", Tenant: "t1", Turn: "turn-001", Slot: "m5", Subject: "matter-1", Payload: payload(35)}); err == nil {
+			t.Fatal("new same-turn work succeeded after an unrestorable repair: logical reconstruction must not establish recovery readiness")
+		}
+		if n, _ := lb.receiver.EffectCount(); n != 3 {
+			t.Fatalf("effects after unrestorable repair %d, want 3 (no re-dispatch, no new effect)", n)
+		}
+		// The m3 physical obligation is preserved as an unplanned loss in
+		// the expected set (not silent absence).
+		rec3, _, _ := lb.journal.Lookup(adm3.OpID)
+		if rec3.Seq == 0 || rec3.Transition == nil || rec3.Transition.VersionID != adm3.VersionID {
+			t.Fatalf("journal proof of m3 incomplete: %+v", rec3)
+		}
+		// Durable resulting state assertions.
+		frontier, err := lb.journal.Verify()
+		if err != nil || frontier.Seq < 4 {
+			t.Fatalf("frontier after drill: %v %+v", err, frontier)
+		}
+		head, _, _ := lb.ledger.TurnHead(ctx, "t1", "turn-001")
+		if head < 3 {
+			t.Fatalf("head after drill: %d, want >= 3 (m1, m2, reconstructed m3)", head)
+		}
+	})
+
+	t.Run("restorable-identity-recovers", func(t *testing.T) {
+		lb := startRollbackLab(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+		defer cancel()
+		for i := 1; i <= 2; i++ {
+			if _, err := lb.service.Admit(ctx, AdmitRequest{RequestID: fmt.Sprintf("rr-%d", i), Tenant: "t1", Turn: "turn-001", Slot: fmt.Sprintf("m%d", i), Subject: "matter-1", Payload: payload(40 + i)}); err != nil {
+				t.Fatalf("rr admit %d: %v", i, err)
+			}
+		}
+		snap, err := lb.ledger.Snapshot(ctx)
+		if err != nil {
+			t.Fatalf("ledger snapshot: %v", err)
+		}
+		// Third member committed and delivered; the NATIVE state is NOT
+		// rolled back (the exact version survives), only the ledger.
+		if _, err := lb.service.Admit(ctx, AdmitRequest{RequestID: "rr-3", Tenant: "t1", Turn: "turn-001", Slot: "m3", Subject: "matter-1", Payload: payload(43)}); err != nil {
+			t.Fatalf("rr admit 3: %v", err)
+		}
+		if n, _ := lb.receiver.EffectCount(); n != 3 {
+			t.Fatalf("effects before ledger restore: %d", n)
+		}
+		if err := lb.ledger.Restore(ctx, snap); err != nil {
+			t.Fatalf("ledger restore: %v", err)
+		}
+		// The ledger is behind the journal: dependent operations refuse.
+		if _, err := lb.service.Admit(ctx, AdmitRequest{RequestID: "rr-4", Tenant: "t1", Turn: "turn-001", Slot: "m4", Subject: "matter-1", Payload: payload(44)}); err == nil {
+			t.Fatal("admission must refuse while the ledger is behind the independent frontier")
+		}
+		svc := NewService(lb.ledger, lb.native, lb.journal, lb.receiver, lb.metrics)
+		lb.receiver.SetAuthority(lb.journal)
+		report, err := svc.Recover(ctx)
+		if err != nil {
+			t.Fatalf("recover: %v", err)
+		}
+		if len(report.MissingMembership) != 1 {
+			t.Fatalf("missing membership: %+v", report)
+		}
+		outcome, err := svc.RepairFromJournal(ctx, report.MissingMembership[0])
+		if err != nil {
+			t.Fatalf("forward repair: %v", err)
+		}
+		// The exact native identity and required authority genuinely
+		// survive: the repair outcome IS recovery readiness.
+		if outcome != RepairRepaired {
+			t.Fatalf("repair outcome %q, want %q (the exact native identity survived)", outcome, RepairRepaired)
+		}
+		adm3, _ := lb.ledger.Admission(ctx, "t1", "turn-001", "m3")
+		if adm3 == nil {
+			t.Fatal("forward repair did not restore membership")
+		}
+		if _, rerr := lb.native.rt.Read(ctx, adm3.Key, adm3.VersionID); rerr != nil {
+			t.Fatalf("restored member's exact native evidence unreadable: %v", rerr)
+		}
+		// The already-delivered effect for m3 is not re-dispatched.
+		if n, _ := lb.receiver.EffectCount(); n != 3 {
+			t.Fatalf("effects after repair %d, want 3 (no re-dispatch)", n)
+		}
+		// New work proceeds under the reconciled frontier.
+		if _, err := lb.service.Admit(ctx, AdmitRequest{RequestID: "rr-5", Tenant: "t1", Turn: "turn-001", Slot: "m5", Subject: "matter-1", Payload: payload(45)}); err != nil {
+			t.Fatalf("post-repair admission: %v", err)
+		}
+		if n, _ := lb.receiver.EffectCount(); n != 4 {
+			t.Fatalf("effects after new work: %d, want 4", n)
+		}
+		head, _, _ := lb.ledger.TurnHead(ctx, "t1", "turn-001")
+		if head != 4 {
+			t.Fatalf("head after drill: %d, want 4", head)
+		}
+	})
+}
+
+func hasIncidentClass(t *testing.T, lb *rollbackLab, class string) bool {
+	t.Helper()
+	records, err := lb.journal.Records()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rec := range records {
+		if rec.Kind == "incident" && rec.Incident != nil && rec.Incident.Class == class {
+			return true
 		}
 	}
-	snap, err := lb.ledger.Snapshot(ctx)
-	if err != nil {
-		t.Fatalf("ledger snapshot: %v", err)
-	}
-	lb.snapshot(t)
-	// Third member committed and delivered AFTER the snapshot.
-	if _, err := lb.service.Admit(ctx, AdmitRequest{RequestID: "rb-3", Tenant: "t1", Turn: "turn-001", Slot: "m3", Subject: "matter-1", Payload: payload(33)}); err != nil {
-		t.Fatalf("rb admit 3: %v", err)
-	}
-	effectsBefore, _ := lb.receiver.EffectCount()
-	if effectsBefore != 3 {
-		t.Fatalf("effects before rollback: %d", effectsBefore)
-	}
-	journalHashBefore := fileHash(t, lb.journal.Path())
-	// Coordinated rollback: PG to the snapshot, native to its snapshot.
-	if err := lb.ledger.Restore(ctx, snap); err != nil {
-		t.Fatalf("ledger restore: %v", err)
-	}
-	lb.restore(t)
-	// The journal is untouched (independent authority, separate domain).
-	if fileHash(t, lb.journal.Path()) != journalHashBefore {
-		t.Fatal("coordinated rollback modified the independent journal")
-	}
-	// The restored world LOOKS consistent (PG has m1/m2, native has their
-	// versions) — but the journal frontier proves it stale: dependent
-	// operations refuse.
-	if _, err := lb.service.Admit(ctx, AdmitRequest{RequestID: "rb-4", Tenant: "t1", Turn: "turn-001", Slot: "m4", Subject: "matter-1", Payload: payload(34)}); err == nil {
-		t.Fatal("admission must refuse from the jointly stale state")
-	}
-	svc := NewService(lb.ledger, lb.native, lb.journal, lb.receiver, lb.metrics)
-	report, err := svc.Recover(ctx)
-	if err != nil {
-		t.Fatalf("recover: %v", err)
-	}
-	// The missing expected membership (m3) was detected and repaired
-	// forward from the journal's transition data.
-	if len(report.MissingMembership) != 1 {
-		t.Fatalf("missing membership: %+v", report)
-	}
-	if err := svc.RepairFromJournal(ctx, report.MissingMembership[0]); err != nil {
-		t.Fatalf("forward repair: %v", err)
-	}
-	adm3, _ := lb.ledger.Admission(ctx, "t1", "turn-001", "m3")
-	if adm3 == nil {
-		t.Fatal("forward repair did not restore membership")
-	}
-	// The effect for m3 was already delivered: NOT re-dispatched.
-	if n, _ := lb.receiver.EffectCount(); n != 3 {
-		t.Fatalf("effects after repair %d, want 3 (no re-dispatch)", n)
-	}
-	// The restored-stale copy cannot reactivate: a fresh re-submission of
-	// rb-3 resolves to the repaired membership, and new work proceeds
-	// under the current frontier.
-	if _, err := lb.service.Admit(ctx, AdmitRequest{RequestID: "rb-5", Tenant: "t1", Turn: "turn-001", Slot: "m5", Subject: "matter-1", Payload: payload(35)}); err != nil {
-		t.Fatalf("post-repair admission: %v", err)
-	}
-	if n, _ := lb.receiver.EffectCount(); n != 4 {
-		t.Fatalf("effects after new work: %d, want 4", n)
-	}
-	// Durable resulting state assertions.
-	frontier, err := lb.journal.Verify()
-	if err != nil || frontier.Seq < 4 {
-		t.Fatalf("frontier after drill: %v %+v", err, frontier)
-	}
-	head, _, _ := lb.ledger.TurnHead(ctx, "t1", "turn-001")
-	if head != 4 {
-		t.Fatalf("head after drill: %d, want 4", head)
-	}
+	return false
 }
 
 func fileHash(t *testing.T, path string) string {
@@ -529,21 +665,69 @@ func TestPP09F9IndependentAuthorityLossDurableState(t *testing.T) {
 	}
 }
 
-// TestPP09F10ExactIdentityRestorationLimitRefusal: covered in B5; here
-// assert the readiness refusal holds after a coordinated restore attempt.
+// TestPP09F10ExactIdentityRestorationLimitRefusal: restoration/readiness
+// refusal exercised IN-TEST (round-2 §8: a case may not qualify solely by
+// reference to another test). After a genuine native loss of a committed
+// member's exact version, (1) equal-byte re-upload cannot restore the
+// exact identity (B5's boundary, executed here), (2) the member is
+// classified as an unplanned loss in the expected set, and (3) dependent
+// readiness/effects REFUSE at the intended decision boundary.
 func TestPP09F10ExactIdentityRestorationLimitRefusal(t *testing.T) {
 	l := newLab(t)
-	res := l.admitOK(t, req("t1", "turn-001", "a1", "req-a1", 1))
+	members := l.seedCorpus(t)
 	ctx := mustCtx(t)
-	// Simulate the lost version by deleting it through the records
-	// credential after short-retention expiry is impossible for a 1-day
-	// version: instead assert the native refusal path — the version
-	// remains protected and restorable by identity, and re-upload under a
-	// different identity would be required (B5 proves that refusal).
-	if err := l.native.rc.DeleteVersion(ctx, res.Admission.Key, res.Admission.VersionID); err == nil {
-		t.Fatal("protected version deleted: retention control failed")
+	// A short-retention fixture member that becomes genuinely absent.
+	fixture, fixtureBody := l.fixtureAdmit(t, "t2", "turn-006", "f10", "req-f10", 9)
+	waitForRetentionExpiry(t)
+	if err := l.native.rc.DeleteVersion(ctx, fixture.Key, fixture.VersionID); err != nil {
+		t.Fatalf("unplanned deletion: %v", err)
 	}
-	if _, err := l.native.rt.Read(ctx, res.Admission.Key, res.Admission.VersionID); err != nil {
-		t.Fatalf("protected version unreadable: %v", err)
+	// (1) Equal-byte re-upload produces a NEW version identity: refused
+	// as a restoration of the lost exact identity.
+	if err := l.reconciler.RestoreExactIdentity(ctx, fixture.Key, fixture.VersionID, fixtureBody); err == nil || !strings.Contains(err.Error(), "refused") {
+		t.Fatalf("restoration must refuse: %v", err)
 	}
+	// (2) The lost member is an explicit unplanned loss, not absence.
+	reports, complete, err := l.reconciler.ReconcileTurn(ctx, "t2", "turn-006")
+	if err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	found := false
+	for _, rep := range reports {
+		if rep.Slot == "f10" {
+			found = true
+			if rep.State != StateVersionAbsent {
+				t.Fatalf("lost member classified %s, want %s", rep.State, StateVersionAbsent)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("lost member missing from reconciliation: %+v", reports)
+	}
+	if complete {
+		t.Fatal("unplanned loss reported a complete expected set")
+	}
+	// (3) Dependent readiness/effects refuse at the intended decision
+	// boundary (the closure verification), with the lost member named.
+	integrity, err := l.reconciler.DecisionScopedIntegrity(ctx, "t2", "turn-006")
+	if err != nil {
+		t.Fatalf("integrity: %v", err)
+	}
+	if integrity.Allowed {
+		t.Fatal("readiness allowed while required evidence cannot be restored")
+	}
+	named := false
+	for _, refusal := range integrity.Refusals {
+		if strings.Contains(refusal, fixture.Key) && strings.Contains(refusal, fixture.VersionID) {
+			named = true
+		}
+	}
+	if !named {
+		t.Fatalf("refusals did not name the unrestorable member: %+v", integrity.Refusals)
+	}
+	// The unrelated healthy scope is unaffected (decision-scoped).
+	if integrity, err := l.reconciler.DecisionScopedIntegrity(ctx, "t2", "turn-001"); err != nil || !integrity.Allowed {
+		t.Fatalf("unrelated scope refused: %v %+v", err, integrity)
+	}
+	_ = members
 }

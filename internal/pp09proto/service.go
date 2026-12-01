@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/Zutfen-LLC/charter/internal/evidence/s3transport"
@@ -25,6 +26,17 @@ type Service struct {
 	Receiver *Receiver
 	Metrics  *Metrics
 
+	// Integrity is the decision-scoped effect-boundary gate (round-2 §2/§5):
+	// every dispatch verifies the operation's dependency closure before the
+	// grant is issued. It defaults to an internal reconciler over the same
+	// authorities with the journal wired as the independent continuity
+	// authority; labs replace it with their monitor-wired reconciler.
+	Integrity *Reconciler
+
+	// ContainmentCheck optionally fences dispatch by incident scope (the
+	// monitoring containment boundary, round-2 §6).
+	ContainmentCheck func(tenant, turn string) bool
+
 	// crashAt names protocol points armed for interruption; when reached,
 	// the protocol returns errCrash immediately, leaving durable state.
 	crashAt map[string]bool
@@ -32,12 +44,14 @@ type Service struct {
 
 // NewService assembles a protocol service over the given authorities.
 func NewService(l *Ledger, n *Native, j *Journal, r *Receiver, m *Metrics) *Service {
-	return &Service{Ledger: l, Native: n, Journal: j, Receiver: r, Metrics: m, crashAt: map[string]bool{}}
+	rec := NewReconciler(l, n, m)
+	rec.SetContinuity(j)
+	return &Service{Ledger: l, Native: n, Journal: j, Receiver: r, Metrics: m, Integrity: rec, crashAt: map[string]bool{}}
 }
 
 // ArmCrash arms interruption at a protocol point ("after_reserve",
-// "after_stage", "after_readback", "after_commit", "after_journal",
-// "after_grant", "before_journal").
+// "after_intent", "after_stage", "after_readback", "after_commit",
+// "after_journal", "after_grant", "before_journal").
 func (s *Service) ArmCrash(point string) { s.crashAt[point] = true }
 
 // DisarmCrash clears an armed point.
@@ -272,10 +286,19 @@ func (s *Service) reserve(ctx context.Context, req AdmitRequest) (*ReservationRo
 
 // stage writes the signed marker through the production transport's
 // conditional create (bucket-default retention for protocol admissions).
+// Round-2 §3: an independently durable write-ahead INTENT (verified by
+// readback) must exist BEFORE the native write; zero native staging occurs
+// while the intent barrier is unavailable or unverified.
 func (s *Service) stage(ctx context.Context, res *ReservationRow, req AdmitRequest) (*stagedAdmission, error) {
 	key := Key(s.Ledger.Deployment(), res.Tenant, res.Turn, res.Slot)
 	head, _, err := s.Ledger.TurnHead(ctx, res.Tenant, res.Turn)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.writeIntent(ctx, res, key, head); err != nil {
+		return nil, err
+	}
+	if err := s.crash("after_intent"); err != nil {
 		return nil, err
 	}
 	pred := digestHex([]byte(fmt.Sprintf("%s:%s:%s:%d", res.Tenant, res.Turn, "head", head)))
@@ -303,6 +326,61 @@ func (s *Service) stage(ctx context.Context, res *ReservationRow, req AdmitReque
 		return nil, fmt.Errorf("pp09proto: staging refused: %w", err)
 	}
 	return s.stagedFrom(ctx, res, req, key, body, m, versionID)
+}
+
+// writeIntent establishes the independently durable write-ahead intent
+// barrier: the exact intent (operation and request binding, both reserved
+// identity axes, exact intended coordinates, expected head, epoch, payload
+// digest, byte size, planned references and the bounded possible physical
+// writes) is appended to the journal and verified by readback BEFORE any
+// native staging write. The barrier is idempotent by stable operation
+// identity; a binding mismatch for the same identity refuses.
+func (s *Service) writeIntent(ctx context.Context, res *ReservationRow, key string, head int64) error {
+	if rec, ok, err := s.Journal.LookupIntent(res.OpID); err != nil {
+		return fmt.Errorf("pp09proto: intent barrier unverified, staging refused: %w", err)
+	} else if ok {
+		if intentMatches(rec.Intent, res, key) {
+			s.Metrics.add("intent_barrier_idempotent_hits", 1)
+			return nil
+		}
+		return errors.New("pp09proto: intent binding mismatch for stable operation identity; refusing")
+	}
+	intent := &IntentData{
+		Tenant: res.Tenant, Turn: res.Turn, Slot: res.Slot, OpID: res.OpID,
+		RequestID: res.RequestID, RequestDigest: res.RequestDigest, SubjectDigest: res.SubjectDigest,
+		Key: key, ExpectedHead: head, Epoch: res.Epoch,
+		PayloadDigest: res.PayloadDigest, Bytes: res.Bytes, Refs: res.Refs,
+		MaxPhysicalWrites: 2, // one conditional create + at most one lost-ACK retry
+	}
+	rec, err := s.Journal.Append(JournalRecord{Kind: "intent", OpID: res.OpID, Epoch: res.Epoch, Intent: intent})
+	if err != nil {
+		if IsInterrupted(err) {
+			s.Metrics.add("journal_interrupted_at_protocol", 1)
+			return err
+		}
+		return fmt.Errorf("pp09proto: intent barrier unavailable, staging refused: %w", err)
+	}
+	s.Metrics.add("intent_barriers_written", 1)
+	// Verified independent acknowledgment BEFORE native staging.
+	frontier, err := s.Journal.Verify()
+	if err != nil {
+		return fmt.Errorf("pp09proto: intent barrier unverified, staging refused: %w", err)
+	}
+	if frontier.Seq != rec.Seq || frontier.Kind != "intent" || frontier.OpID != rec.OpID {
+		return errors.New("pp09proto: intent barrier readback did not confirm the intent record")
+	}
+	return nil
+}
+
+// intentMatches verifies that a durable intent record binds exactly the
+// reservation's stable identity and coordinates.
+func intentMatches(in *IntentData, res *ReservationRow, key string) bool {
+	if in == nil {
+		return false
+	}
+	return in.Tenant == res.Tenant && in.Turn == res.Turn && in.Slot == res.Slot &&
+		in.OpID == res.OpID && in.RequestID == res.RequestID && in.RequestDigest == res.RequestDigest &&
+		in.Key == key && in.PayloadDigest == res.PayloadDigest && in.Bytes == res.Bytes
 }
 
 // resolveLostACK reconciles an ambiguous conditional create through the
@@ -527,11 +605,28 @@ func (s *Service) journalFromLedger(ctx context.Context, res *ReservationRow) (J
 // dispatch grants and consumes the fenced effect exactly once. The grant
 // carries the CURRENT owner/publication epoch (verified by both the ledger
 // and the receiver fence), while the journal record binds the epoch at
-// commit time.
+// commit time. Round-2 §2/§5/§6: the effect boundary verifies the
+// operation's dependency closure (decision-scoped integrity) and observes
+// applicable incident containment BEFORE the grant is issued — dependent
+// effects refuse while required evidence cannot be established.
 func (s *Service) dispatch(ctx context.Context, res *ReservationRow, rec JournalRecord) (string, error) {
 	epoch, _, err := s.Ledger.CurrentEpoch(ctx)
 	if err != nil {
 		return "", err
+	}
+	if s.ContainmentCheck != nil && s.ContainmentCheck(res.Tenant, res.Turn) {
+		s.Metrics.add("dispatch_containment_refusals", 1)
+		return "", fmt.Errorf("pp09proto: dispatch refused: scope %s/%s is under incident containment", res.Tenant, res.Turn)
+	}
+	if s.Integrity != nil {
+		integrity, ierr := s.Integrity.DecisionScopedIntegrity(ctx, res.Tenant, res.Turn)
+		if ierr != nil {
+			return "", ierr
+		}
+		if !integrity.Allowed {
+			s.Metrics.add("dispatch_integrity_refusals", 1)
+			return "", fmt.Errorf("pp09proto: dispatch refused at the effect boundary: %s", strings.Join(integrity.Refusals, "; "))
+		}
 	}
 	grant := Grant{OpID: res.OpID, Epoch: epoch, JournalSeq: rec.Seq, CommitDigest: rec.LogicalDigest}
 	if err := s.Ledger.UpsertObligation(ctx, res.OpID, rec.Seq, rec.LogicalDigest, obPending); err != nil {
@@ -658,6 +753,40 @@ func (s *Service) Recover(ctx context.Context) (*RecoveryReport, error) {
 			s.Metrics.add("recovery_missing_expected_membership", 1)
 		}
 	}
+	// Round-2 §3: reconcile write-ahead intents BEFORE enumerating open
+	// reservations. An intent with no commit record whose ledger reservation
+	// was lost (ordinary-domain rollback) re-establishes the pending
+	// obligation conservatively — pending resource obligations survive the
+	// rollback; complete intent coverage is never inferred from native
+	// listings.
+	intents, err := s.Journal.Intents()
+	if err != nil {
+		return report, err
+	}
+	for _, irec := range intents {
+		in := irec.Intent
+		if in == nil {
+			continue
+		}
+		if _, committed, _ := s.Journal.Lookup(in.OpID); committed {
+			continue // the operation completed; missing-membership handles it
+		}
+		if res, _ := s.Ledger.ReservationByOpID(ctx, in.OpID); res != nil {
+			continue // the ledger still holds the pending obligation
+		}
+		row := ReservationRow{
+			OpID: in.OpID, RequestID: in.RequestID, RequestDigest: in.RequestDigest,
+			Tenant: in.Tenant, Turn: in.Turn, Slot: in.Slot, SubjectDigest: in.SubjectDigest,
+			ExpectedHead: in.ExpectedHead, Epoch: in.Epoch, Status: resPending,
+			PayloadDigest: in.PayloadDigest, Bytes: in.Bytes, Refs: in.Refs,
+		}
+		if err := s.Ledger.RestoreReservation(ctx, row); err != nil {
+			report.Errors = append(report.Errors, err.Error())
+			continue
+		}
+		report.ReestablishedFromIntent = append(report.ReestablishedFromIntent, in.OpID)
+		s.Metrics.add("recovery_intents_reestablished", 1)
+	}
 	// Continue interrupted reservations by stable identity.
 	open, err := s.Ledger.OpenReservations(ctx)
 	if err != nil {
@@ -754,26 +883,47 @@ func (s *Service) dispatchRecovered(ctx context.Context, res *ReservationRow, re
 // RepairFromJournal repairs missing expected membership forward from the
 // journal's recoverable transition data (coordinated-rollback recovery).
 // It never synthesizes membership that the journal does not prove.
-func (s *Service) RepairFromJournal(ctx context.Context, opID string) error {
+//
+// Round-2 §2: logical reconstruction is NOT equivalent to complete recovery
+// or readiness. The repair verifies the exact native identity and evidence
+// of the journaled member before declaring readiness:
+//
+//   - RepairRepaired: membership reconstructed AND the exact native version
+//     verified present (identity, marker binding, retention) — recovery
+//     readiness is established for the member.
+//   - RepairUnrestorable: membership reconstructed (the journal proves the
+//     logical commit) but the exact native identity did not survive. The
+//     member is an unplanned physical loss: a durable incident is recorded,
+//     and dependent effects for the closure refuse until the evidence is
+//     restored or legitimately plan-backed. Equal bytes under a new version
+//     ID would not restore the exact identity (B5).
+//   - error (retryable): the native evidence state cannot even be
+//     classified (unknown read), so no reconstruction occurs yet.
+func (s *Service) RepairFromJournal(ctx context.Context, opID string) (string, error) {
 	rec, ok, err := s.Journal.Lookup(opID)
 	if err != nil || !ok {
-		return errors.New("pp09proto: no journal proof for repair")
+		return "", errors.New("pp09proto: no journal proof for repair")
 	}
 	td := rec.Transition
 	adm, err := s.Ledger.Admission(ctx, td.Tenant, td.Turn, td.Slot)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if adm != nil {
-		return nil
+		return RepairAlreadyPresent, nil
 	}
 	head, _, err := s.Ledger.TurnHead(ctx, td.Tenant, td.Turn)
 	if err != nil {
-		return err
+		return "", err
 	}
 	epoch, _, err := s.Ledger.CurrentEpoch(ctx)
 	if err != nil {
-		return err
+		return "", err
+	}
+	// Exact native evidence verification before any readiness claim.
+	evidence, evErr := s.verifyTransitionEvidence(ctx, td)
+	if evErr != nil {
+		return "", fmt.Errorf("pp09proto: repair refused, native evidence state unknown: %w", evErr)
 	}
 	row := AdmissionRow{
 		Tenant: td.Tenant, Turn: td.Turn, Slot: td.Slot, OpID: td.OpID,
@@ -787,22 +937,130 @@ func (s *Service) RepairFromJournal(ctx context.Context, opID string) error {
 		refs = append(refs, RefRow{Tenant: td.Tenant, Turn: td.Turn, Slot: td.Slot, Key: r.Key, VersionID: r.VersionID})
 	}
 	if err := s.Ledger.CommitAdmission(ctx, row, refs); err != nil {
-		return fmt.Errorf("pp09proto: forward repair failed: %w", err)
+		return "", fmt.Errorf("pp09proto: forward repair failed: %w", err)
 	}
-	s.Metrics.add("recovery_forward_repairs", 1)
+	switch evidence {
+	case evidenceVerified:
+		s.Metrics.add("recovery_forward_repairs", 1)
+		return RepairRepaired, nil
+	default:
+		// Logical reconstruction with unrestorable evidence: preserve and
+		// report the unresolved physical obligation as a durable incident.
+		s.Metrics.add("recovery_unrestorable_repairs", 1)
+		class := "evidence_unrestorable"
+		if evidence == evidenceCorrupt {
+			class = "evidence_verification_failed"
+		}
+		s.recordIncident(ctx, class, td.Tenant+"/"+td.Turn,
+			[]string{fmt.Sprintf("%s/%s:%s@%s", td.Tenant, td.Turn, td.Slot, td.VersionID)},
+			fmt.Sprintf("forward repair reconstructed membership for op %s but the exact native identity did not survive the restore; dependent effects refuse until the evidence is restored or plan-backed", td.OpID))
+		return RepairUnrestorable, nil
+	}
+}
+
+// Repair outcomes (round-2 §2).
+const (
+	// RepairAlreadyPresent: membership already reconstructs; no-op.
+	RepairAlreadyPresent = "already-present"
+	// RepairRepaired: membership reconstructed with verified exact native
+	// identity — readiness established.
+	RepairRepaired = "repaired"
+	// RepairUnrestorable: membership reconstructed but the exact native
+	// identity is absent or fails verification; dependent effects refuse.
+	RepairUnrestorable = "reconstructed-evidence-unrestorable"
+)
+
+type transitionEvidence string
+
+const (
+	evidenceVerified  transitionEvidence = "verified"
+	evidenceAbsent    transitionEvidence = "absent"
+	evidenceCorrupt   transitionEvidence = "corrupt"
+	evidenceUnknownLR transitionEvidence = "unknown"
+)
+
+// verifyTransitionEvidence classifies the exact native identity of a
+// journaled member: verified present, verified absent, present-but-failing
+// verification, or unknown (unclassifiable read).
+func (s *Service) verifyTransitionEvidence(ctx context.Context, td *TransitionData) (transitionEvidence, error) {
+	version, err := s.Native.rt.Read(ctx, td.Key, td.VersionID)
+	if err != nil {
+		if errors.Is(err, s3transport.ErrObjectAbsent) {
+			return evidenceAbsent, nil
+		}
+		return evidenceUnknownLR, err
+	}
+	pred := digestHex([]byte(fmt.Sprintf("%s:%s:%s:%d", td.Tenant, td.Turn, "head", td.Sequence-1)))
+	if _, verr := s.Native.signer.verifyMarker(version.Data, s.Ledger.Deployment(), td.Tenant, td.Turn, td.Slot, td.OpID, td.Sequence, pred, td.PayloadDigest); verr != nil {
+		return evidenceCorrupt, nil
+	}
+	if version.ID != td.VersionID || version.Mode != "COMPLIANCE" || !version.Until.After(time.Now()) {
+		return evidenceCorrupt, nil
+	}
+	return evidenceVerified, nil
+}
+
+// recordIncident appends a durable incident receipt in the journal domain
+// (independently durable; reconstructed by a monitor restart).
+func (s *Service) recordIncident(ctx context.Context, class, scope string, coords []string, detail string) {
+	now := time.Now().UTC()
+	epoch, _, _ := s.Ledger.CurrentEpoch(ctx)
+	receipt := &IncidentReceipt{
+		ID:            fmt.Sprintf("inc-%d-%s", now.UnixNano(), class),
+		Class:         class,
+		Scope:         scope,
+		Coordinates:   coords,
+		FirstDetected: now,
+		Deadlines:     "incident+quarantine<=5s;notify<=10s;stall<=60s (synthetic budgets)",
+		Obligations:   []string{"freeze affected deletion/release", "preserve suspect material", "operator clearance required", detail},
+		Quarantined:   true,
+	}
+	if _, err := s.Journal.Append(JournalRecord{Kind: "incident", Epoch: epoch, Incident: receipt}); err != nil {
+		s.Metrics.add("incident_receipt_failures", 1)
+	}
+}
+
+// MarkTerminal commits the terminal head state in the ledger AND records
+// the independently observed terminal transition in the journal (round-2
+// §5: relevant terminal/head completeness is provable against the
+// independent authority, not only against current ledger rows).
+func (s *Service) MarkTerminal(ctx context.Context, tenant, turn string) error {
+	head, terminal, err := s.Ledger.TurnHead(ctx, tenant, turn)
+	if err != nil {
+		return err
+	}
+	if terminal {
+		return nil
+	}
+	if err := s.Ledger.MarkTerminal(ctx, tenant, turn); err != nil {
+		return err
+	}
+	epoch, _, err := s.Ledger.CurrentEpoch(ctx)
+	if err != nil {
+		return err
+	}
+	rec, err := s.Journal.Append(JournalRecord{Kind: "terminal", Epoch: epoch, Terminal: &TerminalData{Tenant: tenant, Turn: turn, Head: head}})
+	if err != nil {
+		return err
+	}
+	frontier, err := s.Journal.Verify()
+	if err != nil || frontier.Seq != rec.Seq {
+		return errors.New("pp09proto: terminal record not confirmed by journal readback")
+	}
 	return nil
 }
 
 // RecoveryReport summarizes one recovery pass.
 type RecoveryReport struct {
-	JournalStatus         string
-	Frontier              int64
-	MissingMembership     []string
-	UnjournaledCommits    []string
-	ResumedPending        int
-	ResumedStaged         int
-	JournaledFromLedger   int
-	UncertainResolved     int
-	UncertainRedispatched int
-	Errors                []string
+	JournalStatus           string
+	Frontier                int64
+	MissingMembership       []string
+	UnjournaledCommits      []string
+	ReestablishedFromIntent []string
+	ResumedPending          int
+	ResumedStaged           int
+	JournaledFromLedger     int
+	UncertainResolved       int
+	UncertainRedispatched   int
+	Errors                  []string
 }

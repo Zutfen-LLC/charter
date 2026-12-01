@@ -72,6 +72,15 @@ func newLab(t *testing.T) *lab {
 	l.receiver = receiver
 	l.service = NewService(ledger, native, journal, receiver, metrics)
 	l.reconciler = NewReconciler(ledger, native, metrics)
+	// Round-2: the reconciler consults the independent continuity authority,
+	// and the receiver verifies each grant's authorized commitment against
+	// it (conservative epoch reconstruction across restarts).
+	l.reconciler.SetContinuity(journal)
+	l.receiver.SetAuthority(journal)
+	// The service's effect-boundary gate is the lab reconciler (monitor
+	// containment included), and dispatch observes incident containment.
+	l.service.Integrity = l.reconciler
+	l.service.ContainmentCheck = func(tenant, turn string) bool { return l.monitor.Quarantined(tenant + "/" + turn) }
 	l.monitor = NewMonitor(l.reconciler, journal, filepath.Join(dir, "operator", "notifications.jsonl"), metrics)
 	l.reconciler.QuarantineCheck = l.monitor.Quarantined
 	t.Cleanup(func() {
@@ -164,7 +173,9 @@ func (l *lab) seedCorpus(t *testing.T) map[string]*AdmissionRow {
 	l.admitOK(t, req("t1", "turn-002", "b2", "req-t1-2-b2", 4))
 	admB2, _ := l.ledger.Admission(mustCtx(t), "t1", "turn-002", "b2")
 	members["b2"] = admB2
-	if err := l.ledger.MarkTerminal(mustCtx(t), "t1", "turn-002"); err != nil {
+	// Terminal transitions are journaled governing-state continuity
+	// (round-2 §5: terminal/head completeness is provable independently).
+	if err := l.service.MarkTerminal(mustCtx(t), "t1", "turn-002"); err != nil {
 		t.Fatalf("terminal: %v", err)
 	}
 	// t2 turn-001: c1, c2.

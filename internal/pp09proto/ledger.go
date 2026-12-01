@@ -420,6 +420,46 @@ func (l *Ledger) CurrentEpochTx(ctx context.Context, tx pgx.Tx) (int64, string, 
 	return epoch, owner, err
 }
 
+// RestoreReservation re-establishes a pending reservation from an
+// independently durable write-ahead intent after an ordinary-domain
+// rollback lost the row (round-2 §3). The pending capacity obligation is
+// re-accrued only when the row is actually inserted, so repeated recovery
+// passes do not double-count the obligation.
+func (l *Ledger) RestoreReservation(ctx context.Context, r ReservationRow) error {
+	l.metrics.add("ledger_transactions", 1)
+	tx, err := l.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	scopeJSON, err := json.Marshal(map[string]any{"refs": r.Refs})
+	if err != nil {
+		return err
+	}
+	var inserted string
+	err = tx.QueryRow(ctx, `INSERT INTO reservations(op_id, request_id, request_digest, tenant, turn, slot, subject_digest, expected_head, epoch, scope, status, staged_version, payload_digest, bytes) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'',$12,$13) ON CONFLICT (op_id) DO NOTHING RETURNING op_id`,
+		r.OpID, r.RequestID, r.RequestDigest, r.Tenant, r.Turn, r.Slot, r.SubjectDigest, r.ExpectedHead, r.Epoch, scopeJSON, r.Status, r.PayloadDigest, r.Bytes).Scan(&inserted)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Already re-established by an earlier recovery pass.
+		return tx.Commit(ctx)
+	}
+	if err != nil {
+		return err
+	}
+	// Seed the turn row at the intent's expected head so the resumed
+	// commit's CAS advances it exactly once.
+	if _, err := tx.Exec(ctx, `INSERT INTO turns(tenant, turn, head, terminal, epoch) VALUES($1,$2,$3,false,$4) ON CONFLICT (tenant, turn) DO NOTHING`, r.Tenant, r.Turn, r.ExpectedHead, r.Epoch); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO tenant_capacity(tenant, admission_limit, bytes_limit) VALUES($1, 32, 262144) ON CONFLICT (tenant) DO NOTHING`, r.Tenant); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE tenant_capacity SET pending_admissions=pending_admissions+1, pending_bytes=pending_bytes+$2 WHERE tenant=$1`, r.Tenant, r.Bytes); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 // UpdateReservationStatus records a protocol state transition.
 func (l *Ledger) UpdateReservationStatus(ctx context.Context, opID, status string) error {
 	tag, err := l.pool.Exec(ctx, `UPDATE reservations SET status=$2 WHERE op_id=$1`, opID, status)

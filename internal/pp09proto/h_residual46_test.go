@@ -50,29 +50,41 @@ func TestPP09H1DetectableMissingExpectedMembership(t *testing.T) {
 	if len(report.MissingMembership) != 1 {
 		t.Fatalf("missing membership not detected: %+v", report)
 	}
-	// Never a silent absence: the membership row is gone (no present or
-	// pending classification for the slot), and the surviving physical
-	// version is explicitly accounted as an orphan, not as membership.
+	// Never a silent absence: the membership row is gone and the journal
+	// PROVES the member — the reconciliation classifies it as
+	// missing expected membership (the independent authority's proof), the
+	// surviving physical version is explicitly accounted as an orphan, and
+	// neither is classified as present or pending membership.
 	reports, _, err := l.reconciler.ReconcileTurn(ctx, "t1", "turn-010")
 	if err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
+	missing := false
 	for _, rep := range reports {
 		if rep.Slot == "n1" {
-			t.Fatalf("lost member still classified as membership: %+v", rep)
+			if rep.State != StateMissingMembership {
+				t.Fatalf("lost member classified %s, want %s (journal-proven missing membership)", rep.State, StateMissingMembership)
+			}
+			missing = true
 		}
 		if rep.State == StatePresent || rep.State == StatePending {
 			t.Fatalf("unexpected membership classification after loss: %+v", rep)
 		}
+	}
+	if !missing {
+		t.Fatalf("lost member not reported as missing expected membership: %+v", reports)
 	}
 	// The journal still proves the member: its transition data is intact.
 	rec, ok, _ := l.journal.Lookup(report.MissingMembership[0])
 	if !ok || rec.Transition == nil || rec.Transition.Slot != "n1" {
 		t.Fatalf("journal proof of the missing member absent: %+v", rec)
 	}
-	// Repair is forward from the journal, never synthesized.
-	if err := NewService(l.ledger, l.native, l.journal, l.receiver, l.metrics).RepairFromJournal(ctx, report.MissingMembership[0]); err != nil {
-		t.Fatalf("repair: %v", err)
+	// Repair is forward from the journal, never synthesized. The exact
+	// native identity survived the ledger-only loss (the native state was
+	// not rolled back), so the repair outcome is verified readiness.
+	outcome, err := NewService(l.ledger, l.native, l.journal, l.receiver, l.metrics).RepairFromJournal(ctx, report.MissingMembership[0])
+	if err != nil || outcome != RepairRepaired {
+		t.Fatalf("repair: outcome=%q err=%v", outcome, err)
 	}
 	adm, _ := l.ledger.Admission(ctx, "t1", "turn-010", "n1")
 	if adm == nil || adm.VersionID != rec.Transition.VersionID {

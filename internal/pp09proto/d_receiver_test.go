@@ -46,8 +46,31 @@ func TestPP09D1EpochEnforcement(t *testing.T) {
 	if err := l.service.commit(ctx, res2, staged2); !isStaleEpochErr(err) {
 		t.Fatalf("stale-epoch commit: %v", err)
 	}
-	// The new owner completes work under the current epoch.
-	l.admitOK(t, req("t1", "turn-002", "b2", "req-b2", 5))
+	// Round-2 correction: the refused stale-epoch attempt leaves a charged
+	// physical write at the coordinate (an accounted orphan). Effects on
+	// that damaged scope refuse at the effect boundary until the debris is
+	// resolved — the orphan is reported, never treated as absence or
+	// membership.
+	if _, err := l.service.Admit(ctx, req("t1", "turn-002", "b2", "req-b2", 5)); err == nil {
+		t.Fatal("effects on the scope carrying unresolved stale-epoch debris must refuse")
+	}
+	reports, complete, err := l.reconciler.ReconcileTurn(ctx, "t1", "turn-002")
+	if err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	orphan := false
+	for _, rep := range reports {
+		if rep.VersionID == staged2.versionID && rep.State == StateOrphan {
+			orphan = true
+		}
+	}
+	if !orphan || complete {
+		t.Fatalf("stale-epoch debris not accounted as an orphan (complete=%v): %+v", complete, reports)
+	}
+	// The new owner completes work under the current epoch on an
+	// independent scope: the unrelated damage does not veto with positive
+	// independence (E1's discipline).
+	l.admitOK(t, req("t1", "turn-003", "c1", "req-b1-new-owner", 6))
 }
 
 func isStaleEpochErr(err error) bool {
