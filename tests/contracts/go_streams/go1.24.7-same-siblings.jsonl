@@ -1,0 +1,24 @@
+{"Time":"2026-12-01T20:33:05.959365884Z","Action":"start","Package":"github.com/Zutfen-LLC/charter/internal/example"}
+{"Time":"2026-12-01T20:33:05.962670731Z","Action":"run","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestPlainRequired"}
+{"Time":"2026-12-01T20:33:05.962754836Z","Action":"output","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestPlainRequired","Output":"=== RUN   TestPlainRequired\n"}
+{"Time":"2026-12-01T20:33:05.962801829Z","Action":"run","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestPlainRequired/required"}
+{"Time":"2026-12-01T20:33:05.962807892Z","Action":"output","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestPlainRequired/required","Output":"=== RUN   TestPlainRequired/required\n"}
+{"Time":"2026-12-01T20:33:05.962818993Z","Action":"output","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestPlainRequired/required","Output":"--- PASS: TestPlainRequired/required (0.00s)\n"}
+{"Time":"2026-12-01T20:33:05.962825941Z","Action":"pass","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestPlainRequired/required","Elapsed":0}
+{"Time":"2026-12-01T20:33:05.962834612Z","Action":"output","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestPlainRequired","Output":"--- PASS: TestPlainRequired (0.00s)\n"}
+{"Time":"2026-12-01T20:33:05.962840463Z","Action":"pass","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestPlainRequired","Elapsed":0}
+{"Time":"2026-12-01T20:33:05.962845784Z","Action":"run","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestDuplicateNames"}
+{"Time":"2026-12-01T20:33:05.962850932Z","Action":"output","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestDuplicateNames","Output":"=== RUN   TestDuplicateNames\n"}
+{"Time":"2026-12-01T20:33:05.962861409Z","Action":"run","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestDuplicateNames/same"}
+{"Time":"2026-12-01T20:33:05.96286646Z","Action":"output","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestDuplicateNames/same","Output":"=== RUN   TestDuplicateNames/same\n"}
+{"Time":"2026-12-01T20:33:05.962873822Z","Action":"output","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestDuplicateNames/same","Output":"--- PASS: TestDuplicateNames/same (0.00s)\n"}
+{"Time":"2026-12-01T20:33:05.96287981Z","Action":"pass","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestDuplicateNames/same","Elapsed":0}
+{"Time":"2026-12-01T20:33:05.962887309Z","Action":"run","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestDuplicateNames/same#01"}
+{"Time":"2026-12-01T20:33:05.962892431Z","Action":"output","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestDuplicateNames/same#01","Output":"=== RUN   TestDuplicateNames/same#01\n"}
+{"Time":"2026-12-01T20:33:05.962903324Z","Action":"output","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestDuplicateNames/same#01","Output":"--- PASS: TestDuplicateNames/same#01 (0.00s)\n"}
+{"Time":"2026-12-01T20:33:05.962918493Z","Action":"pass","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestDuplicateNames/same#01","Elapsed":0}
+{"Time":"2026-12-01T20:33:05.962924986Z","Action":"output","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestDuplicateNames","Output":"--- PASS: TestDuplicateNames (0.00s)\n"}
+{"Time":"2026-12-01T20:33:05.962934828Z","Action":"pass","Package":"github.com/Zutfen-LLC/charter/internal/example","Test":"TestDuplicateNames","Elapsed":0}
+{"Time":"2026-12-01T20:33:05.963012097Z","Action":"output","Package":"github.com/Zutfen-LLC/charter/internal/example","Output":"PASS\n"}
+{"Time":"2026-12-01T20:33:05.963373257Z","Action":"output","Package":"github.com/Zutfen-LLC/charter/internal/example","Output":"ok  \tgithub.com/Zutfen-LLC/charter/internal/example\t0.004s\n"}
+{"Time":"2026-12-01T20:33:05.963405918Z","Action":"pass","Package":"github.com/Zutfen-LLC/charter/internal/example","Elapsed":0.004}

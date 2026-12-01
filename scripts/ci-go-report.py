@@ -11,7 +11,6 @@ import re
 MODULE = "github.com/Zutfen-LLC/charter"
 PACKAGE = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
 BUILD_ID = re.compile(rf"{PACKAGE.pattern}(?: \[{PACKAGE.pattern}\.test\])?")
-TEST = re.compile(r"[A-Za-z0-9_/:.+-]+")
 LOCATION = re.compile(r"^\s*([A-Za-z0-9_]+\.go:[0-9]+):\s*(.*)")
 # These labels explain existing skips; none makes a runtime skip expected.
 NO_DB = "CHARTER_TEST_DATABASE_URL not set; skipping DB test"
@@ -19,6 +18,25 @@ ROLE_REASONS = (
     "cannot change role default:",
     "cannot grant the owner role in this environment:",
 )
+
+
+def is_test_name(name):
+    # go test emits identities verbatim: subtest names keep their punctuation
+    # ("retention=locked") and duplicate sibling names gain "#01" sequence
+    # suffixes, so an identity is any non-empty string of printable,
+    # whitespace-free characters. Matching and lifecycle checks use the exact
+    # string; summary rendering escapes names separately (code_span below).
+    return (isinstance(name, str) and name != ""
+            and all(not character.isspace() and character.isprintable()
+                    for character in name))
+
+
+def code_span(text):
+    # Markdown code span that stays a code span even when an identity holds
+    # backticks; the longest backtick run plus padding keeps the content inert.
+    fence = "`" * (max((len(run.group(0)) for run in re.finditer(r"`+", text)),
+                       default=0) + 1)
+    return f"{fence} {text} {fence}"
 
 
 def require(condition, message):
@@ -37,7 +55,7 @@ def inventory(path):
             require(PACKAGE.fullmatch(directory), "invalid coverage inventory package")
             package = f"{MODULE}/{directory}"
         else:
-            require(package is not None and TEST.fullmatch(line)
+            require(package is not None and is_test_name(line)
                     and (package, line) not in required, "invalid or duplicate coverage inventory row")
             required.add((package, line))
     require(required, "empty coverage inventory")
@@ -66,7 +84,7 @@ def read_events(path, selected, results, diagnostics, packages, build_failures):
                 build_failures.add(build_id)
             continue
         require(isinstance(pkg, str) and pkg in selected, error)
-        require("Test" not in event or isinstance(test, str) and TEST.fullmatch(test), error)
+        require("Test" not in event or is_test_name(test), error)
         if action == "start":
             require(test is None and pkg not in packages, error)
             packages[pkg] = "started"
@@ -157,15 +175,16 @@ def main():
         locations = ", ".join(sorted({location for location, _ in evidence}))
         if not reasons:
             reasons = [f"reason withheld or unavailable{f' ({locations})' if locations else ''}"]
-        lines.append(f"- Unexpected skip `{pkg} {test}`: {'; '.join(reasons)}")
+        lines.append(f"- Unexpected skip {code_span(f'{pkg} {test}')}: {'; '.join(reasons)}")
     outcomes = {"skip": "skipped", "fail": "failed", "missing": "missing"}
     for (pkg, test), state in sorted(coverage.items()):
         if state != "pass":
-            lines.append(f"- Mandatory `{pkg} {test}: {outcomes[state]}`")
+            lines.append(f"- Mandatory {code_span(f'{pkg} {test}: {outcomes[state]}')}")
     for (pkg, test), state in sorted(results.items()):
         if state == "fail":
             locations = ", ".join(sorted({location for location, _ in diagnostics[pkg, test]}))
-            lines.append(f"- Failed test `{pkg} {test}`" + (f" at {locations}" if locations else ""))
+            lines.append(f"- Failed test {code_span(f'{pkg} {test}')}"
+                         + (f" at {locations}" if locations else ""))
     lines.extend(f"- Failed package `{pkg}`" for pkg, state in sorted(packages.items()) if state == "fail")
     lines.extend(f"- Failed build `{build_id}`" for build_id in sorted(build_failures))
     report = "\n".join(lines) + "\n"

@@ -13,6 +13,14 @@ PKG = "github.com/Zutfen-LLC/charter/internal/example"
 EMPTY = PKG + "/empty"
 PARENT = "TestPostgres"
 LEAF = PARENT + "/required"
+GO_STREAMS = Path(__file__).resolve().parent / "go_streams"
+# Actual `go test -json -count=1` streams captured from go1.24.7
+# (golang:1.24.7-bookworm; capture commands and image digest live in the PR
+# round evidence). go test emits identities verbatim: subtest names keep
+# their punctuation ("retention=locked") and duplicate sibling names gain
+# Go's "#01" sequence suffix.
+EQUALS_STREAM = GO_STREAMS / "go1.24.7-retention-locked.jsonl"
+HASH_STREAM = GO_STREAMS / "go1.24.7-same-siblings.jsonl"
 
 
 def event(action, test=None, package=PKG, **fields):
@@ -25,14 +33,19 @@ def passed():
 
 
 class GoReportTest(unittest.TestCase):
-    def report(self, events, *, status=0, packages=(PKG,)):
+    def report(self, events=(), *, status=0, packages=(PKG,),
+               required_rows=(LEAF,), stream_file=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             stream, required, selected, summary = (root / name for name in
                                                     ("events", "required", "packages", "summary"))
-            stream.write_text("".join(e if isinstance(e, str) else json.dumps(e) + "\n"
-                                      for e in events))
-            required.write_text(f"[internal/example]\n{LEAF}\n")
+            if stream_file is None:
+                stream.write_text("".join(e if isinstance(e, str) else json.dumps(e) + "\n"
+                                          for e in events))
+            else:
+                stream = Path(stream_file)
+            required.write_text("[internal/example]\n"
+                                + "".join(f"{row}\n" for row in required_rows))
             selected.write_text("\n".join(packages) + "\n")
             result = subprocess.run([sys.executable, str(SCRIPT), str(stream), str(status),
                                      str(selected), "--required", str(required)],
@@ -130,3 +143,81 @@ class GoReportTest(unittest.TestCase):
         self.assertIn("Failed build", text)
         self.assertIn("Runtime skips: 0 expected, 1 unexpected", text)
         self.assertNotIn("PRIVATE", text)
+
+    def test_go_stream_punctuation_name_passes(self):
+        rc, text = self.report(stream_file=EQUALS_STREAM,
+                               required_rows=("TestPlainRequired/required",
+                                              "TestPunctuationNames/retention=locked"))
+        self.assertEqual(rc, 0, text)
+        self.assertIn("Coverage verdict: PASS", text)
+        self.assertIn("2/2 mandatory PostgreSQL cases passed", text)
+        self.assertIn("Runtime skips: 0 expected, 0 unexpected", text)
+
+    def test_go_stream_duplicate_suffix_names_pass(self):
+        rc, text = self.report(stream_file=HASH_STREAM,
+                               required_rows=("TestPlainRequired/required",
+                                              "TestDuplicateNames/same",
+                                              "TestDuplicateNames/same#01"))
+        self.assertEqual(rc, 0, text)
+        self.assertIn("Coverage verdict: PASS", text)
+        self.assertIn("3/3 mandatory PostgreSQL cases passed", text)
+
+    def test_duplicate_suffix_names_are_distinct_identities(self):
+        # Requiring one sibling stays green while both run, and a required
+        # case that never ran stays missing: "#01" is part of the identity.
+        rc, text = self.report(stream_file=HASH_STREAM,
+                               required_rows=("TestPlainRequired/required",
+                                              "TestDuplicateNames/same"))
+        self.assertEqual(rc, 0, text)
+        self.assertIn("2/2 mandatory PostgreSQL cases passed", text)
+        rc, text = self.report(stream_file=HASH_STREAM,
+                               required_rows=("TestPlainRequired/required",
+                                              "TestDuplicateNames/same#02"))
+        self.assertEqual(rc, 1, text)
+        self.assertIn("TestDuplicateNames/same#02: missing", text)
+
+    def test_punctuation_name_is_required_and_matched_exactly(self):
+        leaf = PARENT + "/retention=locked"
+        rows = [event("start"), event("run", PARENT), event("run", leaf),
+                event("pass", leaf), event("pass", PARENT), event("pass")]
+        rc, text = self.report(rows, required_rows=(leaf,))
+        self.assertEqual(rc, 0, text)
+        self.assertIn("1/1 mandatory PostgreSQL cases passed", text)
+        near_miss = PARENT + "/retention"
+        rows = [event("start"), event("run", PARENT), event("run", near_miss),
+                event("pass", near_miss), event("pass", PARENT), event("pass")]
+        rc, text = self.report(rows, required_rows=(leaf,))
+        self.assertEqual(rc, 1, text)
+        self.assertIn(f"{leaf}: missing", text)
+
+    def test_backtick_name_renders_inside_the_code_span(self):
+        guarded = PARENT + "/gain`t"
+        rows = [event("start"), event("run", PARENT), event("run", guarded),
+                event("output", guarded, Output="    pg_test.go:7: postgres://u:***@db/db\n"),
+                event("skip", guarded), event("pass", PARENT), event("pass")]
+        rc, text = self.report(rows, required_rows=(guarded,))
+        self.assertEqual(rc, 1, text)
+        self.assertIn(f"{guarded}: skipped", text)
+        # The fence must outrank the backtick inside the name, and the raw
+        # output behind the skip is still withheld from the summary.
+        self.assertIn("- Unexpected skip `` ", text)
+        self.assertIn("reason withheld", text)
+        self.assertNotIn("postgres://u", text)
+        self.assertNotIn("PRIVATE", text)
+
+    def test_malformed_names_fail_closed(self):
+        for name in ("TestPostgres/bad name", "TestPostgres/bad\tname",
+                     "TestPostgres/bad\nname", "", 42):
+            rows = [event("start"),
+                    {"Action": "run", "Package": PKG, "Test": name},
+                    {"Action": "pass", "Package": PKG, "Test": name},
+                    event("pass")]
+            with self.subTest(name=name):
+                rc, text = self.report(rows)
+                self.assertEqual(rc, 1, text)
+                self.assertIn("Event stream invalid or incomplete", text)
+        for row in ("Test Postgres", "TestPostgres/bad name", "TestPostgres/bad\x07name"):
+            with self.subTest(row=row):
+                rc, text = self.report(passed(), required_rows=(row,))
+                self.assertEqual(rc, 1, text)
+                self.assertIn("invalid or duplicate coverage inventory row", text)
