@@ -253,3 +253,126 @@ covered by the round-1 sealed manifest. Round-2 practice preserves every attempt
   a green path.
 - The trust-domain demonstration (§7) is the bounded administrative/credential separation
   described above; it does not establish production-grade independent custody.
+
+## Round-3 correction record (maintainer NO-GO on the round-2 corrected head 9b5299e)
+
+This section records the round-3 authority-reconciliation correction per the maintainer charter
+against the reviewed head `9b5299e`. Everything above is preserved unchanged. The correction is
+architectural, not test-specific: ONE coherent authority contract (current verified independent
+frontier, EXACT agreement of the ordinary domain's committed state with the independently
+committed state, pending-intent authority, native expected-content verification, and operation-
+specific authorization) is now established coherently across the applicable prototype decision
+paths instead of per-path weaker evidence.
+
+### Finding dispositions (charter §§2–§6)
+
+| Finding | Charter § | Class | Disposition |
+| --- | --- | --- | --- |
+| Continuity checks established membership-coordinate presence without consistently verifying equivalence to the independently committed state | §2 (CRITICAL) | Confirmed behavioral defect | Corrected. `committedDisagreements` (internal/pp09proto/continuity.go) verifies for every journal-proven commit EXACT agreement on deployment, operation identity, request ID+digest (first admission axis), subject digest (second axis), key and exact native version ID, payload digest, bytes and committed sequence; journal-proven references must be present in the ledger's committed reference index; every dispatch obligation must bind the exact journal sequence and commit digest of its proven commit. Row presence, coordinates, an epoch match or a nonempty digest are never sufficient. `RepairFromJournal` refuses to bless a disagreeing row as already-present. RED at 9b5299e: `TestPP09R3CommittedStateEquivalence` (subject, request, missing-proven-reference and obligation-binding axes). |
+| Native evidence verification established access and retention mode, not the expected signed content and bindings | §2 (CRITICAL) | Confirmed behavioral defect | Corrected. Present-classification (`verifyEvidenceMarker`/`verifyExpectedEvidence`) verifies the signed marker — signature, deployment/tenant/turn/slot coordinates, operation binding, sequence/predecessor and payload digest — against the OWNING committed membership, for admissions, shared references (owner resolved by reverse evidence lookup) and reverse-closure members. RED at 9b5299e: `TestPP09R3NativeEvidenceBindingNotVerified`. |
+| A valid signed prefix did not establish that the journal is current and complete | §3 (CRITICAL) | Confirmed behavioral defect + missing mechanism | Implemented the minimum bounded continuity mechanism: every record is deployment-stamped; an explicit genesis initialization binds the authority identity (public key) and frontier to the deployment in the ledger's continuity binding; the acknowledged frontier advances only through verified append readback (a lower bound — the append-to-acknowledge window is the disclosed crash window). The assessment distinguishes current (incl. legitimately ahead), unbound, stale-prefix (frontier below the acknowledged frontier), missing-state, unavailable, unverified and authority identity mismatch; each non-current state refuses admissions, effects and recovery-time dispatch — an existing deployment never auto-bootstraps from recreated or foreign authority state, and the ledger-ahead repair path refuses to re-append over acknowledged state loss. RED at 9b5299e: `TestPP09R3StaleJournalPrefixAccepted`, `TestPP09R3MissingAuthorityStateBootstraps`, `TestPP09R3ReceiverHistoricalCommitmentAfterRegression` (receiver-side bound: the verified frontier may not regress below a previously authorized effect, from the durable effect log). The explicitly disclosed common-mode compromise limitation is PRESERVED (below). |
+| Pending obligations were authoritative only after a successful recovery call | §4 (CRITICAL) | Confirmed behavioral defect | Corrected. The common admission gate and the effect-boundary contract enforce pending-intent authority: an intent without a commit record and without an exact-agreeing ledger reservation refuses ALL new admissions until recovery reconciles it (pre-reconciliation refusal); a reservation that DISAGREES with the recorded intent binding (now including subject digest, expected head, epoch and the reference set) refuses; conservative resource accounting is preserved across rollback and recovery (re-established pending bytes stay charged); and the bounded physical-attempt envelope is enforced from an independently durable attempt count (each physical write attempt is journaled BEFORE the write; staging refuses at the intent's bound; the count survives ledger loss). RED at 9b5299e: `TestPP09R3PendingIntentNotAuthoritativePreRecovery`, `TestPP09R3IntentBindingDisagreementAccepted`. |
+| Dispatch, hold, export and disposition used different (and in places fail-open) proof contracts | §5 (CRITICAL) | Confirmed behavioral defect + missing proof | Corrected. ONE contract (`continuityRefusals`) gates all four: current verified frontier, exact committed-state agreement, pending-intent authority and governing-state continuity, plus closure-scoped expected-content verification, incident containment and operation-specific authorization. Proof-EVALUATION errors fail closed everywhere (an error is never a permissive outcome): the round-2 export path certified a manifest complete when the evaluation errored — now refused with an explicit `integrity-evaluation-error` gap state; exports with outstanding obligations are recorded `incomplete-pending-obligations` (never silently complete); irreversible disposition runs the same proof for every turn in its reverse reference closure before the native effect. RED at 9b5299e: `TestPP09R3ExportCompleteOnProofEvaluationError`, `TestPP09R3DisposalWithoutContinuityAuthority`. Genuine operation-specific distinctions are preserved (accounted pending obligations and closure-scoped damage do not block independently proved unrelated operations: `TestPP09R3UnrelatedOperationsNotBlocked`). |
+| Same-account key separation did not demonstrate independent administration of the continuity authority | §6 (HIGH) | Missing proof | Implemented and demonstrated within the approved bounded scope (details in the administrative-separation report below): a dedicated synthetic OS identity (uid 4242) administers the separated authority daemon; the authority's key and journal files are 0600/0711 owned by that identity; the ordinary-domain process is denied by the OS on every direct file access; the narrow service API has no file-level, restore or rewrite operation; the full protocol runs end-to-end through the separated authority; reopen runs through the authority. Single-process or same-account key separation is NOT represented as demonstrated administration. |
+
+### Cross-entrypoint invariant audit (charter §7)
+
+Every mandatory prototype invariant traced through every applicable entrypoint. The common
+authority contract is `continuityRefusals` (assessment + committed-state agreement + pending-intent
+authority), evaluated as noted; "weak-evidence" entries are the round-2 forms the round-3 contract
+replaced.
+
+| Entrypoint | Current frontier (§3) | Exact committed state (§2) | Expected content (§2) | Pending intents (§4) | Containment | Operation-specific |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Admit` (ordinary execution) | continuityGate: full assessment | exact agreement | staging readback verification | unaccounted intent refuses; disagreement refuses | gate precedes reservation | dual-identity CAS, capacity, terminal |
+| `Admit` retry (stable identity) | same gate | same | resume re-verifies the staged marker | idempotent barrier; envelope from durable count | same | stable identity, no re-stage |
+| `dispatch` | assessment refuses non-current | integrity (below) | closure markers | accounted in Outstanding; unaccounted refuses | incident containment check | epoch grant + exact commitment |
+| `dispatchRecovered` (recovery-time) | assessment inside dispatch | integrity | receiver commitment verification | uncertain obligations resolved via receiver log | same | single consumption |
+| `Recover` | journal verification + frontier-advance refusal on regression | missing-membership enumeration; disagreement blocks repair blessing | `RepairFromJournal` exact evidence verification | intents re-establish reservations + capacity | incidents reconstructed | journalFromLedger only under acknowledged frontier |
+| `EffectuateHold` (lifecycle proof) | via DecisionScopedIntegrity | same | closure markers; legal-hold writeback with readback | accounted; unaccounted refuses | quarantine check | records credential, readback |
+| `CaptureExport` (lifecycle proof) | via DecisionScopedIntegrity; evaluation ERROR fails closed | same | ReconcileTurn expected-set | Outstanding = explicit gap state (never complete) | quarantine refusal | authorized membership freeze |
+| `DisposeShared` (lifecycle proof) | common proof per referencing turn; evaluation error fails closed | same | plan rows validated; native retention | accounted; unaccounted refuses | quarantine via integrity | exact plan row, reverse-closure joint authorization |
+| `Receiver.Dispatch` (receiver boundary) | frontier-regression bound (durable effect log) | exact op-bound commitment binding | verified journal records only | uncertain acceptance = durable obligation | epoch fence | single grant consumption |
+| `Monitor.ScrubOnce` / watchdog | scope from ledger ∪ journal; unestablishable = deployment containment | ReconcileTurn agreement | expected-set markers | pending = expected inventory; unaccounted refuses effects | quarantine reconstruction, clearance rules | operator notification budgets |
+| `MarkTerminal` / `TransferOwnership` | verified append + acknowledged-frontier advance | terminal repair-forward (both directions) | journal signature | — | — | epoch monotonicity, once-only terminal |
+
+Paths found substituting weaker evidence or ignoring proof errors at the reviewed head, all
+corrected within the existing bounded scope: the round-2 export path (ignored evaluation errors —
+fail-open, corrected), the disposition path (no continuity authority consulted at all —
+corrected), the admission gate (presence-only membership — corrected), the intent barrier
+(subset matcher — corrected), reconciliation present-classification (access+mode only —
+corrected), the receiver (no frontier-regression bound — corrected), and `RepairFromJournal`
+(presence-only already-present — corrected).
+
+### Round-3 validation evidence (private round-3 evidence root)
+
+- RED at the unchanged reviewed head `9b5299e`: thirteen assertion failures across ten test
+  functions (four axis subtests), every one failing at its intended assertion —
+  `red/red-run-1/prototype.log`; the RED-head copy of the driver (one journal-construction call
+  differed at the reviewed head's signature) is preserved alongside it.
+- GREEN at the corrected head: focused regressions, the FULL corrected prototype matrix — 80/80
+  top-level test functions PASS (runner exit 0; clean teardown), the pinned-toolchain tagged
+  lane, and the ordinary repository checks (below). Every runner attempt (green or failed) is
+  preserved append-only under never-reused output directories.
+- Final matrix and measurements: `final-matrix/final-matrix-run-1/` (the authoritative run at the
+  final pushed head; measurements summarized in the final report section of the round-3 evidence
+  root).
+- The round-1 evidence-loss disclosure is RETAINED unchanged (round-2 CUSTODY-INVESTIGATION.md);
+  no attempt was made to reconstruct the irrecoverable round-1 originals.
+
+### Administrative separation report (charter §6)
+
+- **Demonstrated access controls.** The separated continuity authority daemon
+  (internal/pp09proto/authorityd, build-tagged) runs as a dedicated synthetic identity (uid 4242)
+  in its own container over a Unix-socket service API. The authority's key and journal files are
+  owned by that identity with modes 0600 inside 0711 directories; the ordinary-domain test
+  process (the identity holding the ledger, native runtime/records/admin, receiver and monitor)
+  is denied (EACCES) on read, write, truncate, unlink and directory listing — verified by
+  in-test probes (`TestPP09R3SeparatedAuthorityEndToEnd/enforced-access-boundary`).
+- **Demonstrated restoration isolation.** The service API exposes no file-level, restore,
+  rewrite or reinitialize operation (structurally absent; unknown-operation probes refused), and
+  the ordinary identity cannot reach the files to restore them (EACCES). Authority-side
+  restoration is an operator action on the authority container; an authority-side restore of a
+  stale prefix is DETECTED by the stale-prefix mechanism (R3-4 controls) — the ordinary domain
+  never silently accepts restored authority state.
+- **Cryptographic authentication properties.** Every record is authority-signed over
+  seq||chain; every read verifies chain and signature; records are deployment-stamped and
+  verification requires the deployment binding; the deployment's ledger binding pins the
+  authority public key (identity mismatch refuses). Non-authority writes fail verification
+  (round-2 R2-8, retained), and through the separated authority no write path exists at all
+  except verified appends.
+- **Assumed trust relationships.** The runner host's Docker daemon and root (provisioning);
+  the ledger domain as the custodian of the continuity BINDING (the journal cannot vouch for
+  its own currency); the sign-time trust of the pinned native backend and evidence signer.
+- **Unresolved common-mode failure classes.** Simultaneous compromise of the journal authority
+  TOGETHER WITH the ledger-side binding holder (joint rollback to a coherent old state) is NOT
+  independently detectable — the explicitly disclosed common-mode limitation, preserved from
+  round-1/round-2, not solved here. An administrator of the authority daemon's host/container
+  is likewise outside what this bounded topology can independently detect. Single-process or
+  same-account key separation is NOT represented as demonstrated independent administration.
+
+### Round-3 remaining assumptions and limitations (beyond the round-1/round-2 lists)
+
+- The acknowledged frontier is a LOWER bound on the true journal frontier; the window between a
+  verified append and its binding advance is the ordinary crash window (recovery reconciles it).
+  An authority rollback to exactly the acknowledged frontier is indistinguishable from the crash
+  window; a rollback BELOW it is detected. Closing the window fully would require atomically
+  committing the binding with the journal append — impossible across independent domains by
+  construction (that is the boundary the journal itself exists to hold).
+- The committed-state agreement class is deployment-wide by design (the ordinary domain's
+  committed-state trust is broken once any proven row disagrees; the round-2
+  missing-membership check already used deployment-wide scoping, and charter C3.1 requires no
+  new admission while a pending intent is unaccounted). Closure-scoped native damage and
+  accounted pending obligations remain decision-scoped (E1/E6 discipline preserved).
+- Ledger reference rows beyond the journal-proven set are closure members verified natively
+  (the ledger is the authoritative owner of reference relationships, ADR authorities table); the
+  journal-proven subset must be present (missing = disagreement). Documented as the pre-matrix
+  amendment to criteria C1.2.
+- The dispatch effect-boundary gate cost grows with the deployment's proven commits and the
+  turn's closure (agreement loop + closure reads) — measured below; decision-scoped, not a
+  throughput claim.
+- The separated authority daemon serves one runner's authorities per process; a
+  full daemon-restart drill is runner-side (the reopen control exercises reattachment); the
+  in-process restart/reopen controls cover the mechanism in every lane.
+- No production custody infrastructure was built or authorized; the separated authority is
+  disposable synthetic topology provisioned by the runners and removed with them.

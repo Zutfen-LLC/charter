@@ -71,3 +71,32 @@ Synthetic data only: no customer records, no real provider calls, no live client
   preserved append-only under its own never-reused output directory in the round-2 private
   evidence root; the round-1 runs 1–6 deletion and its investigation are documented in the
   round-2 report's corrected custody statement.
+
+## Round-3 additions (maintainer NO-GO authority-reconciliation correction)
+
+- The runner is now two-phase: `run.sh` first compiles the tagged test binary AND the
+  separated-authority daemon (`internal/pp09proto/authorityd`, `CGO_ENABLED=0` static binary) in
+  the Go toolchain container, then provisions the SEPARATED continuity authority — a dedicated
+  synthetic identity (uid 4242) owning the authority's key and journal files in a disposable
+  traversable root — and runs the daemon in its own container before executing the test phase.
+  The separated-authority tests skip when the daemon is not provisioned (e.g. a bare `go test`
+  outside the runner).
+
+- Round-3 regressions live in `internal/pp09proto/r3_regression_test.go` (the RED-proven
+  behavioral corrections, ten functions) and `internal/pp09proto/r3_mechanisms_test.go` (the new
+  mechanisms: the continuity state taxonomy, restart/reopen and stale-authority refusal, the
+  physical-attempt envelope, pre/post-reconciliation pending-intent controls, export gap states,
+  disagreement controls across decision paths, and the separated administrative authority).
+
+- New shared mechanisms: `internal/pp09proto/continuity.go` (the Continuity interface, the
+  continuity-state assessment, and the exact committed-state / pending-intent contract consumed
+  by every decision boundary), `internal/pp09proto/remoteauthority.go` (the separated authority
+  client), and the attempt-record / genesis-record journal extensions.
+
+- Expected result at the corrected head: the 48 matrix cases with their round-2 corrections plus
+  the round-2 and round-3 supplementary cases — 80/80 top-level test functions PASS — with all
+  negative-control rows refusing at their intended decision points; wall time ~6.5 minutes.
+
+- Evidence custody note: every round-3 runner attempt (green or failed) is preserved
+  append-only under never-reused output directories in the round-3 private evidence root; the
+  round-1 runs-1-6 loss and its investigation remain disclosed in the round-2 root, unchanged.

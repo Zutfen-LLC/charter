@@ -233,3 +233,70 @@ at their intended assertion (see the round-2 evidence root, `red/red-run-1/proto
 recovery readiness after unrestorable repair, zero-native-staging intent barrier, receiver
 commitment verification, integrity consulting independent expected membership, scrub watermark
 under incomplete coverage, and monitor-restart quarantine preservation.
+
+---
+
+## Round-3 correction record (maintainer NO-GO; the frozen expectations above are preserved unchanged)
+
+Round-3 executes the maintainer authority-reconciliation correction charter against the reviewed
+head `9b5299e` (round-2's corrected head). The frozen case tables and the round-2 record above are
+PRESERVED verbatim; this section records, with justification, every change to an acceptance
+expectation or fixture required to correct them, plus the supplementary round-3 cases. The
+controlling documents remain the merged #45 decision-scoped ADR, decision-scoped acceptance
+matrix and integrity adjudication, which take precedence over the prototype's assertions. The
+supplementary round-3 regression criteria were frozen BEFORE any correction (round-3 evidence
+root, `REGRESSION-CRITERIA.md`, with one documented pre-matrix amendment to C1.2 below).
+
+### Corrections to published acceptance expectations (originals preserved above)
+
+| Case | Original assertion (defect) | Corrected expectation | Justification (charter / ADR) |
+| --- | --- | --- | --- |
+| C1 | Journal record expectations: intent seq 2i+1, commit seq 2i+2, frontier 4. | After the round-3 genesis record (seq 1), each admission contributes an intent record (seq 3i+2), an independently durable PHYSICAL-ATTEMPT record (seq 3i+3) and its commit record (seq 3i+4); frontier 7 for two admissions. C1 additionally asserts: every commit record binds the deployment identity; the genesis record binds the authority identity to the deployment; the deployment's ledger continuity binding (authority public key + acknowledged frontier 7) matches the journal; and each admission records exactly one physical write attempt. | Charter §3 (the authority identity and frontier are bound to the deployment; genesis initialization) and §4 (durable enforcement of the bounded physical-attempt envelope — the attempt count lives in the authority domain). |
+| F7 | Frontier 8 after four admissions ("each admission contributes its write-ahead intent record plus its commit record"). | Frontier 13 (genesis + intent + attempt + commit per admission; the frontier record is the final commit). | Same mechanism as C1. |
+| C4/R2-8 environment | The authority-loss and reopen drills recreate authority state with a fresh journal under the same key and continue operating. | The same reopen now REFUSES: an existing deployment never auto-bootstraps from recreated or foreign authority state (missing-state / identity-mismatch classifications). The RED driver's journal construction gained the deployment identity argument (round-3); the reopen-after-loss seam and the assertion are unchanged. | Charter §3: "Do not automatically bootstrap an existing deployment when required authority state is missing." |
+| E2/E6 relevance fixture | A turn-refs INSERT from the operated turn to the damaged record's version makes the record a relevant dependency. | Unchanged fixture; the round-3 committed-reference agreement checks the journal-proven subset (a journal-proven committed reference missing from the ledger refuses), and ledger rows beyond the proven set are closure members verified natively — the added reference remains the relevance mechanism, and removing the fault with the reference retained still restores the effect. | ADR authorities table: the PostgreSQL ledger is the authoritative owner of reference relationships; charter C1.6 (independently proved unrelated operations are not blocked). Documented as the pre-matrix amendment to criteria C1.2 in the round-3 evidence root. |
+
+### Supplementary round-3 cases (new mechanisms; frozen by the round-3 regression criteria)
+
+| Case | Contract | Round-3 test(s) |
+| --- | --- | --- |
+| R3-1 exact committed-state reconciliation | §2 CRITICAL: journal-proven commits agree EXACTLY with the ledger on deployment, operation identity, both admission identity axes, exact native evidence identities, payload digest, bytes, committed sequence and journal-proven references; dispatch obligations bind the exact proven commit; each disagreement axis refuses at the admission gate, the effect boundary, the export boundary and the disposition boundary. | TestPP09R3CommittedStateEquivalence (RED at 9b5299e; four axis subtests), TestPP09R3DisagreementControlsAcrossPaths |
+| R3-2 native evidence signed-content verification | §2 CRITICAL: present-classification establishes the expected signed marker (signature, coordinates, operation binding, sequence/predecessor, payload digest) — access and retention mode alone are not presence. | TestPP09R3NativeEvidenceBindingNotVerified (RED at 9b5299e) |
+| R3-3 deployment/authority binding + explicit initialization | §3 CRITICAL: explicit genesis initialization binds the authority identity and frontier to the deployment; unbound deployments refuse ordinary operation; initialization is once-only. | TestPP09R3ContinuityStateClassification (unbound-refuses, explicit-initialization-proceeds), C1 binding assertions |
+| R3-4 stale/incomplete prefix | §3 CRITICAL: an authenticated verified chain whose frontier is below the acknowledged frontier refuses admissions, effects and recovery-time dispatch; never silently re-bootstrapped. | TestPP09R3StaleJournalPrefixAccepted (RED at 9b5299e), TestPP09R3ContinuityStateClassification/stale-prefix, TestPP09R3RecoveryRefusesEffectsFromStaleAuthority |
+| R3-5 missing authority state | §3 CRITICAL: absent or empty authority state for a bound deployment refuses; recreating files does not resurrect continuity. | TestPP09R3MissingAuthorityStateBootstraps (RED at 9b5299e), TestPP09R3ContinuityStateClassification/missing-state |
+| R3-6 continuity state taxonomy | §3: current (incl. ahead-of-binding), unbound, stale-prefix, missing-state, unavailable, unverified, authority identity mismatch — each classified and each non-current state refusing. | TestPP09R3ContinuityStateClassification (8 subtests) |
+| R3-7 restart/reopen | §3: ordinary reopening of a current authority proceeds; recovery refuses to authorize effects from a regressed authority. | TestPP09R3RestartReopenCurrentAuthority, TestPP09R3RecoveryRefusesEffectsFromStaleAuthority |
+| R3-8 receiver current-frontier bound | §3+§5 CRITICAL: the receiver refuses a grant whose commitment verifies in a stale prefix when the current verified frontier regressed below a previously authorized effect (durable effect-log bound). | TestPP09R3ReceiverHistoricalCommitmentAfterRegression (RED at 9b5299e) |
+| R3-9 pending-intent authority | §4 CRITICAL: unaccounted intents refuse new admissions pre-reconciliation; post-reconciliation positive control; exact intent-binding agreement; conservative capacity across rollback and recovery. | TestPP09R3PendingIntentNotAuthoritativePreRecovery (RED at 9b5299e), TestPP09R3IntentBindingDisagreementAccepted (RED at 9b5299e), TestPP09R3PendingIntentPostReconciliationControl |
+| R3-10 bounded physical-attempt envelope | §4: each physical native write attempt is independently durably recorded BEFORE the write; staging refuses at the intent's bound; the count survives ledger loss; genuinely ambiguous (dropped-request) creates are bounded. | TestPP09R3PhysicalAttemptEnvelope, C1 attempt assertions |
+| R3-11 unified effect authorization | §5 CRITICAL: proof-evaluation errors never permit a complete export; outstanding obligations are explicit gap states; disposition runs the common proof contract; dispatch requires the current frontier. | TestPP09R3ExportCompleteOnProofEvaluationError (RED at 9b5299e), TestPP09R3DisposalWithoutContinuityAuthority (RED at 9b5299e), TestPP09R3ExportOutstandingObligationsGapState |
+| R3-12 administrative separation | §6 HIGH: the continuity authority is administered by a dedicated synthetic OS identity; enforced file-access boundary; narrow service API with no restore/file operations; end-to-end protocol through the separated authority; reopen through the authority. | TestPP09R3SeparatedAuthorityEndToEnd (3 subtests) |
+| R3-13 unrelated operations not blocked | §5: accounted pending obligations and closure-scoped native damage do not block independently proved unrelated operations. | TestPP09R3UnrelatedOperationsNotBlocked |
+
+### Round-3 actual dispositions (appended after the round-3 final execution)
+
+Executed at the round-3 corrected head (additive on the reviewed `9b5299e`) via the disposable
+runner (`scripts/pp09-prototype/run.sh`, now two-phase with the separated authority container) on
+the pinned topology, from the clean committed tree. Full verbose log, per-test durable state,
+native server logs, separated-authority daemon log and cleanup receipts: round-3 private evidence
+root, `final-matrix/final-matrix-run-1/`. Every round-3 runner attempt (including failures) is
+preserved append-only under never-reused output directories in that root.
+
+| Group | Result |
+| --- | --- |
+| A1–A9, B1–B6, C1–C5, D1–D6, E1–E6, F1–F10, G1–G7, H1–H4 (round-1 frozen matrix with the round-2 corrections) | 48 case rows PASS (61 round-1+round-2 test functions) |
+| R2-1..R2-8 round-2 supplementary cases | 12/12 PASS |
+| R3-1..R3-13 round-3 supplementary cases (10 regression functions incl. 4 axis subtests + RED drivers; 9 mechanism functions incl. 12 subtests) | 19/19 PASS |
+| **Total** | **80/80 top-level test functions PASS** (97 executed test entries incl. subtests; runner exit 0; teardown receipts `process_alive=0 listener7481=0 listener7491=0 scratch_absent=yes`, `pg_container=0 network=0 authd_container=0 authroot_absent=yes`; PostgreSQL, network and separated-authority containers removed) |
+
+RED evidence at the unchanged reviewed head `9b5299e` (the round-3 evidence root,
+`red/red-run-1/prototype.log`): all thirteen behavioral reproductions failed at their intended
+assertions — committed-state equivalence (four axes: subject identity, request identity, missing
+proven reference, obligation binding), native evidence binding, stale journal prefix, missing
+authority state auto-bootstrap, pending-intent authority pre-recovery, intent-binding
+disagreement, export certified complete on a proof-evaluation error, disposal without the
+continuity authority, receiver execution from a regressed frontier, and terminal-record repair.
+The remaining charter findings (administrative separation §6, the frontier state taxonomy §3, the
+attempt envelope §4) were missing architectural proof rather than demonstrated behavioral
+failures and are classified as such in the round-3 report.
