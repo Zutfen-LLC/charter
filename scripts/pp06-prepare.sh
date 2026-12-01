@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# PP06 slice 4: fresh-host input acquisition and verification.
+#
+# This is the NETWORKED preparation phase only. It downloads, pins and verifies
+# every input the supported probe and disconnected verifier need, and writes a
+# receipt recording each identity. It never runs the pilot or the verifier:
+# keep acquisition (this script) separate from execution (scripts/c09-pilot.sh
+# --probe-only and scripts/c09-offline.sh, both offline by construction).
+#
+# Every pin is fail-closed: a digest or image-ID mismatch aborts before the
+# corresponding input is used. There is no fallback, no re-download with a
+# different source, and no silent pull: the pilot and offline verifier run with
+# --pull=never and GOPROXY=off and refuse anything this gate did not verify.
+#
+# Usage (from a clean checkout of the exact candidate commit):
+#   PP06_TOOLS=/abs/tools PP06_RECEIPTS=/abs/receipts \
+#     scripts/pp06-prepare.sh            # acquire + verify
+#   ... PP06_VERIFY_ONLY=1 ...           # re-verify what is already present
+set -Eeuo pipefail
+umask 077
+
+GO_TARBALL_URL=https://go.dev/dl/go1.24.7.linux-amd64.tar.gz
+GO_TARBALL_SHA256=da18191ddb7db8a9339816f3e2b54bdded8047cdc2a5d67059478f8d1595c43f
+GO_VERSION_STRING='go version go1.24.7 linux/amd64'
+WEED_URL=https://github.com/seaweedfs/seaweedfs/releases/download/4.55/linux_amd64.tar.gz
+WEED_SHA256=b0e48a0d0bd26d206cc4e96b3edcfebded8086b47d77f619b9a676f4f51abd36
+WEED_RELEASE_ID='seaweedfs/seaweedfs tag 4.55 (commit a98c9e27185cf1003eca095761a39973c60734db)'
+# The pinned image IDs are the historical C09 runner identities; they are
+# re-acquired by digest pull, never rebuilt. Docker cannot pull an image ID, so
+# the recipe pins the registry digests recorded by the historical runs and the
+# resulting local image ID is verified against the historical pin byte-for-byte.
+PG_IMAGE_REF=postgres@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+PG_IMAGE_ID=sha256:a3c40a6a77a9a545ed6d766860c45f82ab8bc254148266e56c4139f91beec635
+RUNNER_IMAGE_REF=golang@sha256:4ebd099cae89439fff17af404a9c724079d439b4d92178819318735312ee9eb3
+RUNNER_IMAGE_ID=sha256:700238531223c52ae1d664d7568dd343614e8cc9752a11520123519c636f85a8
+
+repo=$(git rev-parse --show-toplevel)
+tools=${PP06_TOOLS:?set PP06_TOOLS to a new absolute tools directory}
+receipts=${PP06_RECEIPTS:?set PP06_RECEIPTS to a new absolute receipts directory}
+mkdir -p "$tools" "$receipts"
+log="$receipts/pp06-prepare.txt"
+: >"$log"
+say(){ printf '%s\n' "$*" | tee -a "$log"; }
+die(){ printf 'PP06 PREPARE REFUSED: %s\n' "$*" | tee -a "$log" >&2; exit 1; }
+
+head=$(git -C "$repo" rev-parse HEAD)
+dirty=$(git -C "$repo" status --porcelain=v1 --untracked-files=all)
+[[ -z $dirty ]] || die "run from a clean checkout (dirty tree)"
+say "started=$(date -u +%FT%TZ) host=$(hostname) repo_head=$head"
+
+for cmd in docker git curl sha256sum python3 openssl tar flock; do
+  command -v "$cmd" >/dev/null 2>&1 || die "missing host prerequisite: $cmd"
+done
+say "host_prerequisites=ok docker=$(docker --version | head -1) python3=$(python3 --version 2>&1)"
+
+image_present(){ docker image inspect "$1" >/dev/null 2>&1; }
+record_image_prestate(){
+  local name=$1 id=$2
+  if image_present "$id"; then say "$name image_present_before=yes"; else say "$name image_present_before=no"; fi
+}
+verify_image(){
+  local name=$1 ref=$2 want=$3
+  local got
+  got=$(docker image inspect "$ref" --format '{{.Id}}' 2>/dev/null) || die "$name image $ref not present locally after pull"
+  [[ $got == "$want" ]] || die "$name image ID mismatch: pulled $got, pinned $want"
+  say "$name image_id_verified=$got ref=$ref"
+}
+
+# --- Go toolchain ---------------------------------------------------------
+go_bin=$tools/go/bin/go
+if [[ ${PP06_VERIFY_ONLY:-} != 1 ]]; then
+  mkdir -p "$tools/downloads"
+  say "go_tarball_url=$GO_TARBALL_URL"
+  curl -fsSL --retry 3 -o "$tools/downloads/go1.24.7.linux-amd64.tar.gz" "$GO_TARBALL_URL" || die "go tarball download failed"
+  [[ $(sha256sum "$tools/downloads/go1.24.7.linux-amd64.tar.gz" | cut -d' ' -f1) == "$GO_TARBALL_SHA256" ]] \
+    || die "go tarball digest mismatch (expected the go.dev published checksum)"
+  say "go_tarball_sha256=$GO_TARBALL_SHA256 verified=go.dev-published"
+  rm -rf "$tools/go"
+  tar -xzf "$tools/downloads/go1.24.7.linux-amd64.tar.gz" -C "$tools" || die "go tarball extraction failed"
+fi
+[[ -x $go_bin ]] || die "pinned go toolchain missing at $go_bin"
+[[ $($go_bin version) == "$GO_VERSION_STRING" ]] || die "go version mismatch: $($go_bin version)"
+say "go_version=$($go_bin version)"
+
+# --- SeaweedFS storage binary --------------------------------------------
+weed=$tools/weed
+if [[ ${PP06_VERIFY_ONLY:-} != 1 ]]; then
+  say "weed_url=$WEED_URL"
+  say "weed_release=$WEED_RELEASE_ID"
+  curl -fsSL --retry 3 -o "$tools/downloads/seaweedfs-4.55-linux_amd64.tar.gz" "$WEED_URL" || die "seaweedfs tarball download failed"
+  say "weed_tarball_sha256=$(sha256sum "$tools/downloads/seaweedfs-4.55-linux_amd64.tar.gz" | cut -d' ' -f1) informational_only"
+  tmp=$(mktemp -d)
+  tar -xzf "$tools/downloads/seaweedfs-4.55-linux_amd64.tar.gz" -C "$tmp" || die "seaweedfs tarball extraction failed"
+  [[ -f $tmp/weed ]] || die "seaweedfs tarball did not contain weed"
+  cp "$tmp/weed" "$weed"; rm -rf "$tmp"
+fi
+[[ -x $weed ]] || die "pinned weed binary missing at $weed"
+[[ $(sha256sum "$weed" | cut -d' ' -f1) == "$WEED_SHA256" ]] || die "weed digest mismatch"
+say "weed_sha256=$WEED_SHA256"
+
+# --- Docker images (historical C09 identities, digest-pinned) -------------
+record_image_prestate postgres "$PG_IMAGE_ID"
+record_image_prestate runner "$RUNNER_IMAGE_ID"
+if [[ ${PP06_VERIFY_ONLY:-} != 1 ]]; then
+  docker image pull "$PG_IMAGE_REF" >/dev/null || die "postgres digest pull failed: $PG_IMAGE_REF"
+  docker image pull "$RUNNER_IMAGE_REF" >/dev/null || die "runner digest pull failed: $RUNNER_IMAGE_REF"
+fi
+verify_image postgres "$PG_IMAGE_REF" "$PG_IMAGE_ID"
+verify_image runner "$RUNNER_IMAGE_REF" "$RUNNER_IMAGE_ID"
+
+# --- Go module cache (networked; builds themselves stay offline) ----------
+cd "$repo"
+export GOTOOLCHAIN=local
+if [[ ${PP06_VERIFY_ONLY:-} != 1 ]]; then
+  "$go_bin" mod download || die "go mod download failed"
+fi
+"$go_bin" mod verify >/dev/null || die "go mod verify failed (module cache integrity)"
+say "module_cache=$("$go_bin" env GOMODCACHE) go_mod_verify=ok"
+GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local CGO_ENABLED=0 "$go_bin" build -o /dev/null ./cmd/charter \
+  || die "offline build of ./cmd/charter failed (module cache incomplete)"
+GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local CGO_ENABLED=0 "$go_bin" build -o /dev/null ./cmd/charter-export-unpack ./cmd/charter-verify \
+  || die "offline build of verifier commands failed (module cache incomplete)"
+say "offline_build=ok GOPROXY=off"
+
+# --- Synthetic offline fixture set ----------------------------------------
+python3 "$repo/scripts/pp06-offline-fixture-gen.py" --check \
+  || die "committed offline fixtures drifted from the deterministic recipe"
+python3 - "$repo/fixtures/pp06-offline" <<'PY' || die "fixture digest mismatch against identity.json"
+import hashlib, json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+identity = json.loads((root / "identity.json").read_text())
+for name, digest in sorted(identity["files"].items()):
+    blob = (root / name).read_bytes()
+    got = "sha256:" + hashlib.sha256(blob).hexdigest()
+    if got != digest:
+        raise SystemExit(f"fixture {name}: {got} != pinned {digest}")
+print("fixture_files_verified=%d fixture_version=%s" % (len(identity["files"]), identity["fixture_version"]))
+PY
+say "offline_fixtures=verified fixture_version=$(python3 -c "import json;print(json.load(open('$repo/fixtures/pp06-offline/identity.json'))['fixture_version'])")"
+
+say "finished=$(date -u +%FT%TZ) result=PREPARED"
+say "tools: PP06_TOOLS=$tools (go at $go_bin, weed at $weed)"
+say "execution remains offline: c09-pilot.sh uses --pull=never and GOPROXY=off; c09-offline.sh runs its verifier with --network none"
