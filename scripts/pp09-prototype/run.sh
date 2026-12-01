@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # PP09 bounded decision-scoped architecture prototype: host-side disposable
-# runner. Starts a disposable pinned PostgreSQL container and executes the
-# container-side runner (scripts/pp09-prototype/run-inner.sh) in the Go
-# toolchain container with the repository, the pinned native binary and a
-# private output directory mounted.
+# runner. Starts a disposable pinned PostgreSQL container, compiles the
+# tagged prototype test binary and the separated-authority daemon
+# (round-3 §6) in the Go toolchain container, provisions the separated
+# authority root under a DEDICATED synthetic identity, runs the authority
+# daemon container, and executes the container-side test runner
+# (scripts/pp09-prototype/run-inner.sh) in the Go toolchain container with
+# the repository, the pinned native binary and a private output directory
+# mounted.
 #
 # usage: run.sh <weed-binary> <absolute-new-private-output-dir>
 # Run only on a disposable synthetic host. No customer records, no
@@ -26,17 +30,44 @@ pgimage=$(docker images --format '{{.ID}} {{.Repository}}:{{.Tag}}' | awk '$2=="
 # the hosted exact-head CI run is the authoritative toolchain result).
 [[ -n $(docker images --format '{{.ID}}' golang:1.26-bookworm) ]] || docker pull golang:1.26-bookworm
 
+# The dedicated synthetic identity for the separated continuity authority
+# (round-3 §6): a synthetic uid owning the authority's key and journal
+# files. The ordinary-domain test process (the mounting user) is denied by
+# the OS on every direct file access; the boundary is enforced, not
+# conventional. No production custody infrastructure: a disposable uid on
+# disposable synthetic topology.
+authuid=4242
+
+# The run directory keeps 0700 (fully private). The separated authority
+# root lives in a traversable temporary location instead (the authority
+# container runs as a different synthetic identity and cannot traverse the
+# mounting identity's private home tree).
 mkdir -m700 "$out"
+authroot=$(mktemp -d /tmp/charter-pp09proto-auth.XXXXXX)
+chmod 0711 "$authroot"
 net=charter-pp09proto
 pg=charter-pp09proto-pg
+authd=charter-pp09proto-authd
 pgpass=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
 cleanup() {
   rc=$?
   trap - EXIT
   set +e
+  docker logs "$authd" > "$out/native/authorityd.log" 2>&1
+  docker rm -f "$authd" >/dev/null 2>&1
   docker rm -f "$pg" >/dev/null 2>&1
   docker network rm "$net" >/dev/null 2>&1
-  printf 'pg_container=%s network=%s\n' "$(docker ps -a --format '{{.ID}} {{.Names}}' | grep -c "$pg" || true)" "$(docker network ls --format '{{.Name}}' | grep -c "^$net$" || true)" > "$out/container-cleanup.txt"
+  # Remove the separated authority root: contents as root (the dedicated
+  # identity's files), ownership back to the mounting user, then the
+  # (empty) directory itself.
+  docker run --rm --user 0 --entrypoint rm -v "$authroot:/a" "$pgimage" -rf /a >/dev/null 2>&1
+  docker run --rm --user 0 --entrypoint chown -v "$authroot:/a" "$pgimage" "$(id -u):$(id -g)" /a >/dev/null 2>&1
+  rmdir -- "$authroot" >/dev/null 2>&1
+  printf 'pg_container=%s network=%s authd_container=%s authroot_absent=%s\n' \
+    "$(docker ps -a --format '{{.ID}} {{.Names}}' | grep -c "$pg" || true)" \
+    "$(docker network ls --format '{{.Name}}' | grep -c "^$net$" || true)" \
+    "$(docker ps -a --format '{{.ID}} {{.Names}}' | grep -c "$authd" || true)" \
+    "$(test ! -e "$authroot" && printf yes || printf no)" > "$out/container-cleanup.txt"
   exit "$rc"
 }
 trap cleanup EXIT
@@ -53,7 +84,8 @@ for i in $(seq 1 60); do
 done
 docker exec "$pg" pg_isready -U pp09proto -d postgres >/dev/null
 
-# The shared ports must be free inside the toolchain container's view.
+# Phase 1 — compile (the tagged test binary and the separated-authority
+# daemon) inside the Go toolchain container as the mounting user.
 docker run --rm --network "$net" --user "$(id -u):$(id -g)" \
   -v "$root:/src:ro" \
   -v "$weed:/opt/weed/weed:ro" \
@@ -62,11 +94,44 @@ docker run --rm --network "$net" --user "$(id -u):$(id -g)" \
   -w /src \
   -e GOCACHE=/out/gocache -e GOMODCACHE=/gomod -e GOTMPDIR=/out/gotmp \
   -e GOPATH=/out/gopath -e HOME=/out/home \
+  -e PP09_PROTO_REPO_HEAD="$(git -C "$root" rev-parse HEAD)" \
+  golang:1.26-bookworm bash scripts/pp09-prototype/run-inner.sh compile
+
+# Round-3 §6 — provision the separated authority root (owned by the
+# dedicated synthetic identity; one-time root-in-helper-container setup)
+# in a traversable temporary location, and start the authority daemon
+# container as that identity with the root mounted at its own absolute
+# path. The RUNTIME boundary between the test process's identity and the
+# authority's identity is enforced by the OS.
+docker run --rm --user 0 --entrypoint chown -v "$authroot:/a" "$pgimage" "$authuid:$authuid" /a
+docker run -d --name "$authd" --user "$authuid" \
+  -v "$authroot:$authroot" \
+  -v "$out/authorityd:$out/authorityd:ro" \
+  --entrypoint "$out/authorityd" "$pgimage" -root "$authroot" >/dev/null
+for i in $(seq 1 40); do
+  if [ -S "$authroot/control.sock" ]; then break; fi
+  sleep 0.5
+done
+[ -S "$authroot/control.sock" ] || { echo 'separated authority daemon not serving' >&2; exit 1; }
+
+# Phase 2 — run the tagged test suite. The authority root is mounted at
+# the same absolute path so the sockets the daemon hands out are valid in
+# the test process's view.
+docker run --rm --network "$net" --user "$(id -u):$(id -g)" \
+  -v "$root:/src:ro" \
+  -v "$weed:/opt/weed/weed:ro" \
+  -v "$out:/out" \
+  -v "$authroot:$authroot" \
+  -v /home/zutfen/go/pkg/mod:/gomod:ro \
+  -w /src \
+  -e GOCACHE=/out/gocache -e GOMODCACHE=/gomod -e GOTMPDIR=/out/gotmp \
+  -e GOPATH=/out/gopath -e HOME=/out/home \
   -e PP09_PROTO_PG_URL="postgres://pp09proto:$pgpass@$pg:5432/postgres?sslmode=disable" \
   -e PP09_PROTO_REPO_HEAD="$(git -C "$root" rev-parse HEAD)" \
   -e PP09_PROTO_TEST_FILTER="${PP09_PROTO_TEST_FILTER:-}" \
+  -e PP09_PROTO_AUTHD_ROOT="$authroot" \
   -e PP09_DEBUG="${PP09_DEBUG:-}" \
-  golang:1.26-bookworm bash scripts/pp09-prototype/run-inner.sh
+  golang:1.26-bookworm bash scripts/pp09-prototype/run-inner.sh run
 rc=$?
-{ go_pinned=$(grep '^go ' "$root/go.mod" | awk '{print $2}'); printf 'weed_sha256=%s\npg_image=%s\ngo_mod_pin=%s\nlocal_toolchain=golang:1.26-bookworm (hosted CI is authoritative)\n' "$want" "$pgimage" "$go_pinned"; } > "$out/pins.txt"
+{ go_pinned=$(grep '^go ' "$root/go.mod" | awk '{print $2}'); printf 'weed_sha256=%s\npg_image=%s\ngo_mod_pin=%s\nlocal_toolchain=golang:1.26-bookworm (hosted CI is authoritative)\nseparated_authority_uid=%s\n' "$want" "$pgimage" "$go_pinned" "$authuid"; } > "$out/pins.txt"
 exit $rc

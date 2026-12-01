@@ -108,7 +108,7 @@ func startRollbackLab(t *testing.T) *rollbackLab {
 		t.Fatalf("rollback ledger: %v", err)
 	}
 	lb.ledger = ledger
-	journal, err := NewJournal(filepath.Join(dir, "journal"), lb.metrics)
+	journal, err := NewJournal(filepath.Join(dir, "journal"), "pp09proto-rb", lb.metrics)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,6 +123,11 @@ func startRollbackLab(t *testing.T) *rollbackLab {
 	// authority; the service's effect-boundary gate is wired automatically
 	// (internal reconciler with continuity).
 	lb.receiver.SetAuthority(journal)
+	// Round-3 §3: the rollback lab's deployment is explicitly initialized
+	// (authority identity + genesis frontier bound to the deployment).
+	if err := lb.service.InitializeContinuity(context.Background()); err != nil {
+		t.Fatalf("rollback continuity initialization: %v", err)
+	}
 	return lb
 }
 
@@ -406,11 +411,12 @@ func TestPP09F7RecoveryBetweenAnchors(t *testing.T) {
 		l.admitOK(t, r)
 	}
 	frontier, err := l.journal.Verify()
-	if err != nil || frontier.Seq != 8 {
+	if err != nil || frontier.Seq != 13 {
 		t.Fatalf("frontier: %v %+v", err, frontier)
 	}
-	// The chain is the anchor sequence: each admission contributes its
-	// write-ahead intent record plus its commit record (round-2 §3), and
+	// The chain is the anchor sequence: after the round-3 genesis record
+	// (seq 1), each admission contributes its write-ahead intent record,
+	// its physical-attempt record and its commit record (rounds 2–3), and
 	// the frontier record is the final commit.
 	if frontier.Kind != "commit" {
 		t.Fatalf("frontier record kind %q, want commit", frontier.Kind)

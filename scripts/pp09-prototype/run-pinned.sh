@@ -37,6 +37,8 @@ go="$out/goroot/go/bin/go"
 [[ -x "$go" ]] || { echo 'pinned toolchain extraction failed' >&2; exit 1; }
 
 pg=pp09pinned-pg$$
+authd=pp09pinned-authd$$
+authuid=4242
 pgport=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
 pgpass=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
 cleanup() {
@@ -50,11 +52,18 @@ cleanup() {
     wait "$pid" 2>/dev/null || true
   fi
   rm -rf -- "$out/native/scratch"
+  docker logs "$authd" > "$out/native/authorityd.log" 2>&1
+  docker rm -f "$authd" >/dev/null 2>&1
   docker rm -f "$pg" >/dev/null 2>&1
+  docker run --rm --user 0 --entrypoint rm -v "${authroot:-/nonexistent}:/a" "$pgimage" -rf /a >/dev/null 2>&1
+  docker run --rm --user 0 --entrypoint chown -v "${authroot:-/nonexistent}:/a" "$pgimage" "$(id -u):$(id -g)" /a >/dev/null 2>&1
+  rmdir -- "${authroot:-/nonexistent}" >/dev/null 2>&1
   listener=0; (exec 3<>/dev/tcp/127.0.0.1/7481) 2>/dev/null && listener=1
-  printf 'pg_container=%s listener7481=%s scratch_absent=%s\n' \
-    "$(docker ps -a --format '{{.ID}} {{.Names}}' | grep -c "$pg" || true)" "$listener" \
-    "$(test ! -e "$out/native/scratch" && printf yes || printf no)" > "$out/cleanup.txt"
+  printf 'pg_container=%s authd_container=%s listener7481=%s scratch_absent=%s authroot_absent=%s\n' \
+    "$(docker ps -a --format '{{.ID}} {{.Names}}' | grep -c "$pg" || true)" \
+    "$(docker ps -a --format '{{.ID}} {{.Names}}' | grep -c "$authd" || true)" "$listener" \
+    "$(test ! -e "$out/native/scratch" && printf yes || printf no)" \
+    "$(test ! -e "${authroot:-/nonexistent}" && printf yes || printf no)" > "$out/cleanup.txt"
   exit "$rc"
 }
 trap cleanup EXIT
@@ -129,6 +138,31 @@ if (( ready == 0 )) && grep -q "ready to use" "$out/native/server.log" 2>/dev/nu
 (cd "$root" && "$go" run scripts/pp09-prototype/provision.go) > "$out/native/provision.log" 2>&1
 grep -q "bucket ready" "$out/native/provision.log" || { echo 'bucket provisioning failed' >&2; cat "$out/native/provision.log" >&2; exit 1; }
 
+# Round-3 §6 — the separated continuity authority, pinned-toolchain-built:
+# the daemon is compiled as a static binary with the EXACT pinned
+# toolchain, the authority root is owned by a DEDICATED synthetic identity
+# in a traversable temporary location (one-time root-in-helper-container
+# setup; the private output tree stays 0700), and the daemon runs in its
+# own container as that identity. The RUNTIME boundary between the
+# host-side test process's identity and the authority's identity is
+# enforced by the OS.
+(cd "$root" && CGO_ENABLED=0 "$go" build -tags pp09proto -o "$out/authorityd" ./internal/pp09proto/authorityd/) || { echo 'authorityd compile failed' >&2; exit 1; }
+chmod 0755 "$out/authorityd"
+authroot=$(mktemp -d /tmp/pp09pinned-auth.$$-XXXXXX)
+chmod 0711 "$authroot"
+docker run --rm --user 0 --entrypoint chown -v "$authroot:/a" "$pgimage" "$authuid:$authuid" /a
+docker run -d --name "$authd" --user "$authuid" \
+  -v "$authroot:$authroot" \
+  -v "$out/authorityd:$out/authorityd:ro" \
+  --entrypoint "$out/authorityd" "$pgimage" -root "$authroot" >/dev/null
+authd_ready=0
+for i in $(seq 1 40); do
+  if [ -S "$authroot/control.sock" ]; then authd_ready=1; break; fi
+  sleep 0.5
+done
+(( authd_ready == 1 )) || { echo 'separated authority daemon not serving' >&2; exit 1; }
+export PP09_PROTO_AUTHD_ROOT="$authroot"
+
 # Bounded pinned-toolchain tagged validation: vet + compile + test.
 vet_rc=0; compile_rc=0; suite_rc=0
 {
@@ -139,8 +173,9 @@ vet_rc=0; compile_rc=0; suite_rc=0
   echo "go_tarball_sha256=$want_go (official go.dev go1.24.7.linux-amd64)"
   echo "weed_sha256=$want_weed"
   echo "pg_image=$pgimage"
+  echo "separated_authority_uid=$authuid"
   echo "=== TAGGED VET ==="
-  (cd "$root" && "$go" vet -tags pp09proto ./internal/pp09proto/) && echo VET_OK || vet_rc=$?
+  (cd "$root" && "$go" vet -tags pp09proto ./internal/pp09proto/ ./internal/pp09proto/authorityd/) && echo VET_OK || vet_rc=$?
   echo "=== TAGGED COMPILE ==="
   (cd "$root" && "$go" test -tags pp09proto -c -o "$out/prototype-pinned.test" ./internal/pp09proto) && echo COMPILE_OK || compile_rc=$?
   echo "=== TAGGED TEST SUITE (pinned toolchain) ==="

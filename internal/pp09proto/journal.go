@@ -42,14 +42,24 @@ import (
 // independently durable write-ahead intent appended and verified BEFORE any
 // native staging write; "terminal" records bind independently observed
 // terminal head transitions.
+//
+// Round-3 independent frontier (charter §3): every record is stamped with
+// the DEPLOYMENT identity the authority serves, and an "init" genesis record
+// (bound explicitly by the deployment's initialization) makes a bound
+// deployment's authority state non-empty by construction — an absent or
+// empty chain for a bound deployment is MISSING state, never a fresh zero
+// frontier. "attempt" records are the independently durable count of
+// physical native write attempts at an intent's exact coordinate (the
+// bounded physical-attempt envelope, charter §4).
 type Journal struct {
-	dir    string
-	path   string
-	priv   ed25519.PrivateKey
-	pub    ed25519.PublicKey
-	mu     sync.Mutex
-	f      *os.File
-	broken bool // set when an append fails mid-write (injected durability fault)
+	dir        string
+	path       string
+	deployment string
+	priv       ed25519.PrivateKey
+	pub        ed25519.PublicKey
+	mu         sync.Mutex
+	f          *os.File
+	broken     bool // set when an append fails mid-write (injected durability fault)
 
 	metrics *Metrics
 }
@@ -57,9 +67,14 @@ type Journal struct {
 // JournalRecord is one durable continuity record.
 type JournalRecord struct {
 	Seq   int64  `json:"seq"`
-	Kind  string `json:"kind"` // "commit" | "intent" | "epoch" | "incident" | "terminal"
+	Kind  string `json:"kind"` // "init" | "commit" | "intent" | "attempt" | "epoch" | "incident" | "terminal"
 	OpID  string `json:"op_id,omitempty"`
 	Epoch int64  `json:"epoch"`
+
+	// Deployment is the deployment identity this record is bound to
+	// (round-3 §3: the authority identity and frontier are bound to the
+	// deployment; records of any other deployment fail verification).
+	Deployment string `json:"deployment,omitempty"`
 
 	// Commitment binding.
 	LogicalDigest   string `json:"logical_digest,omitempty"`
@@ -75,6 +90,14 @@ type JournalRecord struct {
 
 	// Terminal head transitions (independently observed).
 	Terminal *TerminalData `json:"terminal,omitempty"`
+
+	// Genesis initialization (round-3 §3: binds the authority identity to
+	// the deployment; appended only by the explicit initialization path).
+	Init *InitData `json:"init,omitempty"`
+
+	// Physical write attempt (round-3 §4: durable attempt accounting for
+	// the bounded physical-attempt envelope).
+	Attempt *AttemptData `json:"attempt,omitempty"`
 
 	// Epoch transfers.
 	NewEpoch int64  `json:"new_epoch,omitempty"`
@@ -144,6 +167,21 @@ type TerminalData struct {
 	Head   int64  `json:"head"`
 }
 
+// InitData is the genesis record binding the authority identity to the
+// deployment (round-3 §3: explicitly authorized fresh initialization).
+type InitData struct {
+	Deployment   string `json:"deployment"`
+	AuthorityPub string `json:"authority_pub"`
+}
+
+// AttemptData is the independently durable record of one physical native
+// write attempt at an intent's exact coordinate (round-3 §4: the bounded
+// physical-attempt envelope).
+type AttemptData struct {
+	Key     string `json:"key"`
+	Attempt int64  `json:"attempt"`
+}
+
 // PlannedRef is one expected reference binding.
 type PlannedRef struct {
 	Key       string `json:"key"`
@@ -168,8 +206,14 @@ type IncidentReceipt struct {
 }
 
 // NewJournal opens (creating if needed) the journal at dir, generating the
-// authority's isolated synthetic credential if absent.
-func NewJournal(dir string, m *Metrics) (*Journal, error) {
+// authority's isolated synthetic credential if absent. The deployment
+// identity stamps every appended record and verification requires every
+// record to carry it (round-3 §3). Physically recreating files does NOT
+// resurrect continuity for a bound deployment: an empty chain under a
+// surviving deployment binding is classified as missing state by the
+// deployment-side continuity assessment, and a regenerated authority key
+// fails the bound authority-identity check.
+func NewJournal(dir string, deployment string, m *Metrics) (*Journal, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
@@ -178,12 +222,19 @@ func NewJournal(dir string, m *Metrics) (*Journal, error) {
 	if err != nil {
 		return nil, err
 	}
-	j := &Journal{dir: dir, path: path, f: f, metrics: m}
+	j := &Journal{dir: dir, path: path, deployment: deployment, f: f, metrics: m}
 	if err := j.loadAuthorityKey(); err != nil {
 		_ = f.Close()
 		return nil, err
 	}
 	return j, nil
+}
+
+// Deployment reports the deployment identity this authority serves.
+func (j *Journal) Deployment() string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.deployment
 }
 
 // loadAuthorityKey loads or generates the authority's isolated credential
@@ -285,6 +336,9 @@ func (j *Journal) Append(r JournalRecord) (JournalRecord, error) {
 	r.Seq = int64(len(records)) + 1
 	r.PriorFrontier = r.Seq - 1
 	r.Time = time.Now().UTC()
+	if j.deployment != "" {
+		r.Deployment = j.deployment
+	}
 	if r.Chain, err = chainDigest(records, r); err != nil {
 		return r, err
 	}
@@ -351,6 +405,7 @@ func injectedPartial(r JournalRecord) int {
 
 var (
 	errJournalUnavailable = errors.New("journal: independent authority unavailable")
+	errJournalMissing     = errors.New("journal: authority state missing (no journal chain)")
 	errJournalInterrupted = errors.New("journal: append interrupted before durability")
 	errJournalChain       = errors.New("journal: continuity chain verification failed")
 	errJournalAuthority   = errors.New("journal: authority signature verification failed")
@@ -358,6 +413,11 @@ var (
 
 // IsUnavailable reports whether err is the unavailability sentinel.
 func IsUnavailable(err error) bool { return errors.Is(err, errJournalUnavailable) }
+
+// IsMissingState reports whether err is the missing-authority-state
+// sentinel (round-3 §3: distinct from unavailability and from a verified
+// empty frontier).
+func IsMissingState(err error) bool { return errors.Is(err, errJournalMissing) }
 
 // IsInterrupted reports whether err is the interrupted-append sentinel.
 func IsInterrupted(err error) bool { return errors.Is(err, errJournalInterrupted) }
@@ -453,6 +513,24 @@ func (j *Journal) Intents() ([]JournalRecord, error) {
 	return out, nil
 }
 
+// Attempts returns the independently durable count of physical native
+// write attempts recorded for opID (round-3 §4: the bounded
+// physical-attempt envelope is enforced from this count, so it survives
+// ledger loss, crashes and recovery).
+func (j *Journal) Attempts(opID string) (int64, error) {
+	records, err := j.Records()
+	if err != nil {
+		return 0, err
+	}
+	var n int64
+	for _, r := range records {
+		if r.Kind == "attempt" && r.OpID == opID {
+			n++
+		}
+	}
+	return n, nil
+}
+
 // GoverningEpoch derives the current governing epoch from the journal's
 // governing-state records: the highest recorded epoch transfer, or the
 // initial epoch (1) when no transfer has been journaled.
@@ -517,6 +595,13 @@ func (j *Journal) recordsLocked() ([]JournalRecord, error) {
 	}
 	data, err := os.ReadFile(j.path)
 	if err != nil {
+		if os.IsNotExist(err) {
+			// The authority's durable state does not exist. Distinct from
+			// unavailability (an explicitly lost/reset authority) and from a
+			// verified empty chain: a bound deployment treats this as
+			// MISSING state (round-3 §3), never as a fresh zero frontier.
+			return nil, errJournalMissing
+		}
 		return nil, err
 	}
 	truncatedTail := len(data) > 0 && data[len(data)-1] != '\n'
@@ -536,7 +621,7 @@ func (j *Journal) recordsLocked() ([]JournalRecord, error) {
 			}
 			return nil, fmt.Errorf("%w: unparseable record at position %d", errJournalChain, i+1)
 		}
-		if err := verifyRecord(records, r, j.pub); err != nil {
+		if err := verifyRecord(records, r, j.pub, j.deployment); err != nil {
 			return nil, err
 		}
 		records = append(records, r)
@@ -544,14 +629,17 @@ func (j *Journal) recordsLocked() ([]JournalRecord, error) {
 	return records, nil
 }
 
-// verifyRecord checks one record's chain linkage, digest and authority
-// signature against the verified prefix.
-func verifyRecord(prev []JournalRecord, r JournalRecord, pub ed25519.PublicKey) error {
+// verifyRecord checks one record's chain linkage, digest, deployment
+// binding and authority signature against the verified prefix.
+func verifyRecord(prev []JournalRecord, r JournalRecord, pub ed25519.PublicKey, deployment string) error {
 	if r.Seq != int64(len(prev)+1) {
 		return fmt.Errorf("%w: seq %d at position %d", errJournalChain, r.Seq, len(prev)+1)
 	}
 	if len(prev) > 0 && r.PriorFrontier != prev[len(prev)-1].Seq {
 		return fmt.Errorf("%w: frontier gap before seq %d", errJournalChain, r.Seq)
+	}
+	if deployment != "" && r.Deployment != deployment {
+		return fmt.Errorf("%w: record %d is bound to deployment %q, not %q", errJournalChain, r.Seq, r.Deployment, deployment)
 	}
 	want, err := chainDigest(prev, r)
 	if err != nil || want != r.Chain {
@@ -580,16 +668,19 @@ func chainDigest(prev []JournalRecord, r JournalRecord) (string, error) {
 		Kind       string           `json:"kind"`
 		OpID       string           `json:"op_id,omitempty"`
 		Epoch      int64            `json:"epoch"`
+		Deployment string           `json:"deployment,omitempty"`
 		Logical    string           `json:"logical_digest,omitempty"`
 		HeadAfter  int64            `json:"head_after,omitempty"`
 		Governing  string           `json:"governing_digest,omitempty"`
 		Transition *TransitionData  `json:"transition,omitempty"`
 		Intent     *IntentData      `json:"intent,omitempty"`
 		Terminal   *TerminalData    `json:"terminal,omitempty"`
+		Init       *InitData        `json:"init,omitempty"`
+		Attempt    *AttemptData     `json:"attempt,omitempty"`
 		NewEpoch   int64            `json:"new_epoch,omitempty"`
 		NewOwner   string           `json:"new_owner,omitempty"`
 		Incident   *IncidentReceipt `json:"incident,omitempty"`
-	}{r.Kind, r.OpID, r.Epoch, r.LogicalDigest, r.HeadAfter, r.GoverningDigest, r.Transition, r.Intent, r.Terminal, r.NewEpoch, r.NewOwner, r.Incident})
+	}{r.Kind, r.OpID, r.Epoch, r.Deployment, r.LogicalDigest, r.HeadAfter, r.GoverningDigest, r.Transition, r.Intent, r.Terminal, r.Init, r.Attempt, r.NewEpoch, r.NewOwner, r.Incident})
 	if err != nil {
 		return "", err
 	}

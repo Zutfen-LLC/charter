@@ -60,7 +60,7 @@ func newLab(t *testing.T) *lab {
 		t.Fatalf("native: %v", err)
 	}
 	l.native = native
-	journal, err := NewJournal(filepath.Join(dir, "journal"), metrics)
+	journal, err := NewJournal(filepath.Join(dir, "journal"), deployment, metrics)
 	if err != nil {
 		t.Fatalf("journal: %v", err)
 	}
@@ -83,6 +83,13 @@ func newLab(t *testing.T) *lab {
 	l.service.ContainmentCheck = func(tenant, turn string) bool { return l.monitor.Quarantined(tenant + "/" + turn) }
 	l.monitor = NewMonitor(l.reconciler, journal, filepath.Join(dir, "operator", "notifications.jsonl"), metrics)
 	l.reconciler.QuarantineCheck = l.monitor.Quarantined
+	// Round-3 §3: every fresh lab deployment performs the EXPLICITLY
+	// AUTHORIZED continuity initialization (authority identity + genesis
+	// frontier bound to the deployment). Ordinary operation on an unbound
+	// deployment refuses.
+	if err := l.service.InitializeContinuity(ctx); err != nil {
+		t.Fatalf("continuity initialization: %v", err)
+	}
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()

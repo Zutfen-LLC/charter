@@ -65,7 +65,10 @@ SET search_path TO v2;
 CREATE TABLE ledger_meta(
   deployment text PRIMARY KEY,
   authority_epoch bigint NOT NULL,
-  owner text NOT NULL
+  owner text NOT NULL,
+  continuity_pub text NOT NULL DEFAULT '',
+  continuity_frontier bigint NOT NULL DEFAULT 0,
+  continuity_chain text NOT NULL DEFAULT ''
 );
 CREATE TABLE turns(
   tenant text NOT NULL,
@@ -239,6 +242,67 @@ func (l *Ledger) Pool() *pgxpool.Pool { return l.pool }
 func (l *Ledger) InitDeployment(ctx context.Context, owner string, epoch int64) error {
 	_, err := l.pool.Exec(ctx, `INSERT INTO ledger_meta(deployment, authority_epoch, owner) VALUES($1,$2,$3) ON CONFLICT (deployment) DO NOTHING`, l.deployment, epoch, owner)
 	return err
+}
+
+// ContinuityBinding is the deployment's durable binding of the independent
+// continuity authority (round-3 §3): the authority's public verification
+// key (identity), the highest acknowledged frontier sequence and its chain
+// digest. The binding lives in the ordinary ledger domain — the journal
+// cannot vouch for its own currency — and survives ledger restores as part
+// of the logical state (the common-mode joint-restore limitation is
+// explicitly disclosed, not solved here).
+type ContinuityBindingRow struct {
+	Pub      string
+	Frontier int64
+	Chain    string
+	Bound    bool
+}
+
+// ContinuityBinding loads the deployment's continuity binding.
+func (l *Ledger) ContinuityBinding(ctx context.Context) (*ContinuityBindingRow, error) {
+	var pub, chain string
+	var frontier int64
+	err := l.pool.QueryRow(ctx, `SELECT continuity_pub, continuity_frontier, continuity_chain FROM ledger_meta WHERE deployment=$1`, l.deployment).
+		Scan(&pub, &frontier, &chain)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return &ContinuityBindingRow{Bound: false}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &ContinuityBindingRow{Pub: pub, Frontier: frontier, Chain: chain, Bound: frontier > 0 || pub != ""}, nil
+}
+
+// BindContinuity establishes the deployment's continuity binding at
+// explicit initialization (round-3 §3): the authority identity and the
+// genesis frontier are written once and immutably — rebinding a bound
+// deployment refuses.
+func (l *Ledger) BindContinuity(ctx context.Context, pub string, frontier int64, chain string) error {
+	if pub == "" || frontier <= 0 {
+		return errors.New("pp09proto: continuity binding requires an authority identity and a non-empty genesis frontier")
+	}
+	tag, err := l.pool.Exec(ctx, `UPDATE ledger_meta SET continuity_pub=$2, continuity_frontier=$3, continuity_chain=$4 WHERE deployment=$1 AND continuity_pub='' AND continuity_frontier=0`, l.deployment, pub, frontier, chain)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return errors.New("pp09proto: deployment already bound to a continuity authority (explicit initialization is once-only)")
+	}
+	return nil
+}
+
+// AdvanceContinuityFrontier raises the deployment's acknowledged frontier
+// (a lower bound on the true journal frontier, updated only through
+// verified append readback; monotonic — never lowered).
+func (l *Ledger) AdvanceContinuityFrontier(ctx context.Context, frontier int64, chain string) error {
+	tag, err := l.pool.Exec(ctx, `UPDATE ledger_meta SET continuity_frontier=$2, continuity_chain=$3 WHERE deployment=$1 AND continuity_frontier<=$2 AND continuity_pub<>''`, l.deployment, frontier, chain)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return errors.New("pp09proto: continuity frontier not advanced (deployment unbound or frontier regression refused)")
+	}
+	return nil
 }
 
 // CurrentEpoch returns the authority epoch and owner.
@@ -688,6 +752,42 @@ func (l *Ledger) Refs(ctx context.Context, tenant string) ([]RefRow, error) {
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// RefsFor returns the committed reference bindings for one admission
+// coordinate (round-3 §2: exact-agreement of the ledger reference index
+// against the journal-proven reference set).
+func (l *Ledger) RefsFor(ctx context.Context, tenant, turn, slot string) ([]PlannedRef, error) {
+	rows, err := l.pool.Query(ctx, `SELECT ref_key, ref_version FROM turn_refs WHERE tenant=$1 AND turn=$2 AND slot=$3 ORDER BY ref_key, ref_version`, tenant, turn, slot)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PlannedRef
+	for rows.Next() {
+		var p PlannedRef
+		if err := rows.Scan(&p.Key, &p.VersionID); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// AdmissionByEvidence loads the committed member that owns the exact native
+// evidence identity (key, version) — the reverse-direction lookup for
+// shared-reference evidence verification (round-3 §2).
+func (l *Ledger) AdmissionByEvidence(ctx context.Context, key, versionID string) (*AdmissionRow, error) {
+	var a AdmissionRow
+	err := l.pool.QueryRow(ctx, `SELECT tenant, turn, slot, op_id, request_id, request_digest, subject_digest, key, version_id, payload_digest, sequence, epoch, bytes, fixture FROM admissions WHERE key=$1 AND version_id=$2`, key, versionID).
+		Scan(&a.Tenant, &a.Turn, &a.Slot, &a.OpID, &a.RequestID, &a.RequestDigest, &a.SubjectDigest, &a.Key, &a.VersionID, &a.PayloadDigest, &a.Sequence, &a.Epoch, &a.Bytes, &a.Fixture)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &a, nil
 }
 
 // PendingReservations lists reservations that are expected inventory.

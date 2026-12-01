@@ -27,6 +27,11 @@ type AuthorityView interface {
 // durable, attributable records. Effect-log append and fsync errors are
 // never ignored: no effect is acknowledged without durable recording. No
 // external network is involved.
+// Round-3 §§3/§5: the boundary also enforces CURRENT authority freshness —
+// a grant is refused when the current verified authority frontier has
+// REGRESSED below a previously authorized effect (the durable effect log
+// is the independent bound), so a historical verified commitment alone is
+// never current authorization for an effect.
 type Receiver struct {
 	dir   string
 	path  string
@@ -36,6 +41,11 @@ type Receiver struct {
 	drop  map[string]int // opID -> remaining ACK drops
 
 	authority AuthorityView
+
+	// maxEffectSeq is the highest journal sequence of any durably recorded
+	// effect (reconstructed from the durable log on open; the independent
+	// freshness bound at this boundary).
+	maxEffectSeq int64
 
 	// failAppends arms n effect-log append failures (test hook).
 	failAppends int
@@ -59,7 +69,9 @@ type Grant struct {
 }
 
 // NewReceiver opens (creating if needed) the receiver at dir with the
-// initial epoch.
+// initial epoch, reconstructing the independent freshness bound (the
+// highest journal sequence of any durably recorded effect) from the
+// durable effect log.
 func NewReceiver(dir string, initialEpoch int64, m *Metrics) (*Receiver, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
@@ -69,7 +81,34 @@ func NewReceiver(dir string, initialEpoch int64, m *Metrics) (*Receiver, error) 
 	if err != nil {
 		return nil, err
 	}
-	return &Receiver{dir: dir, path: path, f: f, epoch: initialEpoch, drop: map[string]int{}, metrics: m}, nil
+	r := &Receiver{dir: dir, path: path, f: f, epoch: initialEpoch, drop: map[string]int{}, metrics: m}
+	r.maxEffectSeq = r.maxRecordedSeq()
+	return r, nil
+}
+
+// maxRecordedSeq scans the durable effect log for the highest journal
+// sequence of any executed (non-duplicate) effect — the independent
+// freshness bound at this boundary. An unreadable log leaves the bound at
+// the in-memory value (dispatch still fails closed on the log read).
+func (r *Receiver) maxRecordedSeq() int64 {
+	data, err := os.ReadFile(r.path)
+	if err != nil {
+		return 0
+	}
+	var max int64
+	for _, line := range splitLines(data) {
+		if len(line) == 0 {
+			continue
+		}
+		var e EffectRecord
+		if json.Unmarshal(line, &e) != nil || e.Dup {
+			continue
+		}
+		if e.Grant.JournalSeq > max {
+			max = e.Grant.JournalSeq
+		}
+	}
+	return max
 }
 
 // SetAuthority wires the independent continuity authority used to verify
@@ -146,13 +185,14 @@ var (
 	errDuplicate           = errors.New("receiver: grant already consumed (duplicate execution refused)")
 	errUnknownGrant        = errors.New("receiver: unknown grant")
 	errUnverifiedCommit    = errors.New("receiver: no verified authorized commitment for grant")
+	errAuthorityRegressed  = errors.New("receiver: current authority frontier regressed below a previously authorized effect")
 	errEffectLogUnverifier = errors.New("receiver: effect log unreadable (uncertain observation)")
 	errEffectLogAppend     = errors.New("receiver: effect-log append failed; effect not durably recorded")
 )
 
 // IsStaleEpoch, IsDuplicate, IsUnknownGrant, IsUnverifiedCommitment,
-// IsEffectLogUncertain and IsEffectLogAppendFailure classify receiver
-// refusals.
+// IsAuthorityRegressed, IsEffectLogUncertain and IsEffectLogAppendFailure
+// classify receiver refusals.
 func IsStaleEpoch(err error) bool { return errors.Is(err, errStaleEpoch) }
 func IsDuplicate(err error) bool  { return errors.Is(err, errDuplicate) }
 func IsUnknownGrant(err error) bool {
@@ -160,6 +200,9 @@ func IsUnknownGrant(err error) bool {
 }
 func IsUnverifiedCommitment(err error) bool {
 	return errors.Is(err, errUnverifiedCommit)
+}
+func IsAuthorityRegressed(err error) bool {
+	return errors.Is(err, errAuthorityRegressed)
 }
 func IsEffectLogUncertain(err error) bool { return errors.Is(err, errEffectLogUnverifier) }
 func IsEffectLogAppendFailure(err error) bool {
@@ -170,25 +213,30 @@ func IsEffectLogAppendFailure(err error) bool {
 // commitment from the independent authority: the verified journal records
 // must contain the commit record binding this grant's operation ID, journal
 // sequence and exact commit digest. A parseable record is not a verified
-// commitment; present membership coordinates prove nothing here.
-func (r *Receiver) verifyCommitmentLocked(g Grant) error {
+// commitment; present membership coordinates prove nothing here. It
+// returns the current verified frontier sequence alongside the verdict.
+func (r *Receiver) verifyCommitmentLocked(g Grant) (int64, error) {
 	if r.authority == nil {
-		return fmt.Errorf("%w: continuity authority not wired", errUnverifiedCommit)
+		return 0, fmt.Errorf("%w: continuity authority not wired", errUnverifiedCommit)
 	}
 	records, err := r.authority.VerifiedRecords()
 	if err != nil {
-		return fmt.Errorf("%w: continuity authority unreadable: %v", errUnverifiedCommit, err)
+		return 0, fmt.Errorf("%w: continuity authority unreadable: %v", errUnverifiedCommit, err)
 	}
+	var frontier int64
 	for _, rec := range records {
+		if rec.Seq > frontier {
+			frontier = rec.Seq
+		}
 		if rec.Kind != "commit" || rec.OpID != g.OpID {
 			continue
 		}
 		if rec.Seq != g.JournalSeq || rec.LogicalDigest != g.CommitDigest {
-			return fmt.Errorf("%w: commitment binding mismatch for op %s (journal seq %d, digest %s)", errUnverifiedCommit, g.OpID, rec.Seq, rec.LogicalDigest)
+			return frontier, fmt.Errorf("%w: commitment binding mismatch for op %s (journal seq %d, digest %s)", errUnverifiedCommit, g.OpID, rec.Seq, rec.LogicalDigest)
 		}
-		return nil
+		return frontier, nil
 	}
-	return fmt.Errorf("%w: no commit record for op %s", errUnverifiedCommit, g.OpID)
+	return frontier, fmt.Errorf("%w: no commit record for op %s", errUnverifiedCommit, g.OpID)
 }
 
 // Dispatch consumes the grant exactly once. The protected boundary checks,
@@ -222,14 +270,24 @@ func (r *Receiver) Dispatch(g Grant) error {
 		r.metrics.add("receiver_duplicate_refusals", 1)
 		return errDuplicate
 	}
-	// Exact operation-bound authorized commitment.
-	if err := r.verifyCommitmentLocked(g); err != nil {
+	// Exact operation-bound authorized commitment, then CURRENT-frontier
+	// freshness (round-3 §§3/§5): the verified authority frontier may not
+	// have regressed below a previously authorized effect.
+	frontier, cerr := r.verifyCommitmentLocked(g)
+	if cerr != nil {
 		r.metrics.add("receiver_unverified_commitment_refusals", 1)
-		return err
+		return cerr
+	}
+	if frontier < r.maxEffectSeq {
+		r.metrics.add("receiver_authority_regressed_refusals", 1)
+		return fmt.Errorf("%w: verified frontier %d is below the highest durably authorized effect sequence %d", errAuthorityRegressed, frontier, r.maxEffectSeq)
 	}
 	if err := r.appendLocked(EffectRecord{Grant: g, Time: time.Now().UTC()}); err != nil {
 		r.metrics.add("receiver_effect_log_append_failures", 1)
 		return fmt.Errorf("%w: %v", errEffectLogAppend, err)
+	}
+	if g.JournalSeq > r.maxEffectSeq {
+		r.maxEffectSeq = g.JournalSeq
 	}
 	r.metrics.add("receiver_effects", 1)
 	if r.drop[g.OpID] > 0 {

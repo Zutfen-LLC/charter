@@ -22,7 +22,7 @@ import (
 type Service struct {
 	Ledger   *Ledger
 	Native   *Native
-	Journal  *Journal
+	Journal  Continuity
 	Receiver *Receiver
 	Metrics  *Metrics
 
@@ -43,7 +43,7 @@ type Service struct {
 }
 
 // NewService assembles a protocol service over the given authorities.
-func NewService(l *Ledger, n *Native, j *Journal, r *Receiver, m *Metrics) *Service {
+func NewService(l *Ledger, n *Native, j Continuity, r *Receiver, m *Metrics) *Service {
 	rec := NewReconciler(l, n, m)
 	rec.SetContinuity(j)
 	return &Service{Ledger: l, Native: n, Journal: j, Receiver: r, Metrics: m, Integrity: rec, crashAt: map[string]bool{}}
@@ -118,26 +118,74 @@ func requestDigest(req AdmitRequest) string {
 // may proceed until recovery reconciles the missing expected membership.
 var ErrStaleAuthority = errors.New("pp09proto: stale authority: ledger behind the independent frontier; recovery required")
 
-// continuityGate refuses new effect-enabling work while the independent
-// journal is unverified or proves commits the ledger has lost. The ledger
-// being AHEAD of the journal (committed but not yet journaled) is the
-// normal crash window and passes; the journal being ahead is a stale copy.
-func (s *Service) continuityGate(ctx context.Context) error {
-	commits, err := s.Journal.Commits()
+// InitializeContinuity performs the EXPLICITLY AUTHORIZED fresh
+// initialization (round-3 §3): the journal must be a fresh empty authority,
+// a genesis record binding the authority identity to the deployment is
+// appended and verified by readback, and the deployment's continuity
+// binding (authority identity + genesis frontier) is written durably in the
+// ledger. Initialization is once-only; a bound deployment never
+// auto-bootstraps from recreated or foreign authority state.
+func (s *Service) InitializeContinuity(ctx context.Context) error {
+	binding, err := s.Ledger.ContinuityBinding(ctx)
 	if err != nil {
-		return fmt.Errorf("pp09proto: continuity unverified: %w", err)
+		return err
 	}
-	for _, rec := range commits {
-		if rec.Transition == nil {
-			continue
+	if binding.Bound {
+		return errors.New("pp09proto: deployment already bound to a continuity authority (initialization is once-only)")
+	}
+	records, err := s.Journal.Records()
+	if err != nil {
+		return fmt.Errorf("pp09proto: authority state unestablishable at initialization: %w", err)
+	}
+	if len(records) != 0 {
+		return errors.New("pp09proto: cannot initialize over a non-empty authority chain (fresh initialization requires an empty journal)")
+	}
+	if dep := s.Journal.Deployment(); dep != "" && dep != s.Ledger.Deployment() {
+		return fmt.Errorf("pp09proto: authority serves deployment %q, not %q", dep, s.Ledger.Deployment())
+	}
+	rec, err := s.Journal.Append(JournalRecord{
+		Kind: "init",
+		Init: &InitData{Deployment: s.Ledger.Deployment(), AuthorityPub: s.Journal.AuthorityPubHex()},
+	})
+	if err != nil {
+		return fmt.Errorf("pp09proto: genesis record append failed: %w", err)
+	}
+	frontier, err := s.Journal.Verify()
+	if err != nil {
+		return fmt.Errorf("pp09proto: genesis readback verification failed: %w", err)
+	}
+	if frontier.Seq != rec.Seq || frontier.Kind != "init" {
+		return errors.New("pp09proto: genesis readback did not confirm the initialization record")
+	}
+	if err := s.Ledger.BindContinuity(ctx, s.Journal.AuthorityPubHex(), rec.Seq, rec.Chain); err != nil {
+		return err
+	}
+	s.Metrics.add("continuity_initializations", 1)
+	return nil
+}
+
+// continuityGate refuses new effect-enabling work unless the deployment's
+// independent continuity is CURRENT and the ordinary domain's committed
+// state agrees exactly with the independently committed state (round-3
+// §§2–4). The ledger being AHEAD of the journal (committed but not yet
+// journaled) remains the normal crash window and passes; the journal being
+// behind the acknowledged frontier is a stale prefix and refuses;
+// unaccounted pending intents (round-3 §4) refuse until recovery
+// reconciles them.
+func (s *Service) continuityGate(ctx context.Context) error {
+	refusals, err := continuityRefusals(ctx, s.Ledger, s.Journal)
+	if err != nil {
+		return fmt.Errorf("pp09proto: continuity unestablishable: %w", err)
+	}
+	for _, r := range refusals {
+		if s.Metrics != nil {
+			s.Metrics.add("continuity_gate_refusals", 1)
 		}
-		adm, err := s.Ledger.Admission(ctx, rec.Transition.Tenant, rec.Transition.Turn, rec.Transition.Slot)
-		if err != nil {
-			return err
+		// The missing-membership class keeps its historical sentinel.
+		if strings.Contains(r, "missing expected membership") {
+			return fmt.Errorf("%w: %s", ErrStaleAuthority, r)
 		}
-		if adm == nil {
-			return fmt.Errorf("%w: missing expected membership for committed op %s (journal seq %d)", ErrStaleAuthority, rec.OpID, rec.Seq)
-		}
+		return fmt.Errorf("%w: %s", ErrContinuityNotCurrent, r)
 	}
 	return nil
 }
@@ -289,16 +337,26 @@ func (s *Service) reserve(ctx context.Context, req AdmitRequest) (*ReservationRo
 // Round-2 §3: an independently durable write-ahead INTENT (verified by
 // readback) must exist BEFORE the native write; zero native staging occurs
 // while the intent barrier is unavailable or unverified.
+// Round-3 §4: the bounded physical-attempt envelope is enforced from the
+// independently durable attempt count — each physical write attempt at the
+// intent's exact coordinate is journaled BEFORE the write, and staging
+// refuses once the count reaches the intent's MaxPhysicalWrites bound
+// (the bound holds across crashes, retries and ledger loss because the
+// count lives in the authority domain).
 func (s *Service) stage(ctx context.Context, res *ReservationRow, req AdmitRequest) (*stagedAdmission, error) {
 	key := Key(s.Ledger.Deployment(), res.Tenant, res.Turn, res.Slot)
 	head, _, err := s.Ledger.TurnHead(ctx, res.Tenant, res.Turn)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.writeIntent(ctx, res, key, head); err != nil {
+	intent, err := s.writeIntent(ctx, res, key, head)
+	if err != nil {
 		return nil, err
 	}
 	if err := s.crash("after_intent"); err != nil {
+		return nil, err
+	}
+	if err := s.recordWriteAttempt(ctx, res, key, intent); err != nil {
 		return nil, err
 	}
 	pred := digestHex([]byte(fmt.Sprintf("%s:%s:%s:%d", res.Tenant, res.Turn, "head", head)))
@@ -321,11 +379,34 @@ func (s *Service) stage(ctx context.Context, res *ReservationRow, req AdmitReque
 		if errors.As(err, &ambiguous) {
 			// Conservative lost-ACK resolution: the complete
 			// exact-coordinate observation decides; never assume.
-			return s.resolveLostACK(ctx, res, req, key, body, m)
+			return s.resolveLostACK(ctx, res, req, key, body, m, intent)
 		}
 		return nil, fmt.Errorf("pp09proto: staging refused: %w", err)
 	}
 	return s.stagedFrom(ctx, res, req, key, body, m, versionID)
+}
+
+// recordWriteAttempt durably accounts one physical native write attempt at
+// the intent's exact coordinate BEFORE the write, refusing once the
+// independently recorded attempt count reaches the intent's bounded
+// envelope (round-3 §4).
+func (s *Service) recordWriteAttempt(ctx context.Context, res *ReservationRow, key string, intent *IntentData) error {
+	attempts, err := s.Journal.Attempts(res.OpID)
+	if err != nil {
+		return fmt.Errorf("pp09proto: physical-attempt envelope unestablishable, staging refused: %w", err)
+	}
+	if attempts >= intent.MaxPhysicalWrites {
+		s.Metrics.add("physical_attempt_envelope_refusals", 1)
+		return fmt.Errorf("pp09proto: bounded physical-attempt envelope exhausted for op %s (independently recorded attempts %d, bound %d); refusing further physical writes at %s", res.OpID, attempts, intent.MaxPhysicalWrites, key)
+	}
+	if _, err := s.Journal.Append(JournalRecord{Kind: "attempt", OpID: res.OpID, Epoch: res.Epoch, Attempt: &AttemptData{Key: key, Attempt: attempts + 1}}); err != nil {
+		if IsInterrupted(err) {
+			return err
+		}
+		return fmt.Errorf("pp09proto: physical write attempt could not be durably recorded, staging refused: %w", err)
+	}
+	s.Metrics.add("physical_write_attempts_recorded", 1)
+	return nil
 }
 
 // writeIntent establishes the independently durable write-ahead intent
@@ -334,16 +415,18 @@ func (s *Service) stage(ctx context.Context, res *ReservationRow, req AdmitReque
 // digest, byte size, planned references and the bounded possible physical
 // writes) is appended to the journal and verified by readback BEFORE any
 // native staging write. The barrier is idempotent by stable operation
-// identity; a binding mismatch for the same identity refuses.
-func (s *Service) writeIntent(ctx context.Context, res *ReservationRow, key string, head int64) error {
+// identity; a binding mismatch for the same identity refuses (round-3 §4:
+// EXACT agreement — both identity axes, expected head, epoch and the
+// reference set — not a subset).
+func (s *Service) writeIntent(ctx context.Context, res *ReservationRow, key string, head int64) (*IntentData, error) {
 	if rec, ok, err := s.Journal.LookupIntent(res.OpID); err != nil {
-		return fmt.Errorf("pp09proto: intent barrier unverified, staging refused: %w", err)
+		return nil, fmt.Errorf("pp09proto: intent barrier unverified, staging refused: %w", err)
 	} else if ok {
-		if intentMatches(rec.Intent, res, key) {
+		if intentAgrees(rec.Intent, res) && rec.Intent.Key == key {
 			s.Metrics.add("intent_barrier_idempotent_hits", 1)
-			return nil
+			return rec.Intent, nil
 		}
-		return errors.New("pp09proto: intent binding mismatch for stable operation identity; refusing")
+		return nil, errors.New("pp09proto: intent binding mismatch for stable operation identity; refusing")
 	}
 	intent := &IntentData{
 		Tenant: res.Tenant, Turn: res.Turn, Slot: res.Slot, OpID: res.OpID,
@@ -356,37 +439,32 @@ func (s *Service) writeIntent(ctx context.Context, res *ReservationRow, key stri
 	if err != nil {
 		if IsInterrupted(err) {
 			s.Metrics.add("journal_interrupted_at_protocol", 1)
-			return err
+			return nil, err
 		}
-		return fmt.Errorf("pp09proto: intent barrier unavailable, staging refused: %w", err)
+		return nil, fmt.Errorf("pp09proto: intent barrier unavailable, staging refused: %w", err)
 	}
 	s.Metrics.add("intent_barriers_written", 1)
-	// Verified independent acknowledgment BEFORE native staging.
+	// Verified independent acknowledgment BEFORE native staging, and the
+	// deployment's acknowledged frontier advances with it (round-3 §3).
 	frontier, err := s.Journal.Verify()
 	if err != nil {
-		return fmt.Errorf("pp09proto: intent barrier unverified, staging refused: %w", err)
+		return nil, fmt.Errorf("pp09proto: intent barrier unverified, staging refused: %w", err)
 	}
 	if frontier.Seq != rec.Seq || frontier.Kind != "intent" || frontier.OpID != rec.OpID {
-		return errors.New("pp09proto: intent barrier readback did not confirm the intent record")
+		return nil, errors.New("pp09proto: intent barrier readback did not confirm the intent record")
 	}
-	return nil
-}
-
-// intentMatches verifies that a durable intent record binds exactly the
-// reservation's stable identity and coordinates.
-func intentMatches(in *IntentData, res *ReservationRow, key string) bool {
-	if in == nil {
-		return false
+	if err := advanceFrontierBound(ctx, s.Ledger, s.Journal, rec); err != nil {
+		return nil, fmt.Errorf("pp09proto: acknowledged frontier could not advance: %w", err)
 	}
-	return in.Tenant == res.Tenant && in.Turn == res.Turn && in.Slot == res.Slot &&
-		in.OpID == res.OpID && in.RequestID == res.RequestID && in.RequestDigest == res.RequestDigest &&
-		in.Key == key && in.PayloadDigest == res.PayloadDigest && in.Bytes == res.Bytes
+	return intent, nil
 }
 
 // resolveLostACK reconciles an ambiguous conditional create through the
 // independently complete exact-coordinate observation: the scoped listing
-// of the exact key plus exact-version readback.
-func (s *Service) resolveLostACK(ctx context.Context, res *ReservationRow, req AdmitRequest, key string, body []byte, m marker) (*stagedAdmission, error) {
+// of the exact key plus exact-version readback. The bounded retry (round-3
+// §4) records its physical write attempt before writing and refuses when
+// the intent's envelope is exhausted.
+func (s *Service) resolveLostACK(ctx context.Context, res *ReservationRow, req AdmitRequest, key string, body []byte, m marker, intent *IntentData) (*stagedAdmission, error) {
 	s.Metrics.add("native_lost_ack_resolutions", 1)
 	refs, err := s.Native.rt.Versions(ctx, key)
 	if err != nil {
@@ -403,6 +481,10 @@ func (s *Service) resolveLostACK(ctx context.Context, res *ReservationRow, req A
 	if len(refs) == 0 {
 		// Not written: a single retry of the same write is the bounded
 		// resolution; a second ambiguity leaves the reservation ambiguous.
+		if err := s.recordWriteAttempt(ctx, res, key, intent); err != nil {
+			_ = s.Ledger.UpdateReservationStatus(ctx, res.OpID, resAmbiguous)
+			return nil, err
+		}
 		versionID, err := s.Native.rt.Create(ctx, key, body, time.Now().Add(24*time.Hour))
 		if err != nil {
 			_ = s.Ledger.UpdateReservationStatus(ctx, res.OpID, resAmbiguous)
@@ -536,13 +618,18 @@ func (s *Service) journalCommit(ctx context.Context, res *ReservationRow, staged
 		// logical commit stands but the effect barrier is unsatisfied.
 		return JournalRecord{}, fmt.Errorf("pp09proto: independent durability unavailable, effect blocked: %w", err)
 	}
-	// Verified acknowledgment: read the journal back and confirm the record.
+	// Verified acknowledgment: read the journal back and confirm the record,
+	// then advance the deployment's acknowledged frontier (round-3 §3) —
+	// the append is not complete until the bound frontier acknowledges it.
 	frontier, err := s.Journal.Verify()
 	if err != nil {
 		return JournalRecord{}, fmt.Errorf("pp09proto: journal readback verification failed: %w", err)
 	}
 	if frontier.Seq != rec.Seq || frontier.OpID != rec.OpID {
 		return JournalRecord{}, errors.New("pp09proto: journal readback did not confirm the appended record")
+	}
+	if err := advanceFrontierBound(ctx, s.Ledger, s.Journal, rec); err != nil {
+		return JournalRecord{}, fmt.Errorf("pp09proto: acknowledged frontier could not advance after the commitment: %w", err)
 	}
 	return rec, nil
 }
@@ -599,6 +686,9 @@ func (s *Service) journalFromLedger(ctx context.Context, res *ReservationRow) (J
 	if frontier.Seq != rec.Seq {
 		return JournalRecord{}, errors.New("pp09proto: journal readback did not confirm the recovered record")
 	}
+	if err := advanceFrontierBound(ctx, s.Ledger, s.Journal, rec); err != nil {
+		return JournalRecord{}, fmt.Errorf("pp09proto: acknowledged frontier could not advance after the recovered record: %w", err)
+	}
 	return rec, nil
 }
 
@@ -609,10 +699,21 @@ func (s *Service) journalFromLedger(ctx context.Context, res *ReservationRow) (J
 // operation's dependency closure (decision-scoped integrity) and observes
 // applicable incident containment BEFORE the grant is issued — dependent
 // effects refuse while required evidence cannot be established.
+// Round-3 §§3/§5: independently established CURRENT frontier freshness is
+// required before any effect is authorized — a historical verified
+// commitment is not, by itself, current authorization for an effect.
 func (s *Service) dispatch(ctx context.Context, res *ReservationRow, rec JournalRecord) (string, error) {
 	epoch, _, err := s.Ledger.CurrentEpoch(ctx)
 	if err != nil {
 		return "", err
+	}
+	assessment, err := assessContinuity(ctx, s.Ledger, s.Journal)
+	if err != nil {
+		return "", fmt.Errorf("pp09proto: dispatch refused: continuity unestablishable: %w", err)
+	}
+	if assessment.State != ContinuityCurrent {
+		s.Metrics.add("dispatch_frontier_refusals", 1)
+		return "", fmt.Errorf("%w: dispatch refused: independent continuity %s: %s", ErrContinuityNotCurrent, assessment.State, assessment.Detail)
 	}
 	if s.ContainmentCheck != nil && s.ContainmentCheck(res.Tenant, res.Turn) {
 		s.Metrics.add("dispatch_containment_refusals", 1)
@@ -714,6 +815,9 @@ func (s *Service) TransferOwnership(ctx context.Context, newOwner string, newEpo
 	}
 	if frontier, err := s.Journal.Verify(); err != nil || frontier.Seq != rec.Seq {
 		return errors.New("pp09proto: epoch record not confirmed by journal readback")
+	}
+	if err := advanceFrontierBound(ctx, s.Ledger, s.Journal, rec); err != nil {
+		return fmt.Errorf("pp09proto: acknowledged frontier could not advance after the epoch record: %w", err)
 	}
 	s.Receiver.AdvanceEpoch(newEpoch)
 	return nil
@@ -910,6 +1014,14 @@ func (s *Service) RepairFromJournal(ctx context.Context, opID string) (string, e
 		return "", err
 	}
 	if adm != nil {
+		// Round-3 §2: "already present" requires EXACT agreement with the
+		// journal-proven committed state — a row at the coordinate that
+		// disagrees with the independently committed state is not present
+		// membership (the ordinary domain's committed-state trust is
+		// broken; the repair refuses rather than blessing it).
+		if axis := committedStateAxis(td, adm); axis != "" {
+			return "", fmt.Errorf("pp09proto: repair refused: committed-state disagreement for op %s (%s axis differs from the independently committed state)", td.OpID, axis)
+		}
 		return RepairAlreadyPresent, nil
 	}
 	head, _, err := s.Ledger.TurnHead(ctx, td.Tenant, td.Turn)
@@ -1001,7 +1113,10 @@ func (s *Service) verifyTransitionEvidence(ctx context.Context, td *TransitionDa
 }
 
 // recordIncident appends a durable incident receipt in the journal domain
-// (independently durable; reconstructed by a monitor restart).
+// (independently durable; reconstructed by a monitor restart). The
+// acknowledged frontier advances best-effort: the incident receipt is
+// already independently durable, and a failed advance only weakens future
+// staleness detection (counted, never ignored silently).
 func (s *Service) recordIncident(ctx context.Context, class, scope string, coords []string, detail string) {
 	now := time.Now().UTC()
 	epoch, _, _ := s.Ledger.CurrentEpoch(ctx)
@@ -1015,8 +1130,13 @@ func (s *Service) recordIncident(ctx context.Context, class, scope string, coord
 		Obligations:   []string{"freeze affected deletion/release", "preserve suspect material", "operator clearance required", detail},
 		Quarantined:   true,
 	}
-	if _, err := s.Journal.Append(JournalRecord{Kind: "incident", Epoch: epoch, Incident: receipt}); err != nil {
+	rec, err := s.Journal.Append(JournalRecord{Kind: "incident", Epoch: epoch, Incident: receipt})
+	if err != nil {
 		s.Metrics.add("incident_receipt_failures", 1)
+		return
+	}
+	if aerr := advanceFrontierBound(ctx, s.Ledger, s.Journal, rec); aerr != nil {
+		s.Metrics.add("continuity_frontier_advance_failures", 1)
 	}
 }
 
@@ -1024,17 +1144,39 @@ func (s *Service) recordIncident(ctx context.Context, class, scope string, coord
 // the independently observed terminal transition in the journal (round-2
 // §5: relevant terminal/head completeness is provable against the
 // independent authority, not only against current ledger rows).
+// Round-3 §2: terminal agreement holds in BOTH directions — a ledger
+// terminal head whose journal record was lost (interrupted terminal
+// append) is REPAIRED forward here, so re-marking a terminal turn
+// re-records the independent proof instead of silently treating the
+// unjournaled ledger state as independently proved.
 func (s *Service) MarkTerminal(ctx context.Context, tenant, turn string) error {
 	head, terminal, err := s.Ledger.TurnHead(ctx, tenant, turn)
 	if err != nil {
 		return err
 	}
 	if terminal {
-		return nil
+		// Repair forward: the ledger is terminal; ensure the independent
+		// proof exists (an interrupted terminal append is completed).
+		records, err := s.Journal.Records()
+		if err != nil {
+			return err
+		}
+		for _, rec := range records {
+			if rec.Kind == "terminal" && rec.Terminal != nil && rec.Terminal.Tenant == tenant && rec.Terminal.Turn == turn {
+				return nil // already independently proved
+			}
+		}
+		return s.journalTerminal(ctx, tenant, turn, head)
 	}
 	if err := s.Ledger.MarkTerminal(ctx, tenant, turn); err != nil {
 		return err
 	}
+	return s.journalTerminal(ctx, tenant, turn, head)
+}
+
+// journalTerminal appends and verifies the independently observed terminal
+// transition, advancing the acknowledged frontier (round-3 §3).
+func (s *Service) journalTerminal(ctx context.Context, tenant, turn string, head int64) error {
 	epoch, _, err := s.Ledger.CurrentEpoch(ctx)
 	if err != nil {
 		return err
@@ -1046,6 +1188,9 @@ func (s *Service) MarkTerminal(ctx context.Context, tenant, turn string) error {
 	frontier, err := s.Journal.Verify()
 	if err != nil || frontier.Seq != rec.Seq {
 		return errors.New("pp09proto: terminal record not confirmed by journal readback")
+	}
+	if err := advanceFrontierBound(ctx, s.Ledger, s.Journal, rec); err != nil {
+		return fmt.Errorf("pp09proto: acknowledged frontier could not advance after the terminal record: %w", err)
 	}
 	return nil
 }

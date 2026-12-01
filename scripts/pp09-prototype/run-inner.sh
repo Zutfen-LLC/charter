@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # PP09 bounded decision-scoped architecture prototype: container-side
-# runner (executed inside the Go toolchain container by run.sh). Starts the
-# pinned native SeaweedFS instance on loopback, provisions the fresh v2
-# namespace, runs the tagged prototype test suite, and tears down with
-# receipts. Private outputs stay under /out.
+# runner (executed inside the Go toolchain container by run.sh). Modes
+# (round-3): "compile" vets and compiles the tagged test binary plus the
+# separated-authority daemon; "run" starts the pinned native SeaweedFS
+# instance on loopback, provisions the fresh v2 namespace, runs the tagged
+# prototype test suite, and tears down with receipts. Private outputs stay
+# under /out.
 set -Eeuo pipefail
 umask 077
 cd /src
@@ -11,10 +13,29 @@ mkdir -p /out/native /out/gotmp /out/home
 export PP09_PROTO_OUT=/out/proto
 mkdir -m700 -p "$PP09_PROTO_OUT"
 
-# Compile BEFORE creating native host state (also type-checks the package
-# under its build tag).
-go vet -tags pp09proto ./internal/pp09proto/
-go test -tags pp09proto -c -o /out/prototype.test ./internal/pp09proto
+case "${1:-run}" in
+compile)
+  # Compile BEFORE creating native host state (also type-checks the
+  # packages under their build tag). The separated-authority daemon is a
+  # static binary (CGO_ENABLED=0) so the pinned-postgres helper container
+  # can execute it as the dedicated synthetic identity (round-3 §6).
+  go vet -tags pp09proto ./internal/pp09proto/ ./internal/pp09proto/authorityd/
+  go test -tags pp09proto -c -o /out/prototype.test ./internal/pp09proto
+  CGO_ENABLED=0 go build -tags pp09proto -o /out/authorityd ./internal/pp09proto/authorityd/
+  # The daemon binary must be executable by the dedicated synthetic identity
+  # (the build umask is 077).
+  chmod 0755 /out/authorityd
+  exit 0
+  ;;
+run)
+  # The prebuilt test binary must exist from the compile phase.
+  [[ -x /out/prototype.test ]] || { echo 'compiled test binary missing (run the compile phase first)' >&2; exit 1; }
+  ;;
+*)
+  echo "unknown mode $1 (compile|run)" >&2
+  exit 2
+  ;;
+esac
 
 # Ports must be unoccupied.
 for p in 7481 7491; do
@@ -64,7 +85,7 @@ finish() {
     if kill -0 "$pid" 2>/dev/null; then alive=1; fi
   fi
   rm -rf -- "$scratch"
-  rm -f -- /out/prototype.test
+  rm -f -- /out/prototype.test /out/authorityd
   listener7481=0; listener7491=0
   (exec 3<>/dev/tcp/127.0.0.1/7481) 2>/dev/null && listener7481=1
   (exec 3<>/dev/tcp/127.0.0.1/7491) 2>/dev/null && listener7491=1

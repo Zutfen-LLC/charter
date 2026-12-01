@@ -45,11 +45,18 @@ func TestPP09C1JournalBindingCompleteness(t *testing.T) {
 		t.Fatalf("governing digest: %v", err)
 	}
 	for i, rec := range commits {
-		if rec.Seq != int64(2*i+2) || rec.PriorFrontier != int64(2*i+1) {
+		// Round-3: each admission contributes an intent record, an
+		// independently durable physical-attempt record and its commit
+		// record after the round-3 genesis record (seq 1): intent seq
+		// 3i+2, attempt seq 3i+3, commit seq 3i+4.
+		if rec.Seq != int64(3*i+4) || rec.PriorFrontier != int64(3*i+3) {
 			t.Fatalf("frontier chain broken: %+v", rec)
 		}
 		if rec.Epoch != 1 || rec.OpID == "" || rec.LogicalDigest == "" || rec.HeadAfter == 0 {
 			t.Fatalf("binding incomplete: %+v", rec)
+		}
+		if rec.Deployment != l.deployment {
+			t.Fatalf("commit record not bound to the deployment identity: %+v", rec)
 		}
 		if rec.GoverningDigest != gov {
 			t.Fatalf("governing-state continuity not bound: %+v", rec)
@@ -65,7 +72,7 @@ func TestPP09C1JournalBindingCompleteness(t *testing.T) {
 		}
 		// The intent record binds the same operation identity, exactly.
 		in := intents[i]
-		if in.Seq != int64(2*i+1) || in.OpID != rec.OpID || in.Intent == nil {
+		if in.Seq != int64(3*i+2) || in.OpID != rec.OpID || in.Intent == nil {
 			t.Fatalf("intent record not bound to the commit's operation: %+v vs %+v", in, rec)
 		}
 		if in.Intent.Key != td.Key || in.Intent.RequestID != td.RequestID || in.Intent.PayloadDigest != td.PayloadDigest || in.Intent.Bytes != td.Bytes {
@@ -74,12 +81,32 @@ func TestPP09C1JournalBindingCompleteness(t *testing.T) {
 		if in.Intent.MaxPhysicalWrites != 2 || in.Intent.ExpectedHead != td.Sequence-1 || in.Intent.Epoch != rec.Epoch {
 			t.Fatalf("intent bounds incomplete: %+v", in.Intent)
 		}
+		// Round-3 §4: the physical-attempt record precedes the commit (the
+		// durable attempt accounting for the bounded envelope).
+		attempts, err := l.journal.Attempts(rec.OpID)
+		if err != nil {
+			t.Fatalf("attempts: %v", err)
+		}
+		if attempts != 1 {
+			t.Fatalf("physical write attempts for op %s: %d, want 1 (one conditional create)", rec.OpID, attempts)
+		}
 	}
 	// Verified readback: the whole chain (with authority signatures)
 	// verifies and reports the frontier.
 	frontier, err := l.journal.Verify()
-	if err != nil || frontier.Seq != 4 {
+	if err != nil || frontier.Seq != 7 {
 		t.Fatalf("verify: %v %+v", err, frontier)
+	}
+	// Round-3 §3: the genesis initialization record binds the authority
+	// identity to the deployment, and the deployment's ledger binding
+	// acknowledges the frontier.
+	records, err := l.journal.Records()
+	if err != nil || len(records) == 0 || records[0].Kind != "init" || records[0].Init == nil || records[0].Init.Deployment != l.deployment {
+		t.Fatalf("genesis record missing or misbound: %v %+v", err, records[0])
+	}
+	binding, err := l.ledger.ContinuityBinding(mustCtx(t))
+	if err != nil || !binding.Bound || binding.Frontier != 7 || binding.Pub != l.journal.AuthorityPubHex() {
+		t.Fatalf("deployment continuity binding: %+v %v", binding, err)
 	}
 }
 

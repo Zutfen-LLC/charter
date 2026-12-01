@@ -22,9 +22,10 @@ import (
 type Relay struct {
 	metrics *Metrics
 
-	mu        sync.Mutex
-	failReads map[string]int // "key\x00version" -> remaining failures (<0 = forever)
-	dropPuts  map[string]int // key -> remaining PUT-response drops
+	mu          sync.Mutex
+	failReads   map[string]int // "key\x00version" -> remaining failures (<0 = forever)
+	dropPuts    map[string]int // key -> remaining PUT-response drops
+	dropPutReqs map[string]int // key -> remaining PUT-request drops (round-3 §4 envelope control: the request never reaches storage, the outcome is genuinely ambiguous)
 
 	srv  *http.Server
 	urlS string
@@ -32,7 +33,7 @@ type Relay struct {
 
 // newRelay starts the counting relay on a loopback ephemeral port.
 func newRelay(target *url.URL, m *Metrics) (*Relay, error) {
-	r := &Relay{metrics: m, failReads: map[string]int{}, dropPuts: map[string]int{}}
+	r := &Relay{metrics: m, failReads: map[string]int{}, dropPuts: map[string]int{}, dropPutReqs: map[string]int{}}
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	// Keep-alives are disabled toward the backend: a restarted native
 	// instance (rollback drills) otherwise strands the pooled relay
@@ -64,6 +65,28 @@ func newRelay(target *url.URL, m *Metrics) (*Relay, error) {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		key := objectKey(req)
 		r.count(req.Method, key)
+		// Round-3 §4: optionally drop the PUT REQUEST before it reaches
+		// storage (a genuinely ambiguous outcome: the caller cannot know
+		// whether the write landed — here it did not).
+		if req.Method == http.MethodPut && key != "" {
+			r.mu.Lock()
+			remaining, armed := r.dropPutReqs[key]
+			if armed && remaining != 0 {
+				r.dropPutReqs[key] = remaining - 1
+			}
+			r.mu.Unlock()
+			if armed && remaining != 0 {
+				r.metrics.add("relay_dropped_put_requests", 1)
+				if h, ok := w.(http.Hijacker); ok {
+					if conn, _, err := h.Hijack(); err == nil {
+						_ = conn.Close()
+						return
+					}
+				}
+				http.Error(w, "relay: dropped PUT request", http.StatusBadGateway)
+				return
+			}
+		}
 		if (req.Method == http.MethodGet || req.Method == http.MethodHead) && key != "" {
 			version := req.URL.Query().Get("versionId")
 			if version != "" {
@@ -115,6 +138,17 @@ func (r *Relay) DisarmRead(key, version string) {
 func (r *Relay) DropPutAck(key string, n int) {
 	r.mu.Lock()
 	r.dropPuts[key] = n
+	r.mu.Unlock()
+}
+
+// DropPutRequests arms n dropped PUT REQUESTS for key (round-3 §4: the
+// request never reaches storage; the outcome is genuinely ambiguous and
+// the write does not land). The transport classifies the connection loss
+// on a conditional create as an ambiguous outcome, which drives the
+// bounded lost-ACK resolution retry and the physical-attempt envelope.
+func (r *Relay) DropPutRequests(key string, n int) {
+	r.mu.Lock()
+	r.dropPutReqs[key] = n
 	r.mu.Unlock()
 }
 

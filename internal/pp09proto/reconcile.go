@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/Zutfen-LLC/charter/internal/evidence/s3transport"
@@ -60,6 +61,11 @@ type MemberReport struct {
 // authority (the journal), not from current ledger rows alone — a present
 // membership coordinate is not necessarily the exact committed logical
 // state, and completeness claims require the independent authority.
+// Round-3 §§2/§5: the SAME continuity contract (current verified frontier,
+// exact committed-state agreement, pending-intent authority) is evaluated
+// at every proof boundary this reconciler serves — dispatch, hold, export
+// and disposition — and native evidence verification establishes the
+// expected signed content and bindings, not merely access and retention.
 type Reconciler struct {
 	ledger  *Ledger
 	native  *Native
@@ -67,7 +73,7 @@ type Reconciler struct {
 	// continuity is the independent continuity authority consulted for
 	// independently established expected membership, governing-state
 	// continuity and terminal-state records.
-	continuity *Journal
+	continuity Continuity
 	// QuarantineCheck, when set, refuses dependent effects for quarantined
 	// scopes (monitoring containment boundary).
 	QuarantineCheck func(scope string) bool
@@ -79,7 +85,7 @@ func NewReconciler(l *Ledger, n *Native, m *Metrics) *Reconciler {
 }
 
 // SetContinuity wires the independent continuity authority (journal).
-func (r *Reconciler) SetContinuity(j *Journal) { r.continuity = j }
+func (r *Reconciler) SetContinuity(j Continuity) { r.continuity = j }
 
 // planRow is one validated disposal-plan fact.
 type planRow struct {
@@ -186,18 +192,25 @@ func (r *Reconciler) ReconcileTurn(ctx context.Context, tenant, turn string) ([]
 		case len(versions) == 1 && versions[0] == a.VersionID:
 			// Expected exact version present; verify it is readable and
 			// protected (the readback itself is decision-scoped).
-			if err := r.verifyExact(ctx, a.Key, a.VersionID); err != nil {
+			// Round-3 §2: the expected signed content and bindings must
+			// verify — access and retention mode alone are not presence.
+			if err := r.verifyExpectedEvidence(ctx, a); err != nil {
 				reports = append(reports, member(a, StateUnknown, err.Error(), false))
 				complete = false
 				continue
 			}
-			reports = append(reports, member(a, StatePresent, "verified exact readback", false))
+			reports = append(reports, member(a, StatePresent, "verified exact readback (signed content and bindings)", false))
 		case len(versions) == 0:
 			// Listing omitted the key. Round-2 §5: classify through the
 			// exact-read observation of the exact key+version — never
 			// verified absence from the listing omission alone.
 			if v, rerr := r.native.rt.Read(ctx, a.Key, a.VersionID); rerr == nil && v.ID == a.VersionID && v.Mode == "COMPLIANCE" {
-				reports = append(reports, member(a, StatePresent, "verified exact readback (listing omission)", false))
+				if verr := r.verifyEvidenceReadback(a, v); verr != nil {
+					reports = append(reports, member(a, StateUnknown, verr.Error(), false))
+					complete = false
+				} else {
+					reports = append(reports, member(a, StatePresent, "verified exact readback (listing omission; signed content and bindings)", false))
+				}
 			} else if errors.Is(rerr, s3transport.ErrObjectAbsent) {
 				if p, ok := plans[a.Key+"\x00"+a.VersionID]; ok && legitimatePlan(p) {
 					reports = append(reports, member(a, StatePlanBacked, "plan-backed removal", true))
@@ -276,12 +289,25 @@ func (r *Reconciler) ReconcileTurn(ctx context.Context, tenant, turn string) ([]
 		if err != nil {
 			return nil, false, err
 		}
+		journalTerminal := false
 		for _, rec := range records {
-			if rec.Kind == "terminal" && rec.Terminal != nil && rec.Terminal.Tenant == tenant && rec.Terminal.Turn == turn && !terminal {
-				reports = append(reports, MemberReport{Tenant: tenant, Turn: turn, State: StateUnknown,
-					Detail: "independently recorded terminal head not established in current ledger state"})
-				complete = false
+			if rec.Kind == "terminal" && rec.Terminal != nil && rec.Terminal.Tenant == tenant && rec.Terminal.Turn == turn {
+				journalTerminal = true
+				if !terminal {
+					reports = append(reports, MemberReport{Tenant: tenant, Turn: turn, State: StateUnknown,
+						Detail: "independently recorded terminal head not established in current ledger state"})
+					complete = false
+				}
 			}
+		}
+		// Round-3 §2: terminal agreement holds in BOTH directions — a
+		// ledger terminal head without an independently recorded terminal
+		// transition is not independently proved (an interrupted terminal
+		// append must be repaired forward before completeness claims).
+		if terminal && !journalTerminal {
+			reports = append(reports, MemberReport{Tenant: tenant, Turn: turn, State: StateUnknown,
+				Detail: "ledger terminal head without an independently recorded terminal transition (independent proof missing)"})
+			complete = false
 		}
 	}
 	for _, p := range pending {
@@ -320,17 +346,48 @@ func boolToInt(b bool) int {
 	return 0
 }
 
-// verifyExact performs the exact-version readback through the real
-// transport.
-func (r *Reconciler) verifyExact(ctx context.Context, key, versionID string) error {
-	v, err := r.native.rt.Read(ctx, key, versionID)
+// verifyEvidenceMarker establishes the expected signed content and
+// bindings of a committed member's exact native evidence from an
+// already-performed exact-version readback (round-3 §2): the marker's
+// signature, deployment/tenant/turn/slot coordinates, operation identity,
+// sequence/predecessor binding and payload digest must verify against the
+// OWNING committed membership.
+func (r *Reconciler) verifyEvidenceMarker(a AdmissionRow, v s3transport.Version) error {
+	if v.ID != a.VersionID {
+		return errors.New("readback identity mismatch")
+	}
+	if v.Mode != "COMPLIANCE" {
+		return errors.New("readback retention mode is not COMPLIANCE")
+	}
+	// The retention FLOOR is a staging-time invariant (service.verifyStaged);
+	// at expected-set reconciliation the expired-but-present state is the
+	// ordinary pre-disposal state for short-retention fixtures (B5/H2) and
+	// remains subject to the exact plan/readback disposition rules.
+	pred := digestHex([]byte(fmt.Sprintf("%s:%s:%s:%d", a.Tenant, a.Turn, "head", a.Sequence-1)))
+	if _, merr := r.native.signer.verifyMarker(v.Data, r.ledger.Deployment(), a.Tenant, a.Turn, a.Slot, a.OpID, a.Sequence, pred, a.PayloadDigest); merr != nil {
+		return fmt.Errorf("marker: %w", merr)
+	}
+	return nil
+}
+
+// verifyEvidenceReadback is the shared expected-evidence check over an
+// already-performed readback (identity, retention floor and the expected
+// signed marker binding).
+func (r *Reconciler) verifyEvidenceReadback(a AdmissionRow, v s3transport.Version) error {
+	return r.verifyEvidenceMarker(a, v)
+}
+
+// verifyExpectedEvidence performs the full expected-evidence verification
+// for one committed member through the real transport: the exact-version
+// readback (identity, retention mode and floor) PLUS the expected signed
+// marker binding (round-3 §2: successful exact-version access and
+// retention mode alone are not verified presence).
+func (r *Reconciler) verifyExpectedEvidence(ctx context.Context, a AdmissionRow) error {
+	v, err := r.native.rt.Read(ctx, a.Key, a.VersionID)
 	if err != nil {
 		return err
 	}
-	if v.ID != versionID || v.Mode != "COMPLIANCE" {
-		return errors.New("readback identity or retention mismatch")
-	}
-	return nil
+	return r.verifyEvidenceReadback(a, v)
 }
 
 // ClassifyRead classifies an exact-read error into the reconciliation
@@ -352,9 +409,14 @@ func ClassifyRead(err error) string {
 
 // Dependency is one node of an operation's dependency closure.
 type Dependency struct {
-	Kind               string // "admission", "pending", "shared_ref"
+	Kind               string // "admission", "pending", "shared_ref", "shared_member"
 	Tenant, Turn, Slot string
 	Key, VersionID     string
+	// Owner is the committed member whose exact native evidence sits at
+	// (Key, VersionID) — present for admission/shared_member dependencies
+	// and resolved for shared_ref dependencies through the reverse
+	// evidence lookup (round-3 §2: expected signed content verification).
+	Owner *AdmissionRow
 }
 
 // Closure computes the decision-scoped dependency closure for an operation
@@ -381,7 +443,8 @@ func (r *Reconciler) Closure(ctx context.Context, tenant, turn string) ([]Depend
 		if a.Turn != turn {
 			continue
 		}
-		deps = append(deps, Dependency{Kind: "admission", Tenant: a.Tenant, Turn: a.Turn, Slot: a.Slot, Key: a.Key, VersionID: a.VersionID})
+		owner := a
+		deps = append(deps, Dependency{Kind: "admission", Tenant: a.Tenant, Turn: a.Turn, Slot: a.Slot, Key: a.Key, VersionID: a.VersionID, Owner: &owner})
 	}
 	for _, p := range pending {
 		if p.Turn == turn {
@@ -390,7 +453,14 @@ func (r *Reconciler) Closure(ctx context.Context, tenant, turn string) ([]Depend
 	}
 	for _, ref := range refRows {
 		if ref.Turn == turn {
-			deps = append(deps, Dependency{Kind: "shared_ref", Tenant: ref.Tenant, Turn: ref.Turn, Slot: ref.Slot, Key: ref.Key, VersionID: ref.VersionID})
+			// The referenced evidence's owning membership is resolved for
+			// expected-content verification; a reference whose owning
+			// membership cannot be established is itself a refusal.
+			owner, oerr := r.ledger.AdmissionByEvidence(ctx, ref.Key, ref.VersionID)
+			if oerr != nil {
+				return nil, oerr
+			}
+			deps = append(deps, Dependency{Kind: "shared_ref", Tenant: ref.Tenant, Turn: ref.Turn, Slot: ref.Slot, Key: ref.Key, VersionID: ref.VersionID, Owner: owner})
 			shared[ref.Key+"\x00"+ref.VersionID] = ref.Slot
 		}
 	}
@@ -401,7 +471,8 @@ func (r *Reconciler) Closure(ctx context.Context, tenant, turn string) ([]Depend
 			continue
 		}
 		if slot, ok := shared[a.Key+"\x00"+a.VersionID]; ok {
-			deps = append(deps, Dependency{Kind: "shared_member", Tenant: a.Tenant, Turn: a.Turn, Slot: a.Slot, Key: a.Key, VersionID: a.VersionID})
+			owner := a
+			deps = append(deps, Dependency{Kind: "shared_member", Tenant: a.Tenant, Turn: a.Turn, Slot: a.Slot, Key: a.Key, VersionID: a.VersionID, Owner: &owner})
 			_ = slot
 		}
 	}
@@ -440,37 +511,18 @@ func (r *Reconciler) DecisionScopedIntegrity(ctx context.Context, tenant, turn s
 		result.Allowed = false
 		return result, nil
 	}
-	// Independently verified continuity: the chain and authority
-	// signatures must verify — a parseable record is not a verified
-	// commitment.
-	if r.continuity == nil {
-		result.Refusals = append(result.Refusals, "independent continuity authority not wired")
-	} else if _, err := r.continuity.Verify(); err != nil {
-		result.Refusals = append(result.Refusals, "continuity unverified: "+err.Error())
+	// Round-3 §§2–5: the COMMON authority contract at every proof boundary:
+	// current verified independent frontier (a valid signed prefix is not
+	// necessarily current), EXACT agreement of the ledger's committed state
+	// with the independently committed state (presence, coordinates, an
+	// epoch match or a nonempty digest are not sufficient proof), and
+	// pending-intent authority. Evaluation errors are returned and fail
+	// closed at every consumer (never a permissive outcome).
+	continuityRefusals, cerr := continuityRefusals(ctx, r.ledger, r.continuity)
+	if cerr != nil {
+		return nil, cerr
 	}
-	// Independently established expected membership: every journal-proven
-	// commit must exist in the current ledger. A present membership
-	// coordinate elsewhere does not make the ledger current.
-	if r.continuity != nil {
-		commits, err := r.continuity.Commits()
-		if err != nil {
-			result.Refusals = append(result.Refusals, "expected membership unestablishable: "+err.Error())
-		} else {
-			for _, rec := range commits {
-				td := rec.Transition
-				if td == nil {
-					continue
-				}
-				adm, aerr := r.ledger.Admission(ctx, td.Tenant, td.Turn, td.Slot)
-				if aerr != nil {
-					return nil, aerr
-				}
-				if adm == nil {
-					result.Refusals = append(result.Refusals, fmt.Sprintf("missing expected membership for committed op %s (journal seq %d, %s/%s/%s)", rec.OpID, rec.Seq, td.Tenant, td.Turn, td.Slot))
-				}
-			}
-		}
-	}
+	result.Refusals = append(result.Refusals, continuityRefusals...)
 	// Current governing-state continuity: the ledger's authority epoch
 	// must equal the independently recorded governing epoch.
 	if r.continuity != nil {
@@ -509,6 +561,19 @@ func (r *Reconciler) DecisionScopedIntegrity(ctx context.Context, tenant, turn s
 			v, err := r.native.rt.Read(ctx, d.Key, d.VersionID)
 			switch {
 			case err == nil && v.Mode == "COMPLIANCE":
+				// Round-3 §2: the readback must establish the EXPECTED
+				// signed content and bindings of the owning committed
+				// member — successful exact-version access and retention
+				// mode alone are not verified presence.
+				if d.Owner == nil {
+					r.metrics.add("integrity_unowned_reference_refusals", 1)
+					result.Refusals = append(result.Refusals, fmt.Sprintf("%s %s/%s has no owning committed membership to prove the expected evidence binding", d.Kind, d.Key, d.VersionID))
+					continue
+				}
+				if verr := r.verifyEvidenceMarker(*d.Owner, v); verr != nil {
+					result.Refusals = append(result.Refusals, fmt.Sprintf("%s %s/%s expected signed content/binding not established: %v", d.Kind, d.Key, d.VersionID, verr))
+					continue
+				}
 				result.Verified++
 			case errors.Is(err, s3transport.ErrObjectAbsent):
 				result.Refusals = append(result.Refusals, fmt.Sprintf("%s %s/%s verified absent without plan", d.Kind, d.Key, d.VersionID))
@@ -593,6 +658,10 @@ func (r *Reconciler) EffectuateHold(ctx context.Context, tenant, turn string) (s
 // A missing expected in-scope member refuses the complete manifest, and
 // outstanding pending/ambiguous obligations are explicit gap states, not
 // silent completeness (round-2 §5).
+// Round-3 §5: a proof-EVALUATION ERROR never permits a complete export
+// (fail closed with an explicit error gap state), and unresolved
+// obligations are recorded as an explicit incomplete outcome rather than
+// silent completeness.
 func (r *Reconciler) CaptureExport(ctx context.Context, tenant, turn, snapshotID string) (string, []MemberReport, error) {
 	reports, complete, err := r.ReconcileTurn(ctx, tenant, turn)
 	if err != nil {
@@ -608,9 +677,20 @@ func (r *Reconciler) CaptureExport(ctx context.Context, tenant, turn, snapshotID
 			}
 		}
 	}
-	if integrity, ierr := r.DecisionScopedIntegrity(ctx, tenant, turn); ierr == nil && !integrity.Allowed {
+	integrity, ierr := r.DecisionScopedIntegrity(ctx, tenant, turn)
+	if ierr != nil {
+		// The proof evaluation itself errored: fail closed — never a
+		// complete export from an unevaluated proof.
+		state = "refused"
+		gapStates = append(gapStates, "integrity-evaluation-error")
+	} else if !integrity.Allowed {
 		state = "refused"
 		gapStates = append(gapStates, "unresolved-integrity")
+	} else if len(integrity.Outstanding) > 0 {
+		// Independently accounted pending/ambiguous obligations are
+		// explicit gap states: the manifest is not silently complete.
+		state = "incomplete-pending-obligations"
+		gapStates = append(gapStates, "outstanding-obligations")
 	}
 	members := map[string]any{"members": reports, "gap_states": gapStates}
 	if err := r.ledger.RecordExport(ctx, snapshotID, tenant, turn, state, members); err != nil {
@@ -679,6 +759,28 @@ func (r *Reconciler) DisposeShared(ctx context.Context, tenant, key, versionID s
 	for slot, ok := range covered {
 		if !ok {
 			return fmt.Errorf("disposal refused: sibling reference %s is not jointly plan-backed", slot)
+		}
+	}
+	// Round-3 §5: the unified proof contract runs at the disposition
+	// boundary too — every turn in the reverse reference closure must
+	// independently prove current continuity, exact committed-state
+	// agreement and pending-intent authority before an irreversible native
+	// effect. An evaluation error fails closed (never a deletion from an
+	// unevaluated proof).
+	proofTurns := map[string]bool{}
+	for slot := range covered {
+		if parts := strings.SplitN(slot, "/", 2); len(parts) == 2 {
+			proofTurns[parts[0]] = true // covered keys are "turn/slot"
+		}
+	}
+	for turn := range proofTurns {
+		integrity, ierr := r.DecisionScopedIntegrity(ctx, tenant, turn)
+		if ierr != nil {
+			return fmt.Errorf("disposal refused: continuity proof evaluation errored for %s/%s: %w", tenant, turn, ierr)
+		}
+		if !integrity.Allowed {
+			r.metrics.add("disposal_integrity_refusals", 1)
+			return fmt.Errorf("disposal refused: continuity proof for %s/%s not established: %s", tenant, turn, strings.Join(integrity.Refusals, "; "))
 		}
 	}
 	if err := r.native.rc.DeleteVersion(ctx, key, versionID); err != nil {

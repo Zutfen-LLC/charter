@@ -35,7 +35,7 @@ import (
 // AFTER the incident) plus an authorized operator and durable reason.
 type Monitor struct {
 	rec           *Reconciler
-	journal       *Journal
+	journal       Continuity
 	notifications string
 	metrics       *Metrics
 
@@ -63,7 +63,7 @@ type Monitor struct {
 // quarantine state from the journal's incident records (a restart must not
 // lose containment). ScopeSource defaults to the ledger's turn listing
 // UNION the journal's proven expected scopes.
-func NewMonitor(rec *Reconciler, j *Journal, notificationsPath string, m *Metrics) *Monitor {
+func NewMonitor(rec *Reconciler, j Continuity, notificationsPath string, m *Metrics) *Monitor {
 	mon := &Monitor{
 		rec:           rec,
 		journal:       j,
@@ -418,8 +418,14 @@ func (m *Monitor) classifyAndQuarantine(ctx context.Context, scope, class string
 		Obligations:   []string{"freeze affected deletion/release", "preserve suspect material", "operator clearance required"},
 		Quarantined:   true,
 	}
-	if _, err := m.journal.Append(JournalRecord{Kind: "incident", Epoch: 1, Incident: receipt}); err != nil {
+	rec, err := m.journal.Append(JournalRecord{Kind: "incident", Epoch: 1, Incident: receipt})
+	if err != nil {
 		m.metrics.add("incident_receipt_failures", 1)
+	} else if aerr := advanceFrontierBound(ctx, m.rec.ledger, m.journal, rec); aerr != nil {
+		// Best-effort: the incident receipt is already independently
+		// durable; a failed advance only weakens future staleness
+		// detection (counted, never silently ignored).
+		m.metrics.add("continuity_frontier_advance_failures", 1)
 	}
 	incidentDurable := time.Now()
 	m.metrics.observe("incident_durable_ms", incidentDurable.Sub(classified))
@@ -530,8 +536,12 @@ func (m *Monitor) Clear(ctx context.Context, scope, operator, reason string) err
 		ClearedReason: reason,
 		Quarantined:   false,
 	}
-	if _, err := m.journal.Append(JournalRecord{Kind: "incident", Epoch: 1, Incident: receipt}); err != nil {
+	rec, err := m.journal.Append(JournalRecord{Kind: "incident", Epoch: 1, Incident: receipt})
+	if err != nil {
 		return err
+	}
+	if aerr := advanceFrontierBound(ctx, m.rec.ledger, m.journal, rec); aerr != nil {
+		m.metrics.add("continuity_frontier_advance_failures", 1)
 	}
 	m.metrics.add("incidents_cleared", 1)
 	return nil
