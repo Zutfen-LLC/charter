@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Zutfen-LLC/charter/internal/evidence/s3transport"
 	"github.com/Zutfen-LLC/charter/internal/records"
 	"github.com/Zutfen-LLC/charter/internal/store"
 )
@@ -79,26 +80,85 @@ func TestCaseCHoldAfterDisposalRecordsGap(t *testing.T) {
 // hold still requires it.
 func TestCaseDOverlappingHoldsReleaseOne(t *testing.T) {
 	f := newRfx(t)
-	f.seedTurn("T-D", f.p1, f.m1, f.u["alice"])
+	turn := f.seedTurn("T-D", f.p1, f.m1, f.u["alice"])
+	refs := refsOf(f, turn)
+	if len(refs) != 4 {
+		t.Fatalf("fixture versions for %s = %v, want admission, slot, event and object", turn, refs)
+	}
 	h1 := f.placeHold("carol", f.m1, "first")
-	h2 := f.placeHold("erin", f.m1, "second")
+	h2 := f.placeHold("erin", f.m1, "second", f.u["alice"])
+	if h1.ID == h2.ID || h1.State != records.HoldEffective || h2.State != records.HoldEffective {
+		t.Fatalf("fixture requires two distinct effective holds: %s/%s and %s/%s", h1.ID, h1.State, h2.ID, h2.State)
+	}
+	assertExactClaims := func(holdID string) {
+		t.Helper()
+		want := make(map[records.VersionClaim]bool, len(refs))
+		for _, ref := range refs {
+			want[records.VersionClaim{TenantID: f.tenant, HoldID: holdID, Key: ref.Key, Version: ref.Version, State: "protected"}] = true
+		}
+		claims, err := f.rs.ClaimsOfHold(f.ctx(), holdID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, claim := range claims {
+			if !want[claim] {
+				t.Fatalf("hold %s has unexpected or duplicate persisted claim: %+v", holdID, claim)
+			}
+			delete(want, claim)
+		}
+		if len(want) != 0 {
+			t.Fatalf("hold %s missing persisted claims: %+v", holdID, want)
+		}
+	}
+	assertExactClaims(h1.ID)
+	assertExactClaims(h2.ID)
 	rel, err := f.svc.Release(f.ctx(), f.principal("carol"), h1.ID, "matter resolved for h1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rel.State != records.HoldReleased {
-		t.Fatalf("released hold state %s", rel.State)
+	if rel.ID != h1.ID || rel.State != records.HoldReleased {
+		t.Fatalf("release returned %s/%s, want %s/released", rel.ID, rel.State, h1.ID)
 	}
+	// Read committed PostgreSQL state independently of the release response.
+	released, err := f.rs.GetHold(f.ctx(), f.principal("carol"), h1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if released.ID != h1.ID || released.State != records.HoldReleased || released.ReleaseEpoch == nil ||
+		*released.ReleaseEpoch <= h2.Epoch || released.ReleasedBy == nil || *released.ReleasedBy != f.u["carol"] {
+		t.Fatalf("wrong persisted release: %+v", released)
+	}
+	active, err := records.ActiveHolds(f.ctx(), f.pool, f.tenant, f.m1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(active) != 1 || active[0].ID != h2.ID || active[0].State != records.HoldEffective {
+		t.Fatalf("remaining active hold: want only %s/effective; got %+v", h2.ID, active)
+	}
+	remaining := active[0]
+	if remaining.TenantID != f.tenant || remaining.MatterID != f.m1 || remaining.PlacedBy != f.u["erin"] ||
+		remaining.Epoch != h2.Epoch || len(remaining.CustodianIDs) != 1 || remaining.CustodianIDs[0] != f.u["alice"] {
+		t.Fatalf("remaining hold has wrong persisted binding: %+v", remaining)
+	}
+	assertExactClaims(h2.ID)
+
 	if f.sweepAs("carol") != 0 {
 		t.Fatal("item still held by h2 must not become a sweep candidate")
 	}
-	if it := f.item("T-D"); it.State != records.ItemActive {
-		t.Fatalf("state %s, want active", it.State)
+	if it := f.item("T-D"); it.TurnID != turn || it.TenantID != f.tenant || it.MatterID != f.m1 ||
+		it.ProjectID != f.p1 || it.CustodianID != f.u["alice"] || it.State != records.ItemActive ||
+		it.PendingSince != nil || it.TombstonedAt != nil || it.PurgedAt != nil {
+		t.Fatalf("held turn must remain active and undisposed: %+v", it)
 	}
-	// The shared storage legal hold stays ON while h2 requires it.
-	held, _, err := f.svc.ItemHeld(f.ctx(), f.principal("carol"), f.turnID("T-D"))
-	if err != nil || !held {
-		t.Fatal("item must still be held after releasing one of two holds")
+	// Exercise exact-version deletion refusal by the existing storage double,
+	// not native storage enforcement. Sweep above exercises the lifecycle fence.
+	for _, ref := range refs {
+		if err := f.fs.DeleteVersion(f.ctx(), ref.Key, ref.Version); !errors.Is(err, s3transport.ErrObjectProtected) {
+			t.Fatalf("overlapping hold must refuse fake storage delete of %s/%s: %v", ref.Key, ref.Version, err)
+		}
+		if f.fs.isDeleted(ref.Key, ref.Version) {
+			t.Fatalf("fake storage deleted protected version %s/%s", ref.Key, ref.Version)
+		}
 	}
 	rel2, err := f.svc.Release(f.ctx(), f.principal("erin"), h2.ID, "matter resolved for h2")
 	if err != nil {

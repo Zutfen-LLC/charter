@@ -1,14 +1,17 @@
 package records_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/Zutfen-LLC/charter/internal/records"
 	"github.com/Zutfen-LLC/charter/internal/store"
+	"github.com/jackc/pgx/v5"
 )
 
 // Two concurrent sweeps over the same catalog mark each eligible item exactly
@@ -81,6 +84,147 @@ func TestConcurrentSameKeyPlacementsCreateOneHold(t *testing.T) {
 	}
 	if n, err := countAudit(f, "hold.place"); err != nil || n != 1 {
 		t.Fatalf("hold.place audits = %d (err %v), want 1", n, err)
+	}
+	t.Run("conflicting_intents", testConcurrentConflictingHoldPlacements)
+}
+
+func testConcurrentConflictingHoldPlacements(t *testing.T) {
+	f := newRfx(t)
+	f.seedTurn("T-CK-conflict", f.p1, f.m1, f.u["alice"])
+	const key = "idem-concurrent-conflict"
+	attempts := []struct {
+		principal store.Principal
+		reason    string
+	}{
+		{f.principal("carol"), "first placement intent"},
+		{f.principal("erin"), "second placement intent"},
+	}
+	ctx, cancel := context.WithTimeout(f.ctx(), 10*time.Second)
+	defer cancel()
+	var auditBefore int64
+	if err := f.pool.QueryRow(ctx, `SELECT COALESCE(max(id), 0) FROM audit_log`).Scan(&auditBefore); err != nil {
+		t.Fatal(err)
+	}
+
+	// Queue both service calls at the actual placement transaction boundary,
+	// before either can read or claim the idempotency key.
+	blocker, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		_ = blocker.Rollback(context.Background())
+		wg.Wait()
+	}()
+	if _, err := blocker.Exec(ctx, `SELECT id FROM tenants WHERE id=$1 FOR NO KEY UPDATE`, f.tenant); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		index int
+		hold  *records.Hold
+		err   error
+	}
+	results := make(chan result, len(attempts))
+	for i, attempt := range attempts {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h, err := f.svc.Place(ctx, attempt.principal, records.Scope{MatterID: f.m1}, attempt.reason, key)
+			results <- result{i, h, err}
+		}()
+	}
+
+	app := f.pool.Config().ConnConfig.RuntimeParams["application_name"]
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var waiting int
+		// The unique fixture application name excludes other tests. This is
+		// observation, not a timed assumption that both calls have reached it.
+		if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+			WHERE application_name=$1 AND wait_event_type='Lock'
+			AND query='SELECT true FROM tenants WHERE id=$1 FOR NO KEY UPDATE'`, app).Scan(&waiting); err != nil {
+			t.Fatalf("observe placement lock waiters: %v", err)
+		}
+		if waiting == len(attempts) {
+			break
+		}
+		select {
+		case early := <-results:
+			t.Fatalf("placement %d returned before both reached the tenant lock: %v", early.index, early.err)
+		case <-ctx.Done():
+			t.Fatalf("both placements did not reach the tenant lock (last saw %d): %v", waiting, ctx.Err())
+		case <-ticker.C:
+		}
+	}
+	if err := blocker.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	byAttempt := make([]result, len(attempts))
+	for range attempts {
+		select {
+		case got := <-results:
+			byAttempt[got.index] = got
+		case <-ctx.Done():
+			t.Fatalf("placement attempts did not finish: %v", ctx.Err())
+		}
+	}
+	winner, loser := byAttempt[0], byAttempt[1]
+	if winner.err != nil {
+		winner, loser = loser, winner
+	}
+	if winner.err != nil || winner.hold == nil || winner.hold.State != records.HoldEffective ||
+		loser.hold != nil || !errors.Is(loser.err, records.ErrConflict) {
+		t.Fatalf("want one effective placement and one conflict without a hold; got %+v, %+v", winner, loser)
+	}
+	intent := attempts[winner.index]
+
+	// This is a fresh schema: scan all hold rows, not just the expected key,
+	// so a duplicate or a row persisted under the wrong key also fails.
+	type persistedHold struct {
+		ID, Tenant, Matter, Actor, Key, Reason, State string
+		Epoch                                         int64
+		Effective                                     bool
+	}
+	rows, err := f.pool.Query(ctx, `SELECT id::text, tenant_id::text, matter_id::text, placed_by::text,
+		idempotency_key, reason, state, epoch, effective_at IS NOT NULL FROM holds`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	persisted, err := pgx.CollectExactlyOneRow(rows, pgx.RowToStructByPos[persistedHold])
+	wantHold := persistedHold{ID: winner.hold.ID, Tenant: f.tenant, Matter: f.m1, Actor: intent.principal.UserID,
+		Key: key, Reason: intent.reason, State: records.HoldEffective, Epoch: 1, Effective: true}
+	if err != nil || persisted != wantHold || winner.hold.Epoch != wantHold.Epoch {
+		t.Fatalf("durable placement: got %+v (%v), want %+v; returned epoch %d", persisted, err, wantHold, winner.hold.Epoch)
+	}
+	var epoch int64
+	if err := f.pool.QueryRow(ctx, `SELECT epoch FROM matter_hold_epochs WHERE tenant_id=$1 AND matter_id=$2`, f.tenant, f.m1).Scan(&epoch); err != nil || epoch != wantHold.Epoch {
+		t.Fatalf("matter epoch = %d (%v), want %d", epoch, err, wantHold.Epoch)
+	}
+
+	// These are all rows written during the two attempts. The winner writes
+	// one actor-bound placement and one actor-less activation; the loser writes none.
+	type holdAudit struct {
+		Action, Tenant, Actor, HoldID, Matter, Reason string
+		Epoch, ScopeEpoch                             int64
+	}
+	rows, err = f.pool.Query(ctx, `SELECT action, tenant_id::text, COALESCE(actor_id::text, ''),
+		COALESCE(detail->>'hold_id', ''), COALESCE(detail->>'matter_id', ''), COALESCE(detail->>'reason', ''),
+		COALESCE((detail->>'epoch')::bigint, 0), COALESCE((detail->>'scope_epoch')::bigint, 0)
+		FROM audit_log WHERE id > $1 ORDER BY action`, auditBefore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	audits, err := pgx.CollectRows(rows, pgx.RowToStructByPos[holdAudit])
+	wantAudits := []holdAudit{
+		{Action: "hold.effective", Tenant: f.tenant, HoldID: wantHold.ID, ScopeEpoch: wantHold.Epoch},
+		{Action: "hold.place", Tenant: f.tenant, Actor: intent.principal.UserID, HoldID: wantHold.ID, Matter: f.m1, Reason: intent.reason, Epoch: wantHold.Epoch},
+	}
+	if err != nil || !slices.Equal(audits, wantAudits) {
+		t.Fatalf("placement audit identities: got %+v (%v), want %+v", audits, err, wantAudits)
 	}
 }
 
