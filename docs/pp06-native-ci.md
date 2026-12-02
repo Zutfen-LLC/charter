@@ -29,17 +29,31 @@ The same command is used on Actions and an operator-owned disposable Linux
 amd64 VM, from a clean, detached checkout of the exact candidate:
 
 ```sh
-python3 -B scripts/pp06-native.py --candidate "$CANDIDATE" \
+python3 -B scripts/pp06-native.py --toolchain current-main --candidate "$CANDIDATE" \
   --scratch "$RUN_TEMP" --receipt "$EVIDENCE/qualification.json"
 ```
 
 Use fresh directories outside the checkout. Do not run on a shared Docker
-host. The runner first executes `pp06-prepare.sh` with network access, then
-sources its generated `go-env.sh` for both historical drivers. Execution
+host. The `current-main` profile uses the supported Go 1.27.4 Linux amd64
+distribution from the [official Go downloads][go-downloads], pinned to
+SHA-256 `7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840`.
+This is a build pin, not a change to the minimum in `go.mod`. The runner
+first executes `pp06-prepare.sh` with network access, verifies the installed
+tree against the pinned archive, and sources the generated `go-env.sh` for
+the bounded PP06 probe launcher and unchanged C09 verifier. Execution
 uses the verified local inputs, `GOPROXY=off` and `--pull=never`. The probe uses
 PostgreSQL and an IAM-loaded SeaweedFS instance in a loopback-only container
 namespace. The verifier uses a separate Docker `--network none` container;
 the case driver asserts only loopback and no IPv4 routes before any case.
+
+Historical C09 reproduction still defaults to the Go 1.24.7 preparation
+profile and uses the original C09 drivers and fixtures. For a historical
+targeted replay on a disposable runner, substitute `--toolchain historical-c09`
+in the command above. Do not reuse a tools directory across profiles. The
+Go version in the pinned runtime container image is not the compiler for
+either profile; the drivers build on the runner and stage the resulting binaries.
+
+[go-downloads]: https://go.dev/dl/#go1.27.4
 
 Zero exit is not sufficient. The gate requires all 48 named native checks,
 both compliance canary readbacks, all 18 named verifier results with the
@@ -51,8 +65,12 @@ containers, the lane still fails. Images are disposable VM-local cache.
 
 Only `qualification.json` is uploaded (14 days); it contains the candidate
 and tree, verified input digests, counts, isolation and teardown verdicts,
-phase exits and timing. The job summary shows the high-level result. Raw
-receipts, credentials, logs and run-local fixtures stay in private scratch and
+phase exits and timing. The job summary shows the high-level result. The
+`pp06-native-v2` current-main receipt also binds the actual Go build version
+and digest of `charter`, `unpack` and `verify` to their staged or guest-read
+hashes; a missing proof, different compiler version, or digest mismatch fails
+the job. The historical targeted profile still emits `pp06-native-v1`.
+Raw receipts, credentials, logs and run-local fixtures stay in private scratch and
 are removed, not sent to Actions logs or artifacts. Publication is attempted
 even on failure; hard runner loss or a forced stop can prevent upload, which
 is never a pass.

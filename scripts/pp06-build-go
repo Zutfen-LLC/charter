@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""Build only the three current-main PP06 programs and attest their output bytes."""
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+
+args = sys.argv[1:]
+go = Path(os.environ['PP06_TOOLS']) / 'go/bin/go'
+if args == ['version']:
+    os.execv(go, [str(go), 'version'])
+
+build = args[2:] if args[:1] == ['-C'] else args
+programs = {'./cmd/charter': 'charter', './cmd/charter-export-unpack': 'unpack',
+            './cmd/charter-verify': 'verify'}
+if (len(build) != 4 or build[:2] != ['build', '-o'] or
+        Path(build[2]).name != programs.get(build[3])):
+    raise SystemExit('PP06: unsupported build command')
+
+subprocess.run([go, *args], check=True)
+output = Path(build[2])
+version_line = subprocess.check_output([go, 'version', str(output)], text=True).rstrip('\n')
+version = version_line.removeprefix(f'{output}: ')
+if not version.startswith('go') or any(char.isspace() for char in version):
+    raise SystemExit('PP06: missing binary Go version')
+with output.open('rb') as binary:
+    sha256 = hashlib.file_digest(binary, 'sha256').hexdigest()
+with (Path(os.environ['PP06_BUILD_EVIDENCE']) / (output.name + '.txt')).open('x') as proof:
+    proof.write(f'{version}\t{sha256}\n')

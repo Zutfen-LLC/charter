@@ -2,17 +2,57 @@
 import importlib.util
 import json
 from pathlib import Path
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 
-SPEC = importlib.util.spec_from_file_location(
-    'pp06_native', Path(__file__).resolve().parents[2] / 'scripts/pp06-native.py')
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / 'scripts/pp06-native.py'
+SPEC = importlib.util.spec_from_file_location('pp06_native', SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
 lane = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(lane)
 
 
 class NativeEvidence(unittest.TestCase):
+    def test_current_main_selects_only_the_published_toolchain(self):
+        result = subprocess.run([sys.executable, '-B', str(SCRIPT), '--toolchain', 'current-main',
+                                 '--help'], text=True, capture_output=True, check=True)
+        self.assertIn('--toolchain {historical-c09,current-main}', result.stdout)
+        self.assertEqual(lane.CURRENT_GO_VERSION, 'go1.27.4')
+        self.assertEqual(lane.CURRENT_GO_SHA256,
+                         '7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840')
+        self.assertIn('--toolchain current-main', (ROOT / '.github/workflows/pp06-native.yml').read_text())
+
+    def test_prepare_rejects_an_unknown_toolchain_before_creating_outputs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            tools, receipts = Path(temp) / 'tools', Path(temp) / 'receipts'
+            result = subprocess.run(['bash', 'scripts/pp06-prepare.sh'], cwd=ROOT, text=True,
+                                    capture_output=True, env=dict(os.environ, PP06_TOOLS=str(tools),
+                                    PP06_RECEIPTS=str(receipts), PP06_TOOLCHAIN_PROFILE='arbitrary'))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('unknown toolchain profile', result.stderr)
+            self.assertFalse(tools.exists())
+            self.assertFalse(receipts.exists())
+
+    def test_current_binary_proof_requires_exact_compiler_and_staged_digest(self):
+        digest = 'a' * 64
+        with tempfile.TemporaryDirectory() as temp:
+            proof = Path(temp) / 'charter.txt'
+            proof.write_text(f'go1.27.4\t{digest}\n')
+            self.assertEqual(lane.binary_proof(proof, digest),
+                             {'go_version': 'go1.27.4', 'sha256': digest})
+            for data in (f'go1.24.7\t{digest}\n', f'go1.27.4\t{"b" * 64}\n',
+                         f'go1.27.4\t{digest}\nextra\n', ''):
+                proof.write_text(data)
+                with self.assertRaisesRegex(lane.Refused, 'build-toolchain-binding'):
+                    lane.binary_proof(proof, digest)
+            proof.unlink()
+            with self.assertRaisesRegex(lane.Refused, 'build-toolchain-binding'):
+                lane.binary_proof(proof, digest)
+
     def test_removes_read_only_go_module_tree_without_following_links(self):
         with tempfile.TemporaryDirectory() as temp:
             work = Path(temp) / 'run'
