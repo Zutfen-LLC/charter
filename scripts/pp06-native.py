@@ -232,6 +232,20 @@ def teardown(work, env, baseline):
         return 'inventory-or-removal-failed'
 
 
+def remove_scratch(work):
+    # Go makes extracted module directories read-only. Make only these
+    # run-owned directories writable, without following links, before removal.
+    modules = work / 'modules'
+    try:
+        if not modules.is_symlink():
+            for directory, _, _ in os.walk(modules, followlinks=False):
+                os.chmod(directory, 0o700, follow_symlinks=False)
+        shutil.rmtree(work)
+    except OSError:
+        pass
+    return not os.path.lexists(work)
+
+
 def qualify(candidate, scratch, report):
     start = time.monotonic()
     scratch.mkdir(parents=True, exist_ok=True)
@@ -289,11 +303,9 @@ def qualify(candidate, scratch, report):
         report['failure'] = 'command-or-evidence-error'
     finally:
         report['docker_teardown'] = teardown(work, env, baseline) if baseline is not None else 'not-started'
-        try:
-            shutil.rmtree(work)
-        except OSError:
-            pass
-        report['scratch_absent'] = not os.path.lexists(work)
+        report['scratch_absent'] = remove_scratch(work)
+        if not report['scratch_absent'] or report['docker_teardown'] not in ('clean', 'not-started'):
+            report.setdefault('failure', 'teardown')
         report['wall_seconds'] = round(time.monotonic() - start, 2)
         report['verdict'] = ('PASS' if report['stage'] == 'complete' and report['docker_teardown'] == 'clean'
                              and report['scratch_absent'] and 'failure' not in report else 'FAIL')
