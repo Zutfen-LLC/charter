@@ -20,6 +20,9 @@ class Refused(Exception):
 
 
 GO = 'da18191ddb7db8a9339816f3e2b54bdded8047cdc2a5d67059478f8d1595c43f'
+CURRENT_GO_VERSION = 'go1.27.4'
+CURRENT_GO_SHA256 = '7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840'
+TOOLCHAINS = {'historical-c09': ('go1.24.7', GO), 'current-main': (CURRENT_GO_VERSION, CURRENT_GO_SHA256)}
 WEED = 'b0e48a0d0bd26d206cc4e96b3edcfebded8086b47d77f619b9a676f4f51abd36'
 IMAGES = {
     'postgres': ('f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d',
@@ -132,15 +135,20 @@ def run_phase(report, key, work, env, seconds, *cmd):
 
 def verified_inputs(work, report, env, fixtures):
     logs = (work / 'prep/pp06-prepare.txt').read_text().splitlines()
+    profile = env['PP06_TOOLCHAIN_PROFILE']
+    release, archive = TOOLCHAINS[profile]
+    version_string = f'{release} linux/amd64'
     need(any(line.endswith(' result=PREPARED') for line in logs) and
          any(line.endswith(' repo_head=' + report['candidate']) for line in logs) and
-         f'go_tarball_sha256={GO} verified=go.dev-published' in logs and
-         any(line.startswith(f'go_tree_byte_verified=ok distribution={GO} files=') for line in logs) and
-         'go_version=go version go1.24.7 linux/amd64' in logs and
+         f'toolchain_profile={profile}' in logs and
+         f'go_tarball_sha256={archive} verified=go.dev-published' in logs and
+         any(line.startswith(f'go_tree_byte_verified=ok distribution={archive} files=') for line in logs) and
+         f'go_version=go version {version_string}' in logs and
          'weed_member=weed-only digest_verified_before_install=yes' in logs and
          f'weed_sha256={WEED}' in logs and 'offline_build=ok GOPROXY=off' in logs and
          any(line.startswith('module_cache=') and line.endswith(' go_mod_verify=ok GOPROXY=off') for line in logs),
          'prepare-receipt')
+    need(digest(work / f'tools/downloads/{release}.linux-amd64.tar.gz') == archive, 'go-distribution-digest')
     need(digest(work / 'tools/weed') == WEED, 'weed-digest')
     images = {}
     for name, (registry, image) in IMAGES.items():
@@ -155,11 +163,18 @@ def verified_inputs(work, report, env, fixtures):
     files = {name: 'sha256:' + digest(fixtures / name) for name in FIXTURES}
     need(manifest['fixture_version'] == version and manifest['files'] == files and
          f'offline_fixtures=verified fixture_version={version}' in logs, 'fixture-identity')
-    return dict(go_version='go1.24.7 linux/amd64', go_distribution_sha256=GO, go_tree_verified=True,
+    return dict(go_version=version_string, go_distribution_sha256=archive, go_tree_verified=True,
                 weed_sha256=WEED, images=images, go_modules_verified=True,
                 go_mod_sha256=digest(Path('go.mod')), go_sum_sha256=digest(Path('go.sum')),
                 fixture_version=version, fixture_identity_sha256=digest(fixtures / 'identity.json'),
                 fixture_files=files)
+
+
+def binary_proof(path, expected_digest):
+    need(isinstance(expected_digest, str) and re.fullmatch(r'[0-9a-f]{64}', expected_digest) and
+         path.is_file() and path.read_text() == f'{CURRENT_GO_VERSION}\t{expected_digest}\n',
+         'build-toolchain-binding')
+    return dict(go_version=CURRENT_GO_VERSION, sha256=expected_digest)
 
 
 def probe_evidence(out, report, work):
@@ -173,6 +188,9 @@ def probe_evidence(out, report, work):
     need(binding['repo_head'] == report['candidate'] and binding['repo_tree'] == report['tree'] and
          binding['payload_source'] == 'git-archive:' + report['candidate'] and binding['weed_sha256'] == WEED and
          binding['c09_pilot_test_sha256'] is None, 'probe-binding')
+    if report.get('toolchain_profile') == 'current-main':
+        report['built_programs']['charter'] = binary_proof(work / 'build-evidence/charter.txt',
+                                                            binding['charter_sha256'])
     native = json.loads((out / f'native-{short}.json').read_text())
     need(native['run'] == short and native['identity'] == dict(repo_head=report['candidate'],
          probe_sha256=digest(Path('scripts/retention-lab/native-probe.py'))) and
@@ -205,6 +223,9 @@ def verifier_evidence(out, report, work):
          (out / 'binding.sha256').read_text() == f'{digest(out / "candidate-binding.json")}  candidate-binding.json\n' and
          Counter((out / 'input-readback.txt').read_text().splitlines()) ==
          Counter([f'./{name}: OK' for name in members] + ['candidate-binding.json: OK']), 'verifier-input-readback')
+    if report.get('toolchain_profile') == 'current-main':
+        for name in ('unpack', 'verify'):
+            report['built_programs'][name] = binary_proof(work / f'build-evidence/{name}.txt', members[name])
     report['verifier_passed'] = passed_verifier(out, binding)
     lines = (out / 'cleanup.txt').read_text().splitlines()
     need(len(lines) == 3 and re.fullmatch(r'container absent: charter-c09-offline-[a-zA-Z0-9]{8}', lines[0]) and
@@ -246,13 +267,14 @@ def remove_scratch(work):
     return not os.path.lexists(work)
 
 
-def qualify(candidate, scratch, report):
+def qualify(candidate, scratch, report, profile):
     start = time.monotonic()
     scratch.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix='pp06-native-', dir=scratch)).resolve()
     env = {'PATH': os.environ['PATH'], 'LANG': 'C.UTF-8', 'HOME': str(work / 'home'),
            'TMPDIR': str(work / 'tmp'), 'GOMODCACHE': str(work / 'modules'), 'GOCACHE': str(work / 'gocache'),
            'PP06_TOOLS': str(work / 'tools'), 'PP06_RECEIPTS': str(work / 'prep'),
+           'PP06_TOOLCHAIN_PROFILE': profile,
            'CHARTER_C09_CANDIDATE': candidate}
     baseline = None
     try:
@@ -278,11 +300,18 @@ def qualify(candidate, scratch, report):
         report['inputs'] = verified_inputs(work, report, env, fixtures)
         offline = dict(env, GOPROXY='off', GOSUMDB='off', C09_GO=str(work / 'tools/go/bin/go'))
         bind = ('bash', '-euc', 'source "$PP06_TOOLS/go-env.sh"; exec "$@"', 'pp06')
+        weed = str(work / 'tools/weed')
+        if profile == 'current-main':
+            proofs = work / 'build-evidence'
+            proofs.mkdir()
+            offline.update(C09_GO=str(Path('scripts/pp06-build-go').resolve()), PP06_BUILD_EVIDENCE=str(proofs))
+            probe_cmd = ('scripts/pp06-probe.sh', offline['C09_GO'], weed)
+        else:
+            probe_cmd = ('scripts/c09-pilot.sh', '--probe-only', '--go', offline['C09_GO'], '--weed', weed)
         probe = work / 'probe-evidence'
         probe.mkdir()
         run_phase(report, 'probe', work, dict(offline, CHARTER_C09_EVIDENCE=str(probe)), 300,
-                  *bind, 'scripts/c09-pilot.sh', '--probe-only', '--go', offline['C09_GO'],
-                  '--weed', str(work / 'tools/weed'))
+                  *bind, *probe_cmd)
         report['stage'] = 'probe-evidence'
         probe_evidence(probe, report, work)
         verifier = work / 'verifier-evidence'
@@ -316,18 +345,22 @@ def main():
     parser.add_argument('--candidate', required=True)
     parser.add_argument('--scratch', required=True, type=Path)
     parser.add_argument('--receipt', required=True, type=Path)
+    parser.add_argument('--toolchain', choices=tuple(TOOLCHAINS), default='historical-c09')
     args = parser.parse_args()
     if not re.fullmatch(r'[0-9a-f]{40}', args.candidate):
         parser.error('candidate must be a full commit SHA')
     if os.environ.get('GITHUB_ACTIONS') == 'true':
-        need(os.environ.get('GITHUB_REPOSITORY') == 'Zutfen-LLC/charter' and
+        need(args.toolchain == 'current-main' and os.environ.get('GITHUB_REPOSITORY') == 'Zutfen-LLC/charter' and
              os.environ.get('GITHUB_REF') == 'refs/heads/main' and
              os.environ.get('GITHUB_EVENT_NAME') in ('schedule', 'workflow_dispatch') and
              os.environ.get('GITHUB_SHA') == args.candidate, 'not-trusted-main-event')
     os.umask(0o077)
     args.receipt.parent.mkdir(parents=True, exist_ok=True)
-    report = dict(schema='pp06-native-v1', verdict='FAIL', stage='initialization', candidate=args.candidate,
-                  probe_expected=48, verifier_expected=18, probe_passed=0, verifier_passed=0)
+    report: dict[str, object] = dict(schema='pp06-native-v1', verdict='FAIL', stage='initialization',
+                                    candidate=args.candidate, probe_expected=48, verifier_expected=18,
+                                    probe_passed=0, verifier_passed=0)
+    if args.toolchain == 'current-main':
+        report.update(schema='pp06-native-v2', toolchain_profile=args.toolchain, built_programs={})
     # Convert ordinary cancellation into the same cleanup path as timeouts.
     def interrupted(signum, frame):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -337,7 +370,7 @@ def main():
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
     try:
-        qualify(args.candidate, args.scratch, report)
+        qualify(args.candidate, args.scratch, report, args.toolchain)
     finally:
         args.receipt.write_text(json.dumps(report, indent=2, sort_keys=True) + '\n')
     print(f"PP06 native: {report['verdict']} ({report['stage']}; {report.get('failure', 'see receipt')})")

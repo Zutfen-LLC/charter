@@ -92,7 +92,8 @@ class Pp06PrepareGates(unittest.TestCase):
         # bin/go executable, the pkg/tool compiler toolchain and the src
         # standard-library inputs — is compared against a fresh extraction of
         # that archive with diff.
-        self.assertIn('go_dist=$tools/downloads/go1.24.7.linux-amd64.tar.gz', text)
+        self.assertIn('GO_TARBALL_URL=https://go.dev/dl/go1.24.7.linux-amd64.tar.gz', text)
+        self.assertIn('go_dist=$tools/downloads/${GO_TARBALL_URL##*/}', text)
         self.assertIn('[[ $(sha256sum "$go_dist" | cut -d\' \' -f1) == "$GO_TARBALL_SHA256" ]]', text)
         self.assertIn('diff -r --no-dereference "$tmpdist/go" "$tools/go"', text)
         self.assertIn('say "go_tree_byte_verified=ok distribution=$GO_TARBALL_SHA256 files=$go_tree_files"', text)

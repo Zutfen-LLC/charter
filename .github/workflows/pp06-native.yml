@@ -23,7 +23,7 @@ jobs:
           evidence="$RUNNER_TEMP/pp06-evidence-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           umask 077
           mkdir -- "$evidence"
-          printf '{"schema":"pp06-native-v1","verdict":"FAIL","stage":"before-lane-receipt","candidate":"%s"}\n' \
+          printf '{"schema":"pp06-native-v2","toolchain_profile":"current-main","verdict":"FAIL","stage":"before-lane-receipt","candidate":"%s"}\n' \
             "$GITHUB_SHA" > "$evidence/qualification.json"
       - name: Check out the event commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -33,7 +33,7 @@ jobs:
       - name: Acquire pinned inputs, then run probe and disconnected verifier
         shell: bash
         run: |
-          python3 -B scripts/pp06-native.py --candidate "$GITHUB_SHA" --scratch "$RUNNER_TEMP" \
+          python3 -B scripts/pp06-native.py --toolchain current-main --candidate "$GITHUB_SHA" --scratch "$RUNNER_TEMP" \
             --receipt "$RUNNER_TEMP/pp06-evidence-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/qualification.json"
       - name: Publish job summary
         if: always()
@@ -47,6 +47,7 @@ jobs:
                 "- Verdict: \(.verdict) (\(.stage))",
                 "- Candidate: `\(.candidate)`; tree: `\(.tree // "not recorded")`",
                 "- Inputs verified: \(.inputs != null)",
+                "- Build profile: \(.toolchain_profile); Go: \(.inputs.go_version // "not verified")",
                 "- Native checks: \(.probe_passed // 0)/48; verifier executions: \(.verifier_passed // 0)/18",
                 "- Verifier network: \(.verifier_network // "not proven")",
                 "- Wall time: \(.wall_seconds // "not recorded") s",

@@ -28,6 +28,16 @@ umask 077
 GO_TARBALL_URL=https://go.dev/dl/go1.24.7.linux-amd64.tar.gz
 GO_TARBALL_SHA256=da18191ddb7db8a9339816f3e2b54bdded8047cdc2a5d67059478f8d1595c43f
 GO_VERSION_STRING='go version go1.24.7 linux/amd64'
+toolchain_profile=${PP06_TOOLCHAIN_PROFILE-historical-c09}
+case "$toolchain_profile" in
+  historical-c09) ;;
+  current-main)
+    GO_TARBALL_URL=https://go.dev/dl/go1.27.4.linux-amd64.tar.gz
+    GO_TARBALL_SHA256=7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840
+    GO_VERSION_STRING='go version go1.27.4 linux/amd64'
+    ;;
+  *) echo 'PP06 PREPARE REFUSED: unknown toolchain profile' >&2; exit 64 ;;
+esac
 WEED_URL=https://github.com/seaweedfs/seaweedfs/releases/download/4.55/linux_amd64.tar.gz
 WEED_SHA256=b0e48a0d0bd26d206cc4e96b3edcfebded8086b47d77f619b9a676f4f51abd36
 WEED_RELEASE_ID='seaweedfs/seaweedfs tag 4.55 (commit a98c9e27185cf1003eca095761a39973c60734db)'
@@ -74,16 +84,17 @@ verify_image(){
 
 # --- Go toolchain (byte-verified against the pinned distribution) ---------
 go_bin=$tools/go/bin/go
-go_dist=$tools/downloads/go1.24.7.linux-amd64.tar.gz
+go_dist=$tools/downloads/${GO_TARBALL_URL##*/}
+say "toolchain_profile=$toolchain_profile"
 if [[ ${PP06_VERIFY_ONLY:-} != 1 ]]; then
   mkdir -p "$tools/downloads"
   say "go_tarball_url=$GO_TARBALL_URL"
-  curl -fsSL --retry 3 -o "$tools/downloads/go1.24.7.linux-amd64.tar.gz" "$GO_TARBALL_URL" || die "go tarball download failed"
-  [[ $(sha256sum "$tools/downloads/go1.24.7.linux-amd64.tar.gz" | cut -d' ' -f1) == "$GO_TARBALL_SHA256" ]] \
+  curl -fsSL --retry 3 -o "$go_dist" "$GO_TARBALL_URL" || die "go tarball download failed"
+  [[ $(sha256sum "$go_dist" | cut -d' ' -f1) == "$GO_TARBALL_SHA256" ]] \
     || die "go tarball digest mismatch (expected the go.dev published checksum)"
   say "go_tarball_sha256=$GO_TARBALL_SHA256 verified=go.dev-published"
   rm -rf "$tools/go"
-  tar -xzf "$tools/downloads/go1.24.7.linux-amd64.tar.gz" -C "$tools" || die "go tarball extraction failed"
+  tar -xzf "$go_dist" -C "$tools" || die "go tarball extraction failed"
 fi
 # Byte gate: the installed toolchain must equal the pinned distribution
 # archive byte-for-byte BEFORE any Go command is invoked, so an altered
