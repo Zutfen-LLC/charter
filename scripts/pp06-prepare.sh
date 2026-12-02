@@ -16,7 +16,7 @@
 # is then bound to that verified tree: GOROOT points at it, and no
 # workspace, tool or module-routing override (GOWORK, GOFLAGS, GOPROXY,
 # GOSUMDB, GOPRIVATE, GONOPROXY, GONOSUMDB, GOINSECURE, GOTOOLCHAIN) is
-# inherited from the caller's environment.
+# inherited from the caller's environment or saved Go configuration.
 #
 # Usage (from a clean checkout of the exact candidate commit):
 #   PP06_TOOLS=/abs/tools PP06_RECEIPTS=/abs/receipts \
@@ -123,6 +123,8 @@ say "go_tree_byte_verified=ok distribution=$GO_TARBALL_SHA256 files=$go_tree_fil
 # github.com under GOPROXY=off when module metadata is missing); inherited
 # GOWORK/GOFLAGS would let a caller's workspace or flags redirect the
 # build; inherited GOTOOLCHAIN would download another toolchain.
+# Empty overrides fall back to saved Go settings unless GOENV is off.
+export GOENV=off
 export GOROOT="$tools/go"
 export GOTOOLCHAIN=local GOWORK=off GOFLAGS=
 export GOPRIVATE= GONOPROXY= GONOSUMDB= GOINSECURE=
@@ -156,6 +158,7 @@ cat >"$tools/go-env.sh" <<GOENV
 # the caller's environment, so this is how their Go invocations are bound
 # to the verified tree. The drivers set their own GOPROXY=off GOSUMDB=off
 # GOTOOLCHAIN=local.
+export GOENV=off
 export GOROOT="$tools/go"
 export GOTOOLCHAIN=local
 export GOWORK=off
