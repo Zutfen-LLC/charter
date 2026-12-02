@@ -69,6 +69,8 @@ class NativeEvidence(unittest.TestCase):
             env = dict(os.environ, GOENV='off', GOTOOLCHAIN='local', GOWORK='off',
                        GOPROXY='off', GOSUMDB='off', GOFLAGS='', CGO_ENABLED='0',
                        PP06_TOOLS=str(tools), PP06_BUILD_EVIDENCE=str(evidence))
+            env.pop('GOROOT', None)
+            env['GOROOT'] = subprocess.check_output([go, 'env', 'GOROOT'], env=env, text=True).strip()
             for target, name in (('charter', 'charter'), ('charter-export-unpack', 'unpack'),
                                  ('charter-verify', 'verify')):
                 pkg = source / 'cmd' / target
