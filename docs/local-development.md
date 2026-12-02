@@ -3,7 +3,9 @@
 Synthetic data only. This stack is disposable and is **not** a deployment.
 
 ## Prerequisites
-Go 1.24+, Docker with compose v2 (or your own disposable PostgreSQL 16 via `CHARTER_TEST_DATABASE_URL`), Python 3.
+Go 1.25.0 or newer (module minimum). Use a supported Go release for development;
+ordinary CI pins Go 1.27.4. Also required: Docker with Compose v2 (or your own
+disposable PostgreSQL 16 via `CHARTER_TEST_DATABASE_URL`) and Python 3.
 
 ## One command
 ```bash
