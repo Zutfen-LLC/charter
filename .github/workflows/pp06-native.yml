@@ -1,0 +1,68 @@
+name: PP06 targeted native qualification
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '37 6 * * 2' # Tuesdays at 06:37 UTC
+permissions:
+  contents: read
+concurrency:
+  group: pp06-targeted-native-main
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: >-
+      github.repository == 'Zutfen-LLC/charter' && github.ref == 'refs/heads/main' &&
+      github.workflow_ref == 'Zutfen-LLC/charter/.github/workflows/pp06-native.yml@refs/heads/main' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Initialize allowlisted evidence
+        shell: bash
+        run: |
+          evidence="$RUNNER_TEMP/pp06-evidence-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          umask 077
+          mkdir -- "$evidence"
+          printf '{"schema":"pp06-native-v1","verdict":"FAIL","stage":"before-lane-receipt","candidate":"%s"}\n' \
+            "$GITHUB_SHA" > "$evidence/qualification.json"
+      - name: Check out the event commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Acquire pinned inputs, then run probe and disconnected verifier
+        shell: bash
+        run: |
+          python3 -B scripts/pp06-native.py --candidate "$GITHUB_SHA" --scratch "$RUNNER_TEMP" \
+            --receipt "$RUNNER_TEMP/pp06-evidence-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/qualification.json"
+      - name: Publish job summary
+        if: always()
+        shell: bash
+        run: |
+          receipt="$RUNNER_TEMP/pp06-evidence-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/qualification.json"
+          {
+            echo '### PP06 targeted native qualification'
+            if [[ -s $receipt ]]; then
+              jq -r '
+                "- Verdict: \(.verdict) (\(.stage))",
+                "- Candidate: `\(.candidate)`; tree: `\(.tree // "not recorded")`",
+                "- Inputs verified: \(.inputs != null)",
+                "- Native checks: \(.probe_passed // 0)/48; verifier executions: \(.verifier_passed // 0)/18",
+                "- Verifier network: \(.verifier_network // "not proven")",
+                "- Wall time: \(.wall_seconds // "not recorded") s",
+                "- Teardown: Docker \(.docker_teardown // "not proven"); scratch absent: \(.scratch_absent // false)",
+                "- Failure: \(.failure // "none recorded")"
+              ' "$receipt"
+            else
+              echo '- No qualification receipt; this is not a pass.'
+            fi
+            echo 'This lane does not qualify full C09 or PP09.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload only the curated qualification receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pp06-native-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pp06-evidence-${{ github.run_id }}-${{ github.run_attempt }}/qualification.json
+          if-no-files-found: error
+          retention-days: 14
