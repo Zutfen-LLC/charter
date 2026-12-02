@@ -37,7 +37,7 @@ Use fresh directories outside the checkout. Do not run on a shared Docker
 host. The `current-main` profile uses the supported Go 1.27.4 Linux amd64
 distribution from the [official Go downloads][go-downloads], pinned to
 SHA-256 `7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840`.
-This is a build pin, not a change to the minimum in `go.mod`. The runner
+This build pin is independent of the minimum in `go.mod`. The runner
 first executes `pp06-prepare.sh` with network access, verifies the installed
 tree against the pinned archive, and sources the generated `go-env.sh` for
 the bounded PP06 probe launcher and unchanged C09 verifier. Execution
@@ -46,10 +46,13 @@ PostgreSQL and an IAM-loaded SeaweedFS instance in a loopback-only container
 namespace. The verifier uses a separate Docker `--network none` container;
 the case driver asserts only loopback and no IPv4 routes before any case.
 
-Historical C09 reproduction still defaults to the Go 1.24.7 preparation
-profile and uses the original C09 drivers and fixtures. For a historical
-targeted replay on a disposable runner, substitute `--toolchain historical-c09`
-in the command above. Do not reuse a tools directory across profiles. The
+Historical C09 reproduction uses Go 1.24.7 and the original C09 drivers and
+fixtures at the exact source revision named by the historical evidence. Do
+not use the current checkout: the patched dependencies require Go 1.25.0
+or newer. For a historical PP06 targeted replay on a disposable runner, check
+out the historical PP06 revision that supplied the receipt (it must contain
+`pp06-native.py`), then use `--toolchain historical-c09` with that revision's
+runner. Do not reuse a tools directory across profiles. The
 Go version in the pinned runtime container image is not the compiler for
 either profile; the drivers build on the runner and stage the resulting binaries.
 
