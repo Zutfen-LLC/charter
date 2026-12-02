@@ -1,0 +1,16 @@
+{
+  "description": "Deterministic synthetic fixture set for the disconnected verifier (PP06 slice 4). The anchors are trust inputs: supply them to scripts/c09-offline.sh; the harness never derives them.",
+  "files": {
+    "historical-anchor.txt": "sha256:2458115b6f2a022a32a454db7b928594eb6827cd97333a63d6974489381c03b5",
+    "historical-transport.json": "sha256:d0f68cf7954df01ccf091208c311fe18fce4fd57c79ece6a803ffc08d5a26b2e",
+    "positive-anchor.txt": "sha256:35b6f77b7649dcd8389d9b1620772ee1dc8270e0a287a9fc5cc3947ad8df8c5f",
+    "positive-transport.json": "sha256:e00e759ef55e7697a208eafb28063576233338edf022f06b046976b2869e3913",
+    "replacement-anchor.txt": "sha256:a697c20b92abcbd3e213d7245aa77fa13f7bdf33ac3b648e86236c99e61edbd8",
+    "replacement-transport.json": "sha256:572a2978b8a4a30b0e0329b07c1618ef291e0482ebb237481421f5ee2abaa92f",
+    "unsafe-anchor.txt": "sha256:060c5508e719cec1b173d9a6f80986b13b043c853c92c1a11f5d2348c904ff2b",
+    "unsafe-manifest.json": "sha256:36d62a6c37b90899cf0808145ebd5453ea67534336a4fe33c1703ba343cb62b9"
+  },
+  "fixture_version": "pp06-offline-fixtures-v1",
+  "generator": "scripts/pp06-offline-fixture-gen.py",
+  "profile": "charter-s3-compliance-v1"
+}
