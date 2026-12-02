@@ -12,7 +12,7 @@ go = Path(os.environ['PP06_TOOLS']) / 'go/bin/go'
 if args == ['version']:
     os.execv(go, [str(go), 'version'])
 
-build = args[2:] if args[:1] == ['-C'] else args
+build = ['build', *args[3:]] if args[:2] == ['build', '-C'] else args
 programs = {'./cmd/charter': 'charter', './cmd/charter-export-unpack': 'unpack',
             './cmd/charter-verify': 'verify'}
 if (len(build) != 4 or build[:2] != ['build', '-o'] or

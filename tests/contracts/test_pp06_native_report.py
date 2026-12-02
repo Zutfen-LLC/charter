@@ -1,8 +1,10 @@
 """Fail-closed evidence census for the targeted native lane (no Docker needed)."""
 import importlib.util
+import hashlib
 import json
 from pathlib import Path
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -52,6 +54,37 @@ class NativeEvidence(unittest.TestCase):
             proof.unlink()
             with self.assertRaisesRegex(lane.Refused, 'build-toolchain-binding'):
                 lane.binary_proof(proof, digest)
+
+    def test_build_adapter_accepts_exact_probe_and_verifier_command_shapes(self):
+        go = shutil.which('go')
+        self.assertIsNotNone(go)
+        assert go is not None
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source, tools, evidence = (root / name for name in ('source', 'tools', 'proof'))
+            (tools / 'go/bin').mkdir(parents=True)
+            (tools / 'go/bin/go').symlink_to(go)
+            evidence.mkdir()
+            wrapper = ROOT / 'scripts/pp06-build-go'
+            env = dict(os.environ, GOENV='off', GOTOOLCHAIN='local', GOWORK='off',
+                       GOPROXY='off', GOSUMDB='off', GOFLAGS='', CGO_ENABLED='0',
+                       PP06_TOOLS=str(tools), PP06_BUILD_EVIDENCE=str(evidence))
+            for target, name in (('charter', 'charter'), ('charter-export-unpack', 'unpack'),
+                                 ('charter-verify', 'verify')):
+                pkg = source / 'cmd' / target
+                pkg.mkdir(parents=True)
+                (pkg / 'main.go').write_text('package main\nfunc main() {}\n')
+                (source / 'go.mod').write_text('module example.org/pp06\n\ngo 1.24.7\n')
+                output = root / name
+                directory = ['-C', str(source)] if name == 'charter' else []
+                result = subprocess.run([wrapper, 'build', *directory, '-o', output, f'./cmd/{target}'],
+                                        cwd=root if directory else source, env=env, text=True,
+                                        capture_output=True, timeout=120)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                version = subprocess.check_output([go, 'version', str(output)], env=env, text=True)
+                version = version.strip().removeprefix(f'{output}: ')
+                self.assertEqual((evidence / (name + '.txt')).read_text(),
+                                 f'{version}\t{hashlib.sha256(output.read_bytes()).hexdigest()}\n')
 
     def test_removes_read_only_go_module_tree_without_following_links(self):
         with tempfile.TemporaryDirectory() as temp:
