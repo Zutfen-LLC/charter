@@ -41,8 +41,10 @@ restored rows.
 - Harness: `internal/server/synthetic_restore_qualification_test.go`,
   `synthetic_restore_controls_test.go` and `synthetic_restore_custody_test.go`
   behind `//go:build pp10restore`, executed by `scripts/pp10-restore/run.sh` and
-  projected by `scripts/pp10-restore/summarize.py`. The tagged test is not part
-  of the ordinary suite; CI only vets and compiles it.
+  projected by `scripts/pp10-restore/summarize.py`. The runner refuses any
+  tracked or untracked change in the checkout, records the head and harness
+  digests, and can bind an exact head with `PP10_EXPECT_HEAD`. The tagged test
+  is not part of the ordinary suite; CI only vets and compiles it.
 - Environment: PostgreSQL 16.16 from
   `postgres@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a`
   (image `sha256:a026aff735540e5492c2ac4a782edd7dffa9b3b816dbda710d63b7a84f2c9b82`),
@@ -52,19 +54,23 @@ restored rows.
 
 ## Reproduce
 
+From a clean checkout of this branch:
+
 ```
-GO_TOOLCHAIN_DIR=<Go 1.27.4> GO_MODULE_CACHE_DIR=<populated module cache> \
+PP10_EXPECT_HEAD=<commit> GO_TOOLCHAIN_DIR=<Go 1.27.4> GO_MODULE_CACHE_DIR=<populated module cache> \
   GO_BUILD_CACHE_DIR=<build cache> scripts/pp10-restore/run.sh /new/absolute/output
 python3 scripts/pp10-restore/summarize.py /new/absolute/output/stdout.log <new-summary.json> <new-matrix.md>
 ```
 
 The runner requires Docker with the pinned image already present
-(`--pull=never`). Every attempt records the source head, harness digests,
-environment, raw `go test -json` events, the private pre-revocation dump,
-per-table before/after state captures, `pg_dump`/`pg_restore` logs and
-container/volume teardown receipts. `summarize.py` refuses failed or skipped
-runs, non-closed fields, a relabeled stale disclosure or a claimed restored
-positive, and refuses to overwrite an existing output.
+(`--pull=never`). Every attempt records the source head, a clean-tree receipt,
+harness digests, environment, raw `go test -json` events, the private
+pre-revocation dump, per-table before/after state captures,
+`pg_dump`/`pg_restore` logs and container/volume teardown receipts, including
+when setup fails before a container exists. `summarize.py` refuses failed or
+skipped runs, non-closed fields, any row that does not match its frozen
+scenario shape (readiness, HTTP status, protected output, audit deltas,
+qualification, note and path), and refuses to overwrite an existing output.
 
 ## Measurements
 
@@ -85,14 +91,17 @@ positive, and refuses to overwrite an existing output.
 
 Harness assertions behind every row: the characterization test ran and passed
 exactly once with no skip; each expected scenario was emitted exactly once;
-refusal bodies matched the exact sanitized `404`/`503` documents with no
-protected tokens; every allow or deny delta was read back from the durable
-decision tables; the restored revocation timeline was verified directly on
-both databases before reading; the dump and restore completed with empty
-client logs; the source schema was an isolated `charter_test_` schema; the
-restored serving logins are not the owner; and teardown left no container or
-volume. A passing characterization run is evidence that these assertions held,
-not that the product is acceptable.
+every positive returned its exact authorized projection; refusal bodies matched
+the exact sanitized `404`/`503` documents with no protected tokens; every
+allow, deny and unknown delta was read back from the durable decision tables
+for the exact actor, matter and projection before and after each request and
+had to equal the expected value, and the fault controls had to leave the
+decision tables unchanged; the restored revocation timeline was verified
+directly on both databases before reading; the dump and restore completed with
+empty client logs; the source schema was an isolated `charter_test_` schema;
+the restored serving logins are not the owner; and teardown left no container
+or volume. A passing characterization run is evidence that these assertions
+held, not that the product is acceptable.
 
 ## Limits
 
@@ -129,10 +138,15 @@ owner-only evidence root on the contributor host and cited only by digest.
 Earlier attempts are retained separately and are not product evidence: seven
 harness development iterations by the delegated worker, one controller
 accounting correction where a control compared against a baseline taken before
-a legitimate positive, and one 24-row intermediate run. Two earlier complete
-42-row runs produced observations identical to the published projection; the
-last of them preceded only the removal of an unused assignment flagged by
-staticcheck. Every attempt recorded verified container and volume teardown. Static gates at the final harness
+a legitimate positive, and one 24-row intermediate run. Three complete 42-row
+runs at the same product source preceded the final run and produced
+observations identical to the published projection: the first two preceded the
+removal of an unused assignment flagged by staticcheck; the third was the head
+an independent review found to assert per-row audit deltas and positive
+controls rather than measure them (that review also reproduced the 42 rows
+independently). The corrected harness measures every delta and validates every
+positive exactly; the final run below is at those bytes. Every attempt recorded
+verified container and volume teardown. Static gates at the final harness
 bytes: `gofmt`, `go vet ./...`, `go vet -tags pp10restore ./...`, tagged
 compile-only, and staticcheck 0.8.2 for `./...` and `-tags pp10restore
 ./internal/server` all passed.
@@ -141,10 +155,10 @@ Final run (harness digests below, identical to the committed files):
 
 | Artifact | SHA-256 |
 | --- | --- |
-| `scripts/pp10-restore/run.sh` | `a89979e061f422771c43e9e006cbabb4136b8ac92d49ecc6341a7960daca22b1` |
-| `internal/server/synthetic_restore_qualification_test.go` | `43daf2a9e08f6530502ca2e15f1254a2e57e963faaab38bc3b381b7f13736ec2` |
+| `scripts/pp10-restore/run.sh` | `dfbe686e9d75f7e4ec86ef9155dcd2b9324296e203390cb2037c04fb0f98747f` |
+| `internal/server/synthetic_restore_qualification_test.go` | `a120bfa7f2ca8473300a0ef7c03b93b7bab09bc5bc949aaf9444d757bccc34ef` |
 | `internal/server/synthetic_restore_controls_test.go` | `8608390c71bad49774c2ae8f3cd007d6561778416b950ce152fbd6c57c045378` |
 | `internal/server/synthetic_restore_custody_test.go` | `b49a6934910510ade19f085fba4879a0f1e49d87f21da3bccf4573e8e4554f11` |
-| Raw `go test -json` events | `95e5585b9e42158ded30f8126a2b43a269cb6c5f3572b9cba07a127b6ee695d0` |
-| Private pre-revocation dump | `f857330f64e8b08e42a9e0fe0f02daa8cf20475de63a04703c142b6e77363156` |
-| Environment record | `58f9cfc48d9adf829578c628326f6d69ed8d5da4724f6f33bc6016b141e84657` |
+| Raw `go test -json` events | `1faeb05a4c63e4415517cc4792480695b6bd9a2f4b0409a5f447ba6f79eb34d4` |
+| Private pre-revocation dump | `154993c81159c2e6e576cc3691e8d686a17cbb9c803b9e372c64d0b676f0a044` |
+| Environment record | `93a083d6c665bcc45cbf2ca483693f1f499afbd5ab548e150fe46952722a1b94` |
