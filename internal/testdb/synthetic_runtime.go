@@ -40,7 +40,11 @@ func SyntheticRuntime(t *testing.T, owner *pgxpool.Pool) (recordsDB, identityDB 
 	// applications. Strip their inherited privileges on this schema's data.
 	exec("REVOKE ALL ON ALL TABLES IN SCHEMA " + id(schema) + " FROM charter_workspace_app, charter_evidence_app")
 	exec("REVOKE ALL ON ALL SEQUENCES IN SCHEMA " + id(schema) + " FROM charter_workspace_app, charter_evidence_app")
-	exec("GRANT USAGE ON SCHEMA " + id(schema) + " TO charter_synthetic_inspection")
+	// Namespace access is per login, not inherited from the shared group.
+	// Independently running synthetic fixture schemas in the same cluster
+	// must never authorize cross-fixture access.
+	exec("CREATE ROLE " + id(recordsLogin) + " LOGIN PASSWORD '" + password + "'")
+	exec("GRANT USAGE ON SCHEMA " + id(schema) + " TO " + id(recordsLogin))
 	exec("GRANT SELECT ON instance, schema_migrations, tenants, users, tenant_roles, projects, holds, hold_custodians, matter_hold_epochs, retention_items, retention_policies, tenant_protection, hold_version_claims, disposal_plans TO charter_synthetic_inspection")
 	exec("GRANT INSERT ON holds, hold_custodians, matter_hold_epochs, retention_items, tenant_protection, hold_version_claims, audit_log TO charter_synthetic_inspection")
 	exec("GRANT UPDATE(name) ON tenants TO charter_synthetic_inspection")
@@ -50,7 +54,6 @@ func SyntheticRuntime(t *testing.T, owner *pgxpool.Pool) (recordsDB, identityDB 
 	exec("GRANT UPDATE(fenced_at) ON tenant_protection TO charter_synthetic_inspection")
 	exec("GRANT UPDATE(state,verified_at) ON hold_version_claims TO charter_synthetic_inspection")
 	exec("GRANT USAGE ON SEQUENCE audit_log_id_seq TO charter_synthetic_inspection")
-	exec("CREATE ROLE " + id(recordsLogin) + " LOGIN PASSWORD '" + password + "'")
 	exec("CREATE ROLE " + id(identityLogin) + " LOGIN PASSWORD '" + password + "'")
 	exec("GRANT charter_synthetic_inspection TO " + id(recordsLogin))
 	exec("GRANT USAGE ON SCHEMA " + id(schema) + " TO " + id(identityLogin))

@@ -25,6 +25,9 @@ func NewSyntheticInspection(ctx context.Context, verifier *oidc.Verifier, identi
 	if err := records.CheckSyntheticRuntime(ctx, service.Store.DB, identityDB); err != nil {
 		return nil, records.ErrSyntheticUnavailable
 	}
+	if err := records.CheckSyntheticPolicySeed(ctx, service.Store.DB); err != nil {
+		return nil, records.ErrSyntheticUnavailable
+	}
 	a := &Auth{Verifier: verifier, Store: &store.Store{DB: identityDB}, Logf: func(string, ...any) {}}
 	return syntheticInspectionMux(a, service, inspection), nil
 }

@@ -7,6 +7,7 @@ import (
 
 	"github.com/Zutfen-LLC/charter/internal/store"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // SyntheticPolicy is the deliberately bounded fixture configuration vocabulary.
@@ -27,12 +28,49 @@ type syntheticPolicy struct {
 	Project  string
 }
 
+// CheckSyntheticPolicySeed is a read-only admission check on the trusted
+// initial policy revisions. Unconfigured matters may still be independently
+// preserved; a later inspection outage must not remove their hold fences.
+func CheckSyntheticPolicySeed(ctx context.Context, pool *pgxpool.Pool) error {
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return ErrSyntheticUnavailable
+	}
+	defer tx.Rollback(context.Background()) //nolint:errcheck
+	type scope struct{ tenant, matter string }
+	rows, err := tx.Query(ctx, `SELECT DISTINCT tenant_id::text, matter_id::text FROM synthetic_inspection_policy_revisions LIMIT 129`)
+	if err != nil {
+		return ErrSyntheticUnavailable
+	}
+	scopes, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (scope, error) {
+		var v scope
+		err := row.Scan(&v.tenant, &v.matter)
+		return v, err
+	})
+	if err != nil || len(scopes) == 0 || len(scopes) > 128 {
+		return ErrSyntheticUnavailable
+	}
+	for _, v := range scopes {
+		if _, err := loadSyntheticPolicy(ctx, tx, v.tenant, v.matter, true); err != nil {
+			return ErrSyntheticUnavailable
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ErrSyntheticUnavailable
+	}
+	return nil
+}
+
 func readSyntheticPolicy(ctx context.Context, tx pgx.Tx, tenant, matter string) (syntheticPolicy, error) {
+	return loadSyntheticPolicy(ctx, tx, tenant, matter, false)
+}
+
+func loadSyntheticPolicy(ctx context.Context, tx pgx.Tx, tenant, matter string, seed bool) (syntheticPolicy, error) {
 	var p syntheticPolicy
 	err := tx.QueryRow(ctx, `SELECT r.revision,r.project_id::text,r.editor_id::text,r.approvers::text[],r.reviewers::text[],
 		r.max_lifetime_seconds,r.escalation FROM (SELECT * FROM synthetic_inspection_policy_revisions
-		WHERE tenant_id=$1 AND matter_id=$2 ORDER BY revision DESC LIMIT 1) r
-		JOIN projects p ON p.id=r.project_id AND p.tenant_id=r.tenant_id AND p.matter_id=r.matter_id`, tenant, matter).
+		WHERE tenant_id=$1 AND matter_id=$2 AND (NOT $3::boolean OR revision=1) ORDER BY revision DESC LIMIT 1) r
+		JOIN projects p ON p.id=r.project_id AND p.tenant_id=r.tenant_id AND p.matter_id=r.matter_id`, tenant, matter, seed).
 		Scan(&p.Revision, &p.Project, &p.Editor, &p.Approvers, &p.Reviewers, &p.LifetimeSeconds, &p.Escalation)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !validSyntheticPolicy(p.SyntheticPolicy)) {
 		return syntheticPolicy{}, ErrNotFound

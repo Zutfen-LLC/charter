@@ -145,6 +145,22 @@ func inspectSyntheticLogin(ctx context.Context, db *pgxpool.Pool, kind string) (
 }
 
 func verifySyntheticACL(ctx context.Context, db *pgxpool.Pool, user, kind, schema string) error {
+	// search_path is not an access control: qualified names can reach any
+	// usable namespace. Ignore standard system schemas and allow default
+	// public USAGE only when it confers no application data access.
+	var foreign bool
+	if err := db.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM pg_namespace n WHERE n.nspname<>$2 AND n.nspname<>'information_schema' AND n.nspname !~ '^pg_'
+		AND (has_schema_privilege($1,n.oid,'CREATE') OR (has_schema_privilege($1,n.oid,'USAGE')
+		AND (n.nspname<>'public' OR EXISTS (SELECT 1 FROM pg_class c WHERE c.relnamespace=n.oid
+		    AND CASE WHEN c.relkind='S' THEN has_sequence_privilege($1,c.oid,'USAGE, SELECT, UPDATE')
+		    WHEN c.relkind IN ('r','p','v','m','f') THEN has_table_privilege($1,c.oid,'DELETE, TRUNCATE, TRIGGER')
+		      OR has_any_column_privilege($1,c.oid,'SELECT, INSERT, UPDATE, REFERENCES') ELSE false END)))))
+		OR EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+		WHERE n.nspname<>'information_schema' AND n.nspname !~ '^pg_' AND p.prosecdef
+		AND has_schema_privilege($1,n.oid,'USAGE') AND has_function_privilege($1,p.oid,'EXECUTE'))`, user, schema).Scan(&foreign); err != nil || foreign {
+		return errors.New("synthetic credential has access outside its admitted relations")
+	}
 	allowed := map[string]map[string]bool{}
 	if kind == "records" {
 		for _, t := range syntheticRecordsReads {
@@ -232,16 +248,15 @@ func verifySyntheticACL(ctx context.Context, db *pgxpool.Pool, user, kind, schem
 			return fmt.Errorf("synthetic runtime required relation %s is missing", t)
 		}
 	}
-	if kind == "identity" {
-		var bad bool
-		if err := db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind='S' AND (has_sequence_privilege($2,c.oid,'USAGE') OR has_sequence_privilege($2,c.oid,'SELECT') OR has_sequence_privilege($2,c.oid,'UPDATE')))`, schema, user).Scan(&bad); err != nil || bad {
-			return errors.New("synthetic identity login has sequence access")
-		}
-	} else {
-		var seq bool
-		if err := db.QueryRow(ctx, `SELECT has_sequence_privilege($1,$2,'USAGE') AND NOT has_sequence_privilege($1,$2,'UPDATE')`, user, pgx.Identifier{schema, "synthetic_inspection_audit_audit_id_seq"}.Sanitize()).Scan(&seq); err != nil || !seq {
-			return errors.New("synthetic records login audit sequence grant is unsafe")
-		}
+	var required, unexpected int
+	if err := db.QueryRow(ctx, `SELECT
+		count(*) FILTER (WHERE $3='records' AND c.relname IN ('audit_log_id_seq','synthetic_inspection_audit_audit_id_seq')
+		 AND has_sequence_privilege($2,c.oid,'USAGE') AND NOT has_sequence_privilege($2,c.oid,'SELECT, UPDATE')),
+		count(*) FILTER (WHERE ($3<>'records' OR c.relname NOT IN ('audit_log_id_seq','synthetic_inspection_audit_audit_id_seq'))
+		 AND has_sequence_privilege($2,c.oid,'USAGE, SELECT, UPDATE'))
+		FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind='S'`, schema, user, kind).
+		Scan(&required, &unexpected); err != nil || unexpected != 0 || (kind == "records" && required != 2) {
+		return errors.New("synthetic credential has unexpected or missing sequence privileges")
 	}
 	return nil
 }
