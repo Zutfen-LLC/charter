@@ -268,7 +268,9 @@ func (s *Store) PlaceHold(ctx context.Context, p store.Principal, scope Scope, r
 func (s *Store) PlaceSyntheticHold(ctx context.Context, p store.Principal, scope Scope, reason, idempotencyKey string) (*Hold, error) {
 	return s.placeHold(ctx, p, scope, reason, idempotencyKey, func(tx pgx.Tx, tenantID, matterID, actorID string) error {
 		var active bool
-		err := tx.QueryRow(ctx, `SELECT active FROM synthetic_preserve_duties WHERE tenant_id=$1 AND matter_id=$2 AND actor_id=$3 FOR SHARE`, tenantID, matterID, actorID).Scan(&active)
+		err := tx.QueryRow(ctx, `SELECT d.active FROM synthetic_preserve_duties d
+			WHERE d.tenant_id=$1 AND d.matter_id=$2 AND d.actor_id=$3
+			  AND EXISTS (SELECT 1 FROM projects p WHERE p.tenant_id=d.tenant_id AND p.matter_id=d.matter_id)`, tenantID, matterID, actorID).Scan(&active)
 		if err != nil || !active {
 			return ErrForbidden
 		}
