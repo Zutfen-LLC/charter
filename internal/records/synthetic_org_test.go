@@ -47,6 +47,17 @@ func TestSyntheticInspectionOrganizationsKeepIndependentPolicyAndEscalation(t *t
 	if err != nil || hold.State != records.HoldEffective {
 		t.Fatalf("B preservation: %v", err)
 	}
+	// A scoped officer's own matter is auditable, but a substituted hold
+	// from B must be indistinguishable from an absent hold and never logged.
+	for _, id := range []string{hold.ID, evidence.NewUUID()} {
+		in := f.in
+		in.Hold = id
+		before := auditCursor(f)
+		if result, err := f.api.Request(ctx, f.principal("carol"), in); !errors.Is(err, records.ErrNotFound) || result != (records.SyntheticRequestResult{}) {
+			t.Fatalf("foreign or absent hold did not yield the same refusal: %v", err)
+		}
+		expectSyntheticRefusal(f, before, "carol", "request", "deny", "selection_mismatch", "", "")
+	}
 	sel := records.SyntheticSelection{Project: otherProject, Matter: otherMatter, Turn: turn, Hold: hold.ID}
 	b, err := records.NewSyntheticInspectionStore(f.svc, func(_ context.Context, tenant string, scope records.SyntheticSelection) (records.SyntheticEventSet, error) {
 		if tenant != f.other || scope != sel {

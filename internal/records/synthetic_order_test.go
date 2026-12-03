@@ -71,7 +71,8 @@ func TestSyntheticInspectionRevocationBeforeRelease(t *testing.T) {
 		t.Fatalf("read after winning revoke: %v, %d bytes", got.err, len(got.data))
 	}
 	var order string
-	if err := f.pool.QueryRow(ctx, `SELECT string_agg(action,',' ORDER BY audit_id) FROM synthetic_inspection_audit WHERE grant_id=$1`, g.ID).Scan(&order); err != nil || order != "approve,revoke" {
+	if err := f.pool.QueryRow(ctx, `SELECT string_agg(action || ':' || outcome || coalesce(':' || reason_class,''),',' ORDER BY audit_id)
+		FROM synthetic_inspection_audit WHERE grant_id=$1`, g.ID).Scan(&order); err != nil || order != "approve:allow,revoke:allow,use:deny:grant_revoked" {
 		t.Fatalf("decision audit order: %q %v", order, err)
 	}
 }

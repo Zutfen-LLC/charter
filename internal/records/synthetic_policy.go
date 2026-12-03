@@ -28,6 +28,12 @@ type syntheticPolicy struct {
 	Project  string
 }
 
+// A policy naming the actor proves matter attribution, not authority for
+// the attempted operation. Each caller still checks its exact role.
+func (p syntheticPolicy) names(actor string) bool {
+	return p.Editor == actor || slices.Contains(p.Approvers, actor) || slices.Contains(p.Reviewers, actor)
+}
+
 // CheckSyntheticPolicySeed is a read-only admission check on the trusted
 // initial policy revisions. Unconfigured matters may still be independently
 // preserved; a later inspection outage must not remove their hold fences.
@@ -122,7 +128,8 @@ func syntheticSponsor(ctx context.Context, tx pgx.Tx, tenant, matter, actor stri
 	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM synthetic_preserve_duties d
 		JOIN users u ON u.tenant_id=d.tenant_id AND u.id=d.actor_id AND u.disabled_at IS NULL
 		JOIN tenant_roles r ON r.tenant_id=d.tenant_id AND r.user_id=d.actor_id AND r.role='records_officer'
-		WHERE d.tenant_id=$1 AND d.matter_id=$2 AND d.actor_id=$3 AND d.active)`, tenant, matter, actor).Scan(&ok)
+		WHERE d.tenant_id=$1 AND d.matter_id=$2 AND d.actor_id=$3 AND d.active
+		AND EXISTS (SELECT 1 FROM projects p WHERE p.tenant_id=d.tenant_id AND p.matter_id=d.matter_id))`, tenant, matter, actor).Scan(&ok)
 	return ok, err
 }
 
@@ -149,13 +156,23 @@ func (s *SyntheticInspection) EditPolicy(ctx context.Context, p store.Principal,
 		if err != nil {
 			return err
 		}
-		if prior.Editor != p.UserID || prior.Revision != expected {
+		if !prior.names(p.UserID) {
 			return ErrNotFound
+		}
+		scope := syntheticRefusalScope{matter: matter, revision: &prior.Revision}
+		if prior.Editor != p.UserID {
+			return scope.refuse(ctx, tx, p, "policy_edit", syntheticAuthorityInvalid, ErrNotFound)
+		}
+		if prior.Revision != expected {
+			return scope.refuse(ctx, tx, p, "policy_edit", syntheticPolicyRevisionMismatch, ErrNotFound)
 		}
 		for _, id := range slices.Concat([]string{next.Editor}, next.Approvers, next.Reviewers) {
 			ok, err := syntheticActive(ctx, tx, p.TenantID, id)
-			if err != nil || !ok {
-				return errOrSyntheticDeny(err)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return scope.refuse(ctx, tx, p, "policy_edit", syntheticAuthorityInvalid, ErrNotFound)
 			}
 		}
 		// Let SQL allocate the successor revision only from the actual prior.

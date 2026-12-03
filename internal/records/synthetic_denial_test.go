@@ -156,6 +156,27 @@ func TestSyntheticInspectionExpiryAtReleaseAudit(t *testing.T) {
 	expectSyntheticRefusal(f, before, "alice", "use", "deny", "grant_expired", r.ID, g.ID)
 }
 
+func TestSyntheticInspectionRefusalDoesNotCreateFences(t *testing.T) {
+	for _, table := range []string{"tenant_protection", "matter_hold_epochs"} {
+		t.Run(table, func(t *testing.T) {
+			f := newInspection(t)
+			r := f.request()
+			g := f.approve(r)
+			f.exec(`DELETE FROM `+table+` WHERE tenant_id=$1`, f.tenant)
+			before := auditCursor(f)
+			data, err := f.api.Inspect(context.Background(), f.principal("alice"), g.ID)
+			if !errors.Is(err, records.ErrNotFound) || data != nil {
+				t.Fatalf("missing fence: got %d bytes and error %v", len(data), err)
+			}
+			expectSyntheticRefusal(f, before, "alice", "use", "unknown", "coverage_unavailable", r.ID, g.ID)
+			var exists bool
+			if err := f.pool.QueryRow(context.Background(), `SELECT EXISTS(SELECT FROM `+table+` WHERE tenant_id=$1)`, f.tenant).Scan(&exists); err != nil || exists {
+				t.Fatalf("audited refusal bootstrapped a missing fence: %t %v", exists, err)
+			}
+		})
+	}
+}
+
 func TestSyntheticInspectionUnscopedRefusalDoesNotAudit(t *testing.T) {
 	f := newInspection(t)
 	ctx := context.Background()

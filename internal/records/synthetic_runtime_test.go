@@ -52,6 +52,22 @@ func TestCheckSyntheticRuntimeRejectsMissingIdentityGrant(t *testing.T) {
 	}
 }
 
+func TestCheckSyntheticRuntimeRejectsMissingRefusalAuditMigration(t *testing.T) {
+	owner := testdb.New(t)
+	r, i := testdb.SyntheticRuntime(t, owner)
+	ctx := context.Background()
+	if err := records.CheckSyntheticRuntime(ctx, r, i); err != nil {
+		t.Fatalf("isolated baseline: %v", err)
+	}
+	if _, err := owner.Exec(ctx, `ALTER TABLE synthetic_inspection_audit DROP COLUMN IF EXISTS reason_class;
+		DELETE FROM schema_migrations WHERE version='0015_synthetic_refusal_audit.sql'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := records.CheckSyntheticRuntime(ctx, r, i); err == nil {
+		t.Fatal("startup accepted a schema without the refusal audit migration")
+	}
+}
+
 func TestCheckSyntheticRuntimeRejectsExtraColumnGrant(t *testing.T) {
 	owner := testdb.New(t)
 	r, i := testdb.SyntheticRuntime(t, owner)

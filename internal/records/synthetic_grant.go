@@ -79,16 +79,27 @@ func (s *SyntheticInspection) Request(ctx context.Context, actor store.Principal
 		if err != nil || !officer {
 			return errOrSyntheticDeny(err)
 		}
+		scope := syntheticRefusalScope{matter: in.Matter}
 		cfg, err := readSyntheticPolicy(ctx, tx, p.TenantID, in.Matter)
+		if errors.Is(err, ErrNotFound) {
+			return scope.refuse(ctx, tx, p, "request", syntheticAuthorityInvalid, ErrNotFound)
+		}
 		if err != nil {
 			return err
 		}
-		if cfg.Project != in.Project || !slices.Contains(cfg.Reviewers, in.Reviewer) {
-			return ErrNotFound
+		scope.revision = &cfg.Revision
+		if cfg.Project != in.Project {
+			return scope.refuse(ctx, tx, p, "request", syntheticSelectionMismatch, ErrNotFound)
+		}
+		if !slices.Contains(cfg.Reviewers, in.Reviewer) {
+			return scope.refuse(ctx, tx, p, "request", syntheticAuthorityInvalid, ErrNotFound)
 		}
 		active, err := syntheticActive(ctx, tx, p.TenantID, in.Reviewer)
-		if err != nil || !active {
-			return errOrSyntheticDeny(err)
+		if err != nil {
+			return err
+		}
+		if !active {
+			return scope.refuse(ctx, tx, p, "request", syntheticAuthorityInvalid, ErrNotFound)
 		}
 		eligible := false
 		for _, id := range cfg.Approvers {
@@ -111,11 +122,11 @@ func (s *SyntheticInspection) Request(ctx context.Context, actor store.Principal
 			if result.Escalation == "" {
 				result.Escalation = "no_coverage"
 			}
-			return syntheticAudit(ctx, tx, p, in.Matter, "request", "deny", nil, nil, nil, &cfg.Revision, nil)
+			return scope.append(ctx, tx, p, "request", syntheticApproverUnavailable)
 		}
 		_, digest, epoch, err := s.verifiedSelection(ctx, tx, p.TenantID, in.SyntheticSelection)
 		if err != nil {
-			return err
+			return scope.selectionFailure(ctx, tx, p, "request", err)
 		}
 		digest = syntheticIntentDigest(p.UserID, in.Reviewer, in.Purpose, digest)
 		if err := tx.QueryRow(ctx, `INSERT INTO synthetic_inspection_requests
@@ -141,24 +152,50 @@ func (s *SyntheticInspection) Approve(ctx context.Context, actor store.Principal
 	var grant SyntheticGrant
 	err = s.transaction(ctx, actor, func(ctx context.Context, tx pgx.Tx, p store.Principal) error {
 		r, err := readSyntheticRequest(ctx, tx, p.TenantID, id, false)
-		if err != nil || r.grant != nil || r.revoked != nil || r.sponsor == p.UserID || r.reviewer == p.UserID || !bytes.Equal(r.digest, digest) {
-			return errOrSyntheticDeny(err)
+		if err != nil {
+			return err
+		}
+		scope := syntheticRefusalScope{matter: r.Matter}
+		if r.sponsor == p.UserID || r.reviewer == p.UserID {
+			return scope.refuse(ctx, tx, p, "approve", syntheticIndependenceRequired, ErrNotFound)
 		}
 		cfg, err := readSyntheticPolicy(ctx, tx, p.TenantID, r.Matter)
-		if err != nil || cfg.Project != r.Project || cfg.Revision != r.revision || !slices.Contains(cfg.Approvers, p.UserID) || !slices.Contains(cfg.Reviewers, r.reviewer) {
+		if err != nil || cfg.Project != r.Project || !cfg.names(p.UserID) {
 			return errOrSyntheticDeny(err)
+		}
+		scope.revision = &cfg.Revision
+		if !slices.Contains(cfg.Approvers, p.UserID) || !slices.Contains(cfg.Reviewers, r.reviewer) {
+			return scope.refuse(ctx, tx, p, "approve", syntheticAuthorityInvalid, ErrNotFound)
+		}
+		if cfg.Revision != r.revision {
+			return scope.refuse(ctx, tx, p, "approve", syntheticPolicyRevisionMismatch, ErrNotFound)
+		}
+		if r.grant != nil || r.revoked != nil {
+			return scope.refuse(ctx, tx, p, "approve", syntheticRequestNotPending, ErrNotFound)
+		}
+		if !bytes.Equal(r.digest, digest) {
+			return scope.refuse(ctx, tx, p, "approve", syntheticSelectionMismatch, ErrNotFound)
 		}
 		sponsor, err := syntheticSponsor(ctx, tx, p.TenantID, r.Matter, r.sponsor)
-		if err != nil || !sponsor {
-			return errOrSyntheticDeny(err)
+		if err != nil {
+			return err
+		}
+		if !sponsor {
+			return scope.refuse(ctx, tx, p, "approve", syntheticAuthorityInvalid, ErrNotFound)
 		}
 		active, err := syntheticActive(ctx, tx, p.TenantID, r.reviewer)
-		if err != nil || !active {
-			return errOrSyntheticDeny(err)
+		if err != nil {
+			return err
+		}
+		if !active {
+			return scope.refuse(ctx, tx, p, "approve", syntheticAuthorityInvalid, ErrNotFound)
 		}
 		current, currentDigest, epoch, err := s.verifiedSelection(ctx, tx, p.TenantID, r.SyntheticSelection)
-		if err != nil || epoch != r.epoch || !bytes.Equal(syntheticIntentDigest(r.sponsor, r.reviewer, r.purpose, currentDigest), digest) {
-			return errOrSyntheticDeny(err)
+		if err != nil {
+			return scope.selectionFailure(ctx, tx, p, "approve", err)
+		}
+		if epoch != r.epoch || !bytes.Equal(syntheticIntentDigest(r.sponsor, r.reviewer, r.purpose, currentDigest), digest) {
+			return scope.refuse(ctx, tx, p, "approve", syntheticSelectionMismatch, ErrNotFound)
 		}
 		err = tx.QueryRow(ctx, `WITH boundary AS MATERIALIZED (SELECT clock_timestamp() AS at)
 			UPDATE synthetic_inspection_requests SET grant_id=gen_random_uuid(),approver_id=$3,approval_revision=$4,
@@ -167,7 +204,7 @@ func (s *SyntheticInspection) Approve(ctx context.Context, actor store.Principal
 			RETURNING grant_id::text,expires_at`, p.TenantID, id, p.UserID, cfg.Revision, cfg.LifetimeSeconds, current.ValidUntil).
 			Scan(&grant.ID, &grant.Expires)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
+			return scope.refuse(ctx, tx, p, "approve", syntheticCoverageUnavailable, ErrNotFound)
 		}
 		if err != nil {
 			return err
@@ -190,8 +227,19 @@ func (s *SyntheticInspection) Revoke(ctx context.Context, actor store.Principal,
 			return err
 		}
 		cfg, err := readSyntheticPolicy(ctx, tx, p.TenantID, r.Matter)
-		if err != nil || cfg.Project != r.Project || (p.UserID != cfg.Editor && !slices.Contains(cfg.Approvers, p.UserID)) {
-			return errOrSyntheticDeny(err)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		policyMatches := err == nil && cfg.Project == r.Project
+		if !policyMatches || (p.UserID != cfg.Editor && !slices.Contains(cfg.Approvers, p.UserID)) {
+			if r.reviewer != p.UserID && r.sponsor != p.UserID && !(policyMatches && cfg.names(p.UserID)) {
+				return ErrNotFound
+			}
+			scope := syntheticRefusalScope{matter: r.Matter}
+			if policyMatches {
+				scope.revision = &cfg.Revision
+			}
+			return scope.refuse(ctx, tx, p, "revoke", syntheticAuthorityInvalid, ErrNotFound)
 		}
 		if r.revoked != nil {
 			return nil
@@ -213,40 +261,74 @@ func (s *SyntheticInspection) Inspect(ctx context.Context, actor store.Principal
 	var payload []byte
 	err := s.transaction(ctx, actor, func(ctx context.Context, tx pgx.Tx, p store.Principal) error {
 		r, err := readSyntheticRequest(ctx, tx, p.TenantID, grant, true)
-		if err != nil || r.reviewer != p.UserID || r.revoked != nil || r.approver == nil || r.expires == nil {
+		if err != nil || r.reviewer != p.UserID {
 			return errOrSyntheticDeny(err)
+		}
+		scope := syntheticRefusalScope{matter: r.Matter, request: &r.id, grant: r.grant}
+		if r.revoked != nil {
+			return scope.refuse(ctx, tx, p, "use", syntheticGrantRevoked, ErrNotFound)
+		}
+		if r.approver == nil || r.expires == nil {
+			return scope.refuse(ctx, tx, p, "use", syntheticAuthorityInvalid, ErrNotFound)
 		}
 		cfg, err := readSyntheticPolicy(ctx, tx, p.TenantID, r.Matter)
-		if err != nil || cfg.Project != r.Project || !slices.Contains(cfg.Approvers, *r.approver) || !slices.Contains(cfg.Reviewers, p.UserID) {
-			return errOrSyntheticDeny(err)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return err
 		}
+		if err != nil || cfg.Project != r.Project || !slices.Contains(cfg.Approvers, *r.approver) || !slices.Contains(cfg.Reviewers, p.UserID) {
+			return scope.refuse(ctx, tx, p, "use", syntheticAuthorityInvalid, ErrNotFound)
+		}
+		scope.revision = &cfg.Revision
 		sponsor, err := syntheticSponsor(ctx, tx, p.TenantID, r.Matter, r.sponsor)
-		if err != nil || !sponsor {
-			return errOrSyntheticDeny(err)
+		if err != nil {
+			return err
+		}
+		if !sponsor {
+			return scope.refuse(ctx, tx, p, "use", syntheticAuthorityInvalid, ErrNotFound)
 		}
 		active, err := syntheticActive(ctx, tx, p.TenantID, *r.approver)
-		if err != nil || !active {
-			return errOrSyntheticDeny(err)
+		if err != nil {
+			return err
+		}
+		if !active {
+			return scope.refuse(ctx, tx, p, "use", syntheticAuthorityInvalid, ErrNotFound)
 		}
 		var live bool
-		if err := tx.QueryRow(ctx, `SELECT clock_timestamp() < $1::timestamptz`, r.expires).Scan(&live); err != nil || !live {
-			return errOrSyntheticDeny(err)
+		if err := tx.QueryRow(ctx, `SELECT clock_timestamp() < $1::timestamptz`, r.expires).Scan(&live); err != nil {
+			return err
+		}
+		if !live {
+			return scope.refuse(ctx, tx, p, "use", syntheticGrantExpired, ErrNotFound)
 		}
 		set, evidenceDigest, epoch, err := s.verifiedSelection(ctx, tx, p.TenantID, r.SyntheticSelection)
-		digest := syntheticIntentDigest(r.sponsor, r.reviewer, r.purpose, evidenceDigest)
-		if err != nil || epoch != r.epoch || !bytes.Equal(digest, r.digest) {
-			return errOrSyntheticDeny(err)
-		}
-		// Use the database clock again at the final decision, after readback.
-		written, err := tx.Exec(ctx, `INSERT INTO synthetic_inspection_audit
-			(tenant_id,matter_id,actor_id,action,outcome,request_id,grant_id,policy_revision,selection_digest)
-			SELECT $1,$2,$3,'use','allow',$4,$5,$6,$7 WHERE clock_timestamp() < least($8::timestamptz,$9::timestamptz)`,
-			p.TenantID, r.Matter, p.UserID, r.id, grant, cfg.Revision, digest, r.expires, set.ValidUntil)
 		if err != nil {
+			return scope.selectionFailure(ctx, tx, p, "use", err)
+		}
+		digest := syntheticIntentDigest(r.sponsor, r.reviewer, r.purpose, evidenceDigest)
+		if epoch != r.epoch || !bytes.Equal(digest, r.digest) {
+			return scope.refuse(ctx, tx, p, "use", syntheticSelectionMismatch, ErrNotFound)
+		}
+		// Sample the clock in the release statement. A skipped insert due to
+		// expiry is distinguishable from a suppressed audit on a live grant.
+		// RETURNING a constant requires no audit read privilege.
+		var grantLive, coverageLive, written bool
+		if err := tx.QueryRow(ctx, `WITH boundary AS MATERIALIZED (SELECT clock_timestamp() AS at),
+			decision AS MATERIALIZED (SELECT at < $8::timestamptz AS grant_live, at < $9::timestamptz AS coverage_live FROM boundary),
+			written AS (INSERT INTO synthetic_inspection_audit
+			(tenant_id,matter_id,actor_id,action,outcome,request_id,grant_id,policy_revision,selection_digest)
+			SELECT $1,$2,$3,'use','allow',$4,$5,$6,$7 FROM decision WHERE grant_live AND coverage_live RETURNING 1)
+			SELECT grant_live, coverage_live, EXISTS(SELECT 1 FROM written) FROM decision`,
+			p.TenantID, r.Matter, p.UserID, r.id, grant, cfg.Revision, digest, r.expires, set.ValidUntil).Scan(&grantLive, &coverageLive, &written); err != nil {
 			return ErrSyntheticUnavailable
 		}
-		if written.RowsAffected() != 1 {
-			return ErrNotFound
+		if !grantLive {
+			return scope.refuse(ctx, tx, p, "use", syntheticGrantExpired, ErrNotFound)
+		}
+		if !coverageLive {
+			return scope.refuse(ctx, tx, p, "use", syntheticCoverageUnavailable, ErrNotFound)
+		}
+		if !written {
+			return ErrSyntheticUnavailable
 		}
 		payload = set.Events
 		return nil

@@ -40,6 +40,10 @@ type SyntheticInspection struct {
 	readback SyntheticReadback
 }
 
+// A known selection whose coverage cannot be established. Preserve the
+// existing not-found response for this class without pretending it is covered.
+var errSyntheticCoverageUnverified = errors.New("synthetic coverage unverified")
+
 // NewSyntheticInspectionStore composes the isolation-specific service. Only
 // the synthetic HTTP constructor may mount it, after a credential check.
 func NewSyntheticInspectionStore(service *Service, readback SyntheticReadback) (*SyntheticInspection, error) {
@@ -77,7 +81,8 @@ func (s *SyntheticInspection) transaction(ctx context.Context, p store.Principal
 	if !active {
 		return ErrNotFound
 	}
-	if err := op(ctx, tx, p); err != nil {
+	var refusal syntheticAuditedRefusal
+	if err := op(ctx, tx, p); err != nil && !errors.As(err, &refusal) {
 		if errors.Is(err, ErrNotFound) {
 			return ErrNotFound
 		}
@@ -86,7 +91,7 @@ func (s *SyntheticInspection) transaction(ctx context.Context, p store.Principal
 	if tx.Commit(ctx) != nil {
 		return ErrSyntheticUnavailable
 	}
-	return nil
+	return refusal.response
 }
 
 func (v SyntheticSelection) valid() bool {
@@ -103,10 +108,12 @@ func (v SyntheticSelection) valid() bool {
 // of this turn needs the current complete report plus actual per-version
 // protected claims, exact readonly inventory and fresh hold readback.
 func (s *SyntheticInspection) verifiedSelection(ctx context.Context, tx pgx.Tx, tenant string, scope SyntheticSelection) (SyntheticEventSet, []byte, int64, error) {
-	if err := lockProtection(ctx, tx, tenant); err != nil {
-		return SyntheticEventSet{}, nil, 0, err
-	}
+	// An inspection never bootstraps a missing fence. In particular, the
+	// commit of an audited refusal must not persist coverage scaffolding.
 	var locked bool
+	if err := tx.QueryRow(ctx, `SELECT true FROM tenant_protection WHERE tenant_id=$1 FOR UPDATE`, tenant).Scan(&locked); err != nil {
+		return SyntheticEventSet{}, nil, 0, syntheticFenceFailure(err)
+	}
 	err := tx.QueryRow(ctx, `SELECT true FROM retention_items WHERE tenant_id=$1 AND turn_id=$2 FOR NO KEY UPDATE`, tenant, scope.Turn).Scan(&locked)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return SyntheticEventSet{}, nil, 0, ErrNotFound
@@ -118,16 +125,23 @@ func (s *SyntheticInspection) verifiedSelection(ctx context.Context, tx pgx.Tx, 
 	if err != nil || !known || item.MatterID != scope.Matter || item.ProjectID != scope.Project || item.State != ItemActive {
 		return SyntheticEventSet{}, nil, 0, errOrSyntheticDeny(err)
 	}
-	if _, err := lockEpoch(ctx, tx, tenant, scope.Matter, false); err != nil {
-		return SyntheticEventSet{}, nil, 0, err
+	if err := tx.QueryRow(ctx, `SELECT true FROM matter_hold_epochs WHERE tenant_id=$1 AND matter_id=$2 FOR UPDATE`, tenant, scope.Matter).Scan(&locked); err != nil {
+		return SyntheticEventSet{}, nil, 0, syntheticFenceFailure(err)
+	}
+	// Don't load or distinguish holds outside the already resolved scope.
+	var scoped bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM holds WHERE tenant_id=$1 AND matter_id=$2 AND id=$3)`, tenant, scope.Matter, scope.Hold).Scan(&scoped); err != nil || !scoped {
+		return SyntheticEventSet{}, nil, 0, errOrSyntheticDeny(err)
 	}
 	h, err := holdOfTx(ctx, tx, tenant, scope.Hold)
-	if err != nil || h == nil || h.State != HoldEffective || h.Report.ScopeEpoch != h.Epoch ||
-		!Matches(h, item.MatterID, item.CustodianID, item.RecordedAt) || h.Report.Error != "" ||
+	if err != nil || h == nil || !Matches(h, item.MatterID, item.CustodianID, item.RecordedAt) {
+		return SyntheticEventSet{}, nil, 0, errOrSyntheticDeny(err)
+	}
+	if h.State != HoldEffective || h.Report.ScopeEpoch != h.Epoch || h.Report.Error != "" ||
 		h.Report.RepairError != "" || slices.Contains(h.Report.RepairPending, scope.Turn) ||
 		slices.Contains(h.Report.DisposedBeforeHold, scope.Turn) || slices.Contains(h.Report.PartiallyDisposed, scope.Turn) ||
 		slices.Contains(h.Report.Uncovered, scope.Turn) {
-		return SyntheticEventSet{}, nil, 0, errOrSyntheticDeny(err)
+		return SyntheticEventSet{}, nil, 0, errSyntheticCoverageUnverified
 	}
 	plan, err := s.service.Store.planOf(ctx, tx, tenant, scope.Turn)
 	if err != nil || len(plan) != 0 {
@@ -147,7 +161,7 @@ func (s *SyntheticInspection) verifiedSelection(ctx context.Context, tx pgx.Tx, 
 		}
 	}
 	if count != 1 {
-		return SyntheticEventSet{}, nil, 0, ErrNotFound
+		return SyntheticEventSet{}, nil, 0, errSyntheticCoverageUnverified
 	}
 	claims, err := claimsOfHold(ctx, tx, scope.Hold)
 	if err != nil {
@@ -161,7 +175,7 @@ func (s *SyntheticInspection) verifiedSelection(ctx context.Context, tx pgx.Tx, 
 	for _, ref := range refs {
 		v := VersionRef(ref)
 		if v.Key == "" || v.Version == "" || wanted[v] || !protected[v] || !slices.Contains(h.Report.ProtectedVersions, v) {
-			return SyntheticEventSet{}, nil, 0, ErrNotFound
+			return SyntheticEventSet{}, nil, 0, errSyntheticCoverageUnverified
 		}
 		if err := s.service.Storage.Head(ctx, v.Key, v.Version); err != nil {
 			return SyntheticEventSet{}, nil, 0, ErrSyntheticUnavailable
@@ -200,4 +214,11 @@ func (s *SyntheticInspection) verifiedSelection(ctx context.Context, tx pgx.Tx, 
 	}
 	digest := sha256.Sum256(encoded)
 	return set, digest[:], h.Epoch, nil
+}
+
+func syntheticFenceFailure(err error) error {
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errSyntheticCoverageUnverified
+	}
+	return err
 }

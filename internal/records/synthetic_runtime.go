@@ -62,7 +62,7 @@ func CheckSyntheticRuntime(ctx context.Context, recordsDB, identityDB *pgxpool.P
 		return errors.New("synthetic identity login must not inherit application roles")
 	}
 	if r.mode != "pp10-synthetic-inspection" || !r.migration {
-		return errors.New("database is not explicitly provisioned for synthetic inspection with migration 0014 applied")
+		return errors.New("database is not explicitly provisioned for synthetic inspection with migrations 0014 and 0015 applied")
 	}
 	var legacyAccess bool
 	if err := recordsDB.QueryRow(ctx, `SELECT EXISTS (
@@ -94,7 +94,8 @@ func inspectSyntheticLogin(ctx context.Context, db *pgxpool.Pool, kind string) (
  FROM pg_catalog.pg_roles r WHERE r.rolname=session_user`).Scan(&s.user, &s.database, &s.schema)
 	if kind == "records" {
 		if err == nil {
-			err = db.QueryRow(ctx, `SELECT (SELECT deployment_mode FROM instance WHERE singleton), EXISTS (SELECT 1 FROM schema_migrations WHERE version='0014_synthetic_inspection.sql')`).Scan(&s.mode, &s.migration)
+			err = db.QueryRow(ctx, `SELECT (SELECT deployment_mode FROM instance WHERE singleton),
+				(SELECT count(*)=2 FROM schema_migrations WHERE version IN ('0014_synthetic_inspection.sql','0015_synthetic_refusal_audit.sql'))`).Scan(&s.mode, &s.migration)
 		}
 	}
 	if err != nil {

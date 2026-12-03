@@ -12,8 +12,8 @@ import (
 // actual 0011/0012 migrations run and keep every migrated constraint and
 // trigger installed throughout.
 
-// rewindPP02 removes exactly what migrations 0011+ added and forgets them in
-// the ledger, restoring the pre-0011 schema shape.
+// rewindPP02 removes only the PP02 guards and their ledger entries. Later,
+// unrelated migrations stay applied rather than replaying over live DDL.
 func rewindPP02(t *testing.T, f *rfx) {
 	t.Helper()
 	for _, q := range []string{
@@ -22,7 +22,7 @@ func rewindPP02(t *testing.T, f *rfx) {
 		`ALTER TABLE retention_items DROP CONSTRAINT IF EXISTS retention_items_expiry_sane`,
 		`ALTER TABLE retention_policies DROP CONSTRAINT IF EXISTS retention_policies_retention_bounds`,
 		`ALTER TABLE retention_policies DROP CONSTRAINT IF EXISTS retention_policies_grace_bounds`,
-		`DELETE FROM schema_migrations WHERE version >= '0011'`,
+		`DELETE FROM schema_migrations WHERE version IN ('0011_retention_bounds.sql','0012_retention_expiry_guard.sql')`,
 	} {
 		if _, err := f.rs.DB.Exec(f.ctx(), q); err != nil {
 			t.Fatalf("%s: %v", q, err)
@@ -37,8 +37,8 @@ func migrateForward(t *testing.T, f *rfx) {
 	if err != nil {
 		t.Fatalf("migration over historical rows must succeed: %v", err)
 	}
-	if len(applied) == 0 {
-		t.Fatal("expected pending PP02 migrations")
+	if len(applied) != 2 || applied[0] != "0011_retention_bounds.sql" || applied[1] != "0012_retention_expiry_guard.sql" {
+		t.Fatalf("expected exactly the pending PP02 migrations, applied %v", applied)
 	}
 }
 
