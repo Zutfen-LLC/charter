@@ -105,6 +105,11 @@ func TestSyntheticInspectionScopedOperationRefusalAudit(t *testing.T) {
 	t.Run("revoke", func(t *testing.T) {
 		f := newInspection(t)
 		g := f.approve(f.request())
+		next := f.policy
+		next.Approvers = []string{f.u["erin"]}
+		if _, err := f.api.EditPolicy(ctx, f.principal("dave"), f.m1, 1, next); err != nil {
+			t.Fatal(err)
+		}
 		before := auditCursor(f)
 		if err := f.api.Revoke(ctx, f.principal("alice"), g.ID); !errors.Is(err, records.ErrNotFound) {
 			t.Fatalf("unapproved revoke did not fail closed: %v", err)
