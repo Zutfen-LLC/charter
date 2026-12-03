@@ -36,14 +36,20 @@ func SyntheticRuntime(t *testing.T, owner *pgxpool.Pool) (recordsDB, identityDB 
 		}
 	}
 	exec("UPDATE instance SET deployment_mode='pp10-synthetic-inspection'")
-	exec("REVOKE ALL ON synthetic_preserve_duties, synthetic_inspection_policy_revisions, synthetic_inspection_requests, synthetic_inspection_audit FROM charter_synthetic_inspection")
+	// This isolated schema does not serve the ordinary workspace or evidence
+	// applications. Strip their inherited privileges on this schema's data.
+	exec("REVOKE ALL ON ALL TABLES IN SCHEMA " + id(schema) + " FROM charter_workspace_app, charter_evidence_app")
+	exec("REVOKE ALL ON ALL SEQUENCES IN SCHEMA " + id(schema) + " FROM charter_workspace_app, charter_evidence_app")
 	exec("GRANT USAGE ON SCHEMA " + id(schema) + " TO charter_synthetic_inspection")
-	exec("GRANT SELECT ON instance, schema_migrations, tenants, users, tenant_roles, projects, holds, hold_custodians, matter_hold_epochs, retention_items, retention_policies, tenant_protection, hold_version_claims, disposal_plans, synthetic_preserve_duties, synthetic_inspection_policy_revisions, synthetic_inspection_requests TO charter_synthetic_inspection")
+	exec("GRANT SELECT ON instance, schema_migrations, tenants, users, tenant_roles, projects, holds, hold_custodians, matter_hold_epochs, retention_items, retention_policies, tenant_protection, hold_version_claims, disposal_plans TO charter_synthetic_inspection")
+	exec("GRANT INSERT ON holds, hold_custodians, matter_hold_epochs, retention_items, tenant_protection, hold_version_claims, audit_log TO charter_synthetic_inspection")
 	exec("GRANT UPDATE(name) ON tenants TO charter_synthetic_inspection")
-	exec("GRANT INSERT ON synthetic_inspection_policy_revisions, synthetic_inspection_requests TO charter_synthetic_inspection")
-	exec("GRANT UPDATE(expires_at, revoked_at, state, approved_at) ON synthetic_inspection_requests TO charter_synthetic_inspection")
-	exec("GRANT INSERT ON synthetic_inspection_audit TO charter_synthetic_inspection")
-	exec("GRANT USAGE, SELECT ON SEQUENCE synthetic_inspection_audit_audit_id_seq TO charter_synthetic_inspection")
+	exec("GRANT UPDATE(state,effective_at,report) ON holds TO charter_synthetic_inspection")
+	exec("GRANT UPDATE(epoch) ON matter_hold_epochs TO charter_synthetic_inspection")
+	exec("GRANT UPDATE(state,observed_epoch,pending_since,tombstoned_at) ON retention_items TO charter_synthetic_inspection")
+	exec("GRANT UPDATE(fenced_at) ON tenant_protection TO charter_synthetic_inspection")
+	exec("GRANT UPDATE(state,verified_at) ON hold_version_claims TO charter_synthetic_inspection")
+	exec("GRANT USAGE ON SEQUENCE audit_log_id_seq TO charter_synthetic_inspection")
 	exec("CREATE ROLE " + id(recordsLogin) + " LOGIN PASSWORD '" + password + "'")
 	exec("CREATE ROLE " + id(identityLogin) + " LOGIN PASSWORD '" + password + "'")
 	exec("GRANT charter_synthetic_inspection TO " + id(recordsLogin))

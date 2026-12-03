@@ -119,6 +119,11 @@ func TestSyntheticInspectionExactGrantAndAudit(t *testing.T) {
 	if _, err := f.api.Approve(ctx, f.principal("erin"), r.ID, strings.Repeat("0", 64)); !errors.Is(err, records.ErrNotFound) {
 		t.Fatalf("substituted digest: %v", err)
 	}
+	f.exec(`UPDATE synthetic_inspection_requests SET purpose='different purpose' WHERE id=$1`, r.ID)
+	if _, err := f.api.Approve(ctx, f.principal("erin"), r.ID, r.Digest); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("approval of changed purpose: %v", err)
+	}
+	f.exec(`UPDATE synthetic_inspection_requests SET purpose=$2 WHERE id=$1`, r.ID, f.in.Purpose)
 	g := f.approve(r)
 	for _, actor := range []string{"carol", "dave", "zed", "bob"} {
 		f.inspect(f.principal(actor), g.ID, false)
@@ -212,6 +217,13 @@ func TestSyntheticInspectionRevocationWinningOrder(t *testing.T) {
 	}
 	revokeDone := make(chan error, 1)
 	go func() { revokeDone <- f.api.Revoke(ctx, owner, g.ID) }()
+	// Require real overlap: the revoker must be waiting at the same tenant
+	// row held through staged readback, not simply execute afterward.
+	awaitSyntheticTenantLock(t, ctx, f, func() {
+		close(release)
+		<-readDone
+		<-revokeDone
+	})
 	close(release)
 	got := <-readDone
 	if got.err != nil || string(got.bytes) != syntheticEvents {

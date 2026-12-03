@@ -37,7 +37,19 @@ func readSyntheticPolicy(ctx context.Context, tx pgx.Tx, tenant, matter string) 
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !validSyntheticPolicy(p.SyntheticPolicy)) {
 		return syntheticPolicy{}, ErrNotFound
 	}
-	return p, err
+	if err != nil {
+		return syntheticPolicy{}, err
+	}
+	// Invalid seed data is not a partial policy. Underlying inactivity is
+	// handled separately so that an unavailable eligible owner can escalate.
+	var scoped bool
+	err = tx.QueryRow(ctx, `SELECT NOT EXISTS (SELECT 1 FROM unnest($2::text[]::uuid[]) AS a(id)
+		WHERE NOT EXISTS (SELECT 1 FROM users u WHERE u.tenant_id=$1 AND u.id=a.id))`,
+		tenant, slices.Concat([]string{p.Editor}, p.Approvers, p.Reviewers)).Scan(&scoped)
+	if err != nil || !scoped {
+		return syntheticPolicy{}, errOrSyntheticDeny(err)
+	}
+	return p, nil
 }
 
 func validSyntheticPolicy(p SyntheticPolicy) bool {

@@ -98,8 +98,8 @@ DO $$ BEGIN
   END IF;
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='charter_synthetic_inspection') THEN
     GRANT SELECT ON synthetic_preserve_duties TO charter_synthetic_inspection;
-    GRANT SELECT, INSERT ON synthetic_inspection_policy_revisions, synthetic_inspection_requests,
-      synthetic_inspection_audit TO charter_synthetic_inspection;
+    GRANT SELECT, INSERT ON synthetic_inspection_policy_revisions, synthetic_inspection_requests TO charter_synthetic_inspection;
+    GRANT INSERT ON synthetic_inspection_audit TO charter_synthetic_inspection;
     GRANT UPDATE (grant_id,approver_id,approval_revision,approved_at,expires_at,revoked_at)
       ON synthetic_inspection_requests TO charter_synthetic_inspection;
     GRANT USAGE ON SEQUENCE synthetic_inspection_audit_audit_id_seq TO charter_synthetic_inspection;

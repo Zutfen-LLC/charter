@@ -20,8 +20,15 @@ var syntheticRecordsReads = []string{
 }
 var syntheticRecordsWrites = map[string]map[string][]string{
 	"tenants":                               {"UPDATE": {"name"}},
+	"holds":                                 {"INSERT": {"*"}, "UPDATE": {"state", "effective_at", "report"}},
+	"hold_custodians":                       {"INSERT": {"*"}},
+	"matter_hold_epochs":                    {"INSERT": {"*"}, "UPDATE": {"epoch"}},
+	"retention_items":                       {"INSERT": {"*"}, "UPDATE": {"state", "observed_epoch", "pending_since", "tombstoned_at"}},
+	"tenant_protection":                     {"INSERT": {"*"}, "UPDATE": {"fenced_at"}},
+	"hold_version_claims":                   {"INSERT": {"*"}, "UPDATE": {"state", "verified_at"}},
+	"audit_log":                             {"INSERT": {"*"}},
 	"synthetic_inspection_policy_revisions": {"INSERT": {"*"}},
-	"synthetic_inspection_requests":         {"INSERT": {"*"}, "UPDATE": {"state", "approved_at", "expires_at", "revoked_at"}},
+	"synthetic_inspection_requests":         {"INSERT": {"*"}, "UPDATE": {"grant_id", "approver_id", "approval_revision", "approved_at", "expires_at", "revoked_at"}},
 	"synthetic_inspection_audit":            {"INSERT": {"*"}},
 }
 var syntheticIdentityReads = []string{"tenants", "users", "identities", "tenant_roles"}
@@ -32,6 +39,10 @@ var syntheticIdentityReads = []string{"tenants", "users", "identities", "tenant_
 func CheckSyntheticRuntime(ctx context.Context, recordsDB, identityDB *pgxpool.Pool) error {
 	if recordsDB == nil || identityDB == nil || recordsDB == identityDB {
 		return errors.New("synthetic runtime requires two distinct database pools")
+	}
+	rConfig, iConfig := recordsDB.Config().ConnConfig, identityDB.Config().ConnConfig
+	if rConfig.Host != iConfig.Host || rConfig.Port != iConfig.Port || len(rConfig.Fallbacks) != 0 || len(iConfig.Fallbacks) != 0 {
+		return errors.New("synthetic runtime pools must use the same single database endpoint")
 	}
 	r, err := inspectSyntheticLogin(ctx, recordsDB, "records")
 	if err != nil {
@@ -51,7 +62,17 @@ func CheckSyntheticRuntime(ctx context.Context, recordsDB, identityDB *pgxpool.P
 		return errors.New("synthetic identity login must not inherit application roles")
 	}
 	if r.mode != "pp10-synthetic-inspection" || !r.migration {
-		return errors.New("database is not explicitly seeded for synthetic inspection with migration 0014 applied")
+		return errors.New("database is not explicitly provisioned for synthetic inspection with migration 0014 applied")
+	}
+	var legacyAccess bool
+	if err := recordsDB.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+		CROSS JOIN pg_roles r WHERE n.nspname=$1 AND r.rolname IN ('charter_workspace_app','charter_evidence_app')
+		AND CASE WHEN c.relkind='S' THEN has_sequence_privilege(r.oid,c.oid,'USAGE, SELECT, UPDATE')
+		WHEN c.relkind IN ('r','p','v','m','f') THEN
+		  has_table_privilege(r.oid,c.oid,'TRUNCATE, DELETE, TRIGGER') OR has_any_column_privilege(r.oid,c.oid,'SELECT, INSERT, UPDATE, REFERENCES')
+		ELSE false END)`, r.schema).Scan(&legacyAccess); err != nil || legacyAccess {
+		return errors.New("legacy database roles must be isolated from the synthetic schema")
 	}
 	if err := verifySyntheticACL(ctx, recordsDB, r.user, "records", r.schema); err != nil {
 		return err
@@ -78,6 +99,9 @@ func inspectSyntheticLogin(ctx context.Context, db *pgxpool.Pool, kind string) (
 	}
 	if err != nil {
 		return s, fmt.Errorf("synthetic runtime database profile could not be verified: %w", err)
+	}
+	if currentPath := db.Config().ConnConfig.RuntimeParams["search_path"]; currentPath == "" || currentPath != s.schema {
+		return s, errors.New("synthetic runtime must bind to a single explicit schema")
 	}
 	var current string
 	if err := db.QueryRow(ctx, `SELECT current_user::text`).Scan(&current); err != nil || current != s.user {
@@ -158,13 +182,13 @@ func verifySyntheticACL(ctx context.Context, db *pgxpool.Pool, user, kind, schem
 				return err
 			}
 			want := allowed[table][p]
-			if p == "SELECT" && tablePriv != want {
+			if p == "SELECT" && (tablePriv != want || (!want && anyCol)) {
 				return fmt.Errorf("synthetic %s login has unexpected SELECT privilege on %s", kind, table)
 			}
 			if p != "SELECT" && kind == "identity" && (tablePriv || anyCol) {
 				return fmt.Errorf("synthetic identity login has mutation privilege on %s", table)
 			}
-			if tablePriv && !want && kind == "records" && p != "SELECT" {
+			if (tablePriv || anyCol) && !want && kind == "records" && p != "SELECT" {
 				return fmt.Errorf("synthetic records login has unexpected %s privilege on %s", p, table)
 			}
 		}
@@ -177,6 +201,13 @@ func verifySyntheticACL(ctx context.Context, db *pgxpool.Pool, user, kind, schem
 				if op == "UPDATE" {
 					if whole {
 						return fmt.Errorf("synthetic records login has broad UPDATE privilege on %s", table)
+					}
+					var total int
+					if err := db.QueryRow(ctx, `SELECT count(*) FROM pg_attribute
+						WHERE attrelid=$2::regclass AND attnum>0 AND NOT attisdropped
+						AND has_column_privilege($1,attrelid,attnum,'UPDATE')`,
+						user, pgx.Identifier{schema, table}.Sanitize()).Scan(&total); err != nil || total != len(cols) {
+						return fmt.Errorf("synthetic records login has unexpected column privileges on %s", table)
 					}
 					for _, col := range cols {
 						var ok bool

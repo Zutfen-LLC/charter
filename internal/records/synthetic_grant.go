@@ -3,7 +3,9 @@ package records
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -34,6 +36,7 @@ type SyntheticGrant struct {
 type syntheticRequest struct {
 	SyntheticSelection
 	id, sponsor, reviewer string
+	purpose               string
 	epoch, revision       int64
 	digest                []byte
 	grant, approver       *string
@@ -43,14 +46,21 @@ type syntheticRequest struct {
 func readSyntheticRequest(ctx context.Context, tx pgx.Tx, tenant, id string, isGrant bool) (syntheticRequest, error) {
 	var r syntheticRequest
 	err := tx.QueryRow(ctx, `SELECT id::text,matter_id::text,project_id::text,turn_id::text,hold_id::text,scope_epoch,
-		sponsor_id::text,reviewer_id::text,policy_revision,selection_digest,grant_id::text,approver_id::text,expires_at,revoked_at
+		sponsor_id::text,reviewer_id::text,purpose,policy_revision,selection_digest,grant_id::text,approver_id::text,expires_at,revoked_at
 		FROM synthetic_inspection_requests WHERE tenant_id=$1 AND
 		(CASE WHEN $3::boolean THEN grant_id ELSE id END)=$2`, tenant, id, isGrant).
-		Scan(&r.id, &r.Matter, &r.Project, &r.Turn, &r.Hold, &r.epoch, &r.sponsor, &r.reviewer, &r.revision, &r.digest, &r.grant, &r.approver, &r.expires, &r.revoked)
+		Scan(&r.id, &r.Matter, &r.Project, &r.Turn, &r.Hold, &r.epoch, &r.sponsor, &r.reviewer, &r.purpose, &r.revision, &r.digest, &r.grant, &r.approver, &r.expires, &r.revoked)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrNotFound
 	}
 	return r, err
+}
+
+func syntheticIntentDigest(sponsor, reviewer, purpose string, digest []byte) []byte {
+	// Only strings and a byte slice: this fixed JSON frame cannot fail to encode.
+	encoded, _ := json.Marshal([]string{"pp10-inspection-intent-v1", sponsor, reviewer, purpose, hex.EncodeToString(digest)})
+	hash := sha256.Sum256(encoded)
+	return hash[:]
 }
 
 func validSyntheticID(id string) bool {
@@ -107,6 +117,7 @@ func (s *SyntheticInspection) Request(ctx context.Context, actor store.Principal
 		if err != nil {
 			return err
 		}
+		digest = syntheticIntentDigest(p.UserID, in.Reviewer, in.Purpose, digest)
 		if err := tx.QueryRow(ctx, `INSERT INTO synthetic_inspection_requests
 			(tenant_id,project_id,matter_id,turn_id,hold_id,scope_epoch,sponsor_id,reviewer_id,purpose,selection_digest,policy_revision)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id::text`,
@@ -146,7 +157,7 @@ func (s *SyntheticInspection) Approve(ctx context.Context, actor store.Principal
 			return errOrSyntheticDeny(err)
 		}
 		current, currentDigest, epoch, err := s.verifiedSelection(ctx, tx, p.TenantID, r.SyntheticSelection)
-		if err != nil || epoch != r.epoch || !bytes.Equal(currentDigest, digest) {
+		if err != nil || epoch != r.epoch || !bytes.Equal(syntheticIntentDigest(r.sponsor, r.reviewer, r.purpose, currentDigest), digest) {
 			return errOrSyntheticDeny(err)
 		}
 		err = tx.QueryRow(ctx, `WITH boundary AS MATERIALIZED (SELECT clock_timestamp() AS at)
@@ -221,7 +232,8 @@ func (s *SyntheticInspection) Inspect(ctx context.Context, actor store.Principal
 		if err := tx.QueryRow(ctx, `SELECT clock_timestamp() < $1::timestamptz`, r.expires).Scan(&live); err != nil || !live {
 			return errOrSyntheticDeny(err)
 		}
-		set, digest, epoch, err := s.verifiedSelection(ctx, tx, p.TenantID, r.SyntheticSelection)
+		set, evidenceDigest, epoch, err := s.verifiedSelection(ctx, tx, p.TenantID, r.SyntheticSelection)
+		digest := syntheticIntentDigest(r.sponsor, r.reviewer, r.purpose, evidenceDigest)
 		if err != nil || epoch != r.epoch || !bytes.Equal(digest, r.digest) {
 			return errOrSyntheticDeny(err)
 		}

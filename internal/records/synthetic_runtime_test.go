@@ -51,3 +51,34 @@ func TestCheckSyntheticRuntimeRejectsMissingIdentityGrant(t *testing.T) {
 		t.Fatal("identity login without the store.Resolve table grant was accepted")
 	}
 }
+
+func TestCheckSyntheticRuntimeRejectsExtraColumnGrant(t *testing.T) {
+	owner := testdb.New(t)
+	r, i := testdb.SyntheticRuntime(t, owner)
+	ctx := context.Background()
+	if err := records.CheckSyntheticRuntime(ctx, r, i); err != nil {
+		t.Fatalf("isolated baseline: %v", err)
+	}
+	if _, err := owner.Exec(ctx, `GRANT UPDATE(disabled_at) ON users TO charter_synthetic_inspection`); err != nil {
+		t.Fatal(err)
+	}
+	if err := records.CheckSyntheticRuntime(ctx, r, i); err == nil {
+		t.Fatal("startup accepted identity mutation authority on the records credential")
+	}
+}
+
+func TestCheckSyntheticRuntimeRejectsLegacySchemaPermissions(t *testing.T) {
+	owner := testdb.New(t)
+	r, i := testdb.SyntheticRuntime(t, owner)
+	ctx := context.Background()
+	ordinary := testdb.Runtime(t, owner)
+	if _, err := ordinary.Workspace.Exec(ctx, `UPDATE holds SET state='released' WHERE false`); err == nil {
+		t.Fatal("ordinary login still has hold-write permission in the isolated schema")
+	}
+	if _, err := owner.Exec(ctx, `GRANT UPDATE(state) ON holds TO charter_workspace_app`); err != nil {
+		t.Fatal(err)
+	}
+	if err := records.CheckSyntheticRuntime(ctx, r, i); err == nil {
+		t.Fatal("startup accepted legacy hold mutation authority alongside synthetic authority")
+	}
+}
