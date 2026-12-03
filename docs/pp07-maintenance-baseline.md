@@ -101,7 +101,7 @@ PP16 handoff — distribution audit and signing requirements still open: (1) com
 2. **Dependencies** — after the toolchain, upgrade `pgx/v5` to ≥ v5.9.2 (latest v5.13.0), `x/text` to ≥ v0.41.0 (latest v0.44.0) and the `aws-sdk-go-v2` patch releases, in reviewable groups, and bring the required-but-not-imported `x/crypto` (latest v0.59.0) along for graph hygiene; then a separate tidy-only commit for the `// indirect` drift. Re-scan after each group.
 3. **Intake** — execute §6 steps 1–6 and publish `SECURITY.md` only after the routing test.
 4. **Update automation** — add Dependabot for `gomod` and `github-actions` with a cooldown and grouped minor/patch updates so routine CI stays inside the PP06 budget; verify the dependency graph is populated first (§4).
-5. **Scan cadence** — a scheduled weekly `govulncheck` plus a run on `go.mod`/`go.sum` changes, non-blocking until the toolchain slice clears the baseline, then blocking on called advisories; watch the Go security announcement list.
+5. **Scan cadence** — original baseline recommendation: schedule `govulncheck` weekly and evaluate a separate dependency-change gate after qualification. See the [slice 5 runbook](pp07-dependency-automation.md) for the bounded weekly/manual scan and the proposal for version updates. This slice does not add a PR gate.
 6. **PP16** — release ownership document, SBOM, signing and provenance as listed in §8, executed on a real artifact before any distribution claim.
 
 ## 10. Not done in this slice
