@@ -19,6 +19,17 @@ import (
 // no test database is configured.
 func New(t *testing.T) *pgxpool.Pool {
 	t.Helper()
+	pool := Unmigrated(t)
+	if _, err := migrate.Up(context.Background(), pool); err != nil {
+		t.Fatal(err)
+	}
+	return pool
+}
+
+// Unmigrated creates only the test namespace, for upgrade tests that must
+// install a real predecessor rather than approximate it by reversing DDL.
+func Unmigrated(t *testing.T) *pgxpool.Pool {
+	t.Helper()
 	url := os.Getenv("CHARTER_TEST_DATABASE_URL")
 	if url == "" {
 		t.Skip("CHARTER_TEST_DATABASE_URL not set; skipping DB test")
@@ -55,9 +66,7 @@ func New(t *testing.T) *pgxpool.Pool {
 		}
 		admin.Close()
 	})
-	if _, err := migrate.Up(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+
 	return pool
 }
 

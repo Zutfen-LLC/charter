@@ -14,7 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// NewSyntheticInspection mounts only the disposable first-slice routes. It
+// NewSyntheticInspection mounts only disposable synthetic routes. It
 // is deliberately not an option for the ordinary or historical server and
 // is not selectable through request data, an environment variable, or a CLI.
 func NewSyntheticInspection(ctx context.Context, verifier *oidc.Verifier, identityDB *pgxpool.Pool, service *records.Service, readback records.SyntheticReadback) (http.Handler, error) {
@@ -22,18 +22,22 @@ func NewSyntheticInspection(ctx context.Context, verifier *oidc.Verifier, identi
 	if err != nil || verifier == nil {
 		return nil, records.ErrSyntheticUnavailable
 	}
-	if err := records.CheckSyntheticRuntime(ctx, service.Store.DB, identityDB); err != nil {
+	membership, err := records.CheckSyntheticComposition(ctx, service.Store.DB, identityDB)
+	if err != nil {
 		return nil, records.ErrSyntheticUnavailable
 	}
 	if err := records.CheckSyntheticPolicySeed(ctx, service.Store.DB); err != nil {
 		return nil, records.ErrSyntheticUnavailable
 	}
 	a := &Auth{Verifier: verifier, Store: &store.Store{DB: identityDB}, Logf: func(string, ...any) {}}
-	return syntheticInspectionMux(a, service, inspection), nil
+	return syntheticInspectionMux(a, service, inspection, membership), nil
 }
 
-func syntheticInspectionMux(a *Auth, service *records.Service, inspection *records.SyntheticInspection) http.Handler {
+func syntheticInspectionMux(a *Auth, service *records.Service, inspection *records.SyntheticInspection, membership bool) http.Handler {
 	mux := http.NewServeMux()
+	if membership {
+		mountSyntheticMembership(mux, a, records.NewSyntheticMembershipStore(inspection))
+	}
 	a.route(mux, "POST /v1/synthetic/holds", func(w http.ResponseWriter, r *http.Request, p store.Principal) {
 		var in holdRequest
 		if !syntheticDecode(w, r, &in) {
