@@ -1,8 +1,18 @@
 # Working on Charter
 
-Use the issue number to scope each change. Put new behavior on a branch and open a focused pull request with the issue, tests run and results, and any limitations. Use synthetic fixtures so another contributor can reproduce the work without a cloud account or credentials.
+## Propose and review changes
+
+Use the issue number to scope each change. Branch from current `main` and open a focused pull request with the issue, tests run and results, and any limitations. Use synthetic fixtures so another contributor can reproduce the work without a cloud account or credentials.
+
+The repository maintainer ([`ezutfen`](https://github.com/ezutfen)) owns review and decides whether to accept and merge a contribution. Others can review and recommend changes; a review recommendation or green CI is not acceptance. Leave the PR open for the maintainer when the issue requires a review stop. Accepting a contribution is separate from approving a release; see [release readiness](docs/release-readiness.md).
 
 For changes to identity, routing, retention, or export, state the trust boundaries and include a negative-path test. Keep credentials, private endpoints, actual client or matter information, and non-synthetic evidence out of commits, issues, and CI artifacts. Report suspected vulnerabilities privately as described in [the security policy](SECURITY.md). Do not post credentials or vulnerability details in public.
+
+## Document sources and verification
+
+- For claims about existing behavior, link to the implementing code and enforcing test, preferably at a commit SHA for revision-specific claims. Link to the authoritative upstream source for external facts. An issue or ADR can show intent, but is not evidence that the behavior shipped or was tested.
+- For an observed result, record the tested commit SHA, command or workflow run, environment or profile, outcome and limitations. Label work that was not exercised as planned or unverified, rather than implying it passed. Link historical results to their original evidence; do not present a synthetic pilot as production or release qualification.
+- Credit third-party text, diagrams, examples and other assets. Record their source revision or version, applicable license, attribution and any modifications in the PR. Keep sensitive evidence private; cite only a public-safe summary when one is available.
 
 ## Licensing and contribution provenance
 
