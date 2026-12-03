@@ -112,7 +112,7 @@ See the qualification record for exact identities, evidence seals, independent r
 
 ## Getting started
 
-Use disposable infrastructure and synthetic fixtures. Install the Go version specified in [go.mod](go.mod) (currently 1.24.7), Docker with Compose v2 and Python 3.
+Use disposable infrastructure and synthetic fixtures. Follow the [local prerequisites](docs/local-development.md#prerequisites) for a supported Go toolchain, Docker with Compose v2 and Python 3. The `go` directive in [go.mod](go.mod) is the module minimum, not the CI version pin.
 
 ```bash
 git clone https://github.com/Zutfen-LLC/charter.git
