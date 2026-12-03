@@ -176,10 +176,36 @@ func TestSyntheticInspectionHTTPAndRuntimeBoundary(t *testing.T) {
 	if got := call("alice", "GET", path, "", 200); got != inspectionEventBytes {
 		t.Fatalf("release differs from approved fixture bytes")
 	}
+	const unavailable = "{\"error\":\"unavailable\"}\n"
+	fixture.mu.Lock()
+	fixture.held = false
+	fixture.mu.Unlock()
+	gotUnavailable := call("alice", "GET", path, "", 503)
+	if gotUnavailable != unavailable {
+		t.Fatal("unknown coverage response is not sanitized")
+	}
+	fixture.mu.Lock()
+	fixture.held = true
+	fixture.mu.Unlock()
 	call("carol", "POST", base+"grants/"+grant.ID+"/revoke", "", 204)
-	call("alice", "GET", path, "", 404)
-	var audit int
-	if err := e.st.DB.QueryRow(ctx, `SELECT count(*) FROM synthetic_inspection_audit WHERE grant_id=$1 AND action='use' AND actor_id=$2 AND outcome='allow'`, grant.ID, e.users["alice"]).Scan(&audit); err != nil || audit != 1 {
-		t.Fatalf("release audit: %d %v", audit, err)
+	if call("alice", "GET", path, "", 404) != call("alice", "GET", base+"grants/"+evidence.NewUUID()+"/events", "", 404) {
+		t.Fatal("scoped refusal discloses grant existence")
+	}
+	var audit string
+	if err := e.st.DB.QueryRow(ctx, `SELECT string_agg(outcome || ':' || coalesce(to_jsonb(a)->>'reason_class',''), ',' ORDER BY audit_id)
+		FROM synthetic_inspection_audit a WHERE grant_id=$1 AND action='use' AND actor_id=$2 AND tenant_id=$3 AND matter_id=$4`, grant.ID, e.users["alice"], e.tenant, matter).Scan(&audit); err != nil || audit != "allow:,unknown:coverage_unavailable,deny:grant_revoked" {
+		t.Fatalf("unexpected release decision history: %q %v", audit, err)
+	}
+	if _, err := e.st.DB.Exec(ctx, `CREATE FUNCTION fixture_fail_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION 'private fixture audit failure'; END $$;
+		CREATE TRIGGER fixture_fail_audit BEFORE INSERT ON synthetic_inspection_audit FOR EACH ROW WHEN (NEW.action='use') EXECUTE FUNCTION fixture_fail_audit()`); err != nil {
+		t.Fatal(err)
+	}
+	if call("alice", "GET", path, "", 503) != gotUnavailable {
+		t.Fatal("audit failure did not use the sanitized operational response")
+	}
+	var total int
+	if err := e.st.DB.QueryRow(ctx, `SELECT count(*) FROM synthetic_inspection_audit WHERE grant_id=$1 AND action='use'`, grant.ID).Scan(&total); err != nil || total != 3 {
+		t.Fatalf("unexpected use audit count after write fault: %d %v", total, err)
 	}
 }
