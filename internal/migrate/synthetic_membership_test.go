@@ -1,0 +1,92 @@
+package migrate_test
+
+import (
+	"context"
+	"io/fs"
+	"slices"
+	"testing"
+
+	"github.com/Zutfen-LLC/charter/internal/migrate"
+	"github.com/Zutfen-LLC/charter/internal/store"
+	"github.com/Zutfen-LLC/charter/internal/testdb"
+	"github.com/Zutfen-LLC/charter/migrations"
+)
+
+func TestSyntheticProtectedMembershipExactPredecessor(t *testing.T) {
+	const next = "0016_synthetic_membership.sql"
+	pool := testdb.Unmigrated(t)
+	ctx := context.Background()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	tx, err := pool.Begin(ctx)
+	must(err)
+	defer func() { _ = tx.Rollback(ctx) }()
+	_, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(7264001); CREATE TABLE schema_migrations(version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`)
+	must(err)
+	names, err := fs.Glob(migrations.FS, "*.sql")
+	must(err)
+	n := 0
+	for _, name := range names {
+		if name >= next {
+			break
+		}
+		sql, err := migrations.FS.ReadFile(name)
+		must(err)
+		_, err = tx.Exec(ctx, string(sql))
+		must(err)
+		_, err = tx.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES($1)`, name)
+		must(err)
+		n++
+	}
+	if n != 15 {
+		t.Fatalf("exact predecessor requires 15 migrations, got %d", n)
+	}
+	must(tx.Commit(ctx))
+	s := store.Store{DB: pool}
+	tenant, err := s.CreateTenant(ctx, "https://fixture.invalid", "prev", "predecessor fixture")
+	must(err)
+	user, err := s.CreateUser(ctx, tenant, "fixture-user", "fixture user")
+	must(err)
+	project, err := s.CreateProject(ctx, tenant, "predecessor project")
+	must(err)
+	must(s.SeedMember(ctx, tenant, project, user))
+	_, err = pool.Exec(ctx, `INSERT INTO synthetic_inspection_audit(tenant_id,matter_id,actor_id,action,outcome,reason_class)
+  SELECT tenant_id,matter_id,$2,'use','deny','grant_revoked' FROM projects WHERE id=$1`, project, user)
+	must(err)
+	snapshot := func() string {
+		t.Helper()
+		var raw string
+		must(pool.QueryRow(ctx, `SELECT jsonb_build_array(
+   (SELECT to_jsonb(u)-'protected_membership_epoch' FROM users u WHERE id=$1),
+   (SELECT to_jsonb(p)-'protected_membership_epoch' FROM projects p WHERE id=$2),
+   (SELECT to_jsonb(m) FROM project_members m WHERE project_id=$2 AND user_id=$1),
+   (SELECT to_jsonb(a) FROM synthetic_inspection_audit a WHERE actor_id=$1),
+   (SELECT jsonb_agg(to_jsonb(m) ORDER BY version) FROM schema_migrations m WHERE version<$3),
+   (SELECT jsonb_agg(jsonb_build_array(relname,relacl::text) ORDER BY relname) FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname NOT LIKE 'synthetic_membership_%')
+   )::text`, user, project, next).Scan(&raw))
+		return raw
+	}
+	before := snapshot()
+	applied, err := migrate.Up(ctx, pool)
+	must(err)
+	if !slices.Equal(applied, []string{next}) {
+		t.Fatalf("unexpected migration delta: %v", applied)
+	}
+	if got := snapshot(); got != before {
+		t.Fatal("predecessor data, recorded migrations or relation ACLs changed")
+	}
+	applied, err = migrate.Up(ctx, pool)
+	must(err)
+	if len(applied) != 0 || snapshot() != before {
+		t.Fatal("second migration pass was not a no-op")
+	}
+	var empty bool
+	must(pool.QueryRow(ctx, `SELECT NOT EXISTS (SELECT 1 FROM synthetic_membership_requests) AND NOT EXISTS (SELECT 1 FROM synthetic_membership_grants) AND NOT EXISTS (SELECT 1 FROM synthetic_membership_policies) AND NOT EXISTS (SELECT 1 FROM synthetic_membership_audit)`).Scan(&empty))
+	if !empty {
+		t.Fatal("migration backfilled protected authority")
+	}
+}

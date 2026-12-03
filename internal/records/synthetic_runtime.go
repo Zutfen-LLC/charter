@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -11,6 +13,7 @@ import (
 )
 
 const syntheticRuntimeGroup = "charter_synthetic_inspection"
+const syntheticMembershipMode = "pp10-synthetic-membership"
 
 var syntheticRecordsReads = []string{
 	"instance", "schema_migrations", "tenants", "users", "tenant_roles", "projects",
@@ -37,6 +40,18 @@ var syntheticIdentityReads = []string{"tenants", "users", "identities", "tenant_
 // same isolated synthetic schema and have only their documented effective ACLs.
 // Callers should sanitize this error before exposing it outside startup logs.
 func CheckSyntheticRuntime(ctx context.Context, recordsDB, identityDB *pgxpool.Pool) error {
+	_, err := CheckSyntheticComposition(ctx, recordsDB, identityDB)
+	return err
+}
+
+// CheckSyntheticComposition also reports whether the isolated membership
+// profile, with its own exact ACL and migration gate, is provisioned.
+func CheckSyntheticComposition(ctx context.Context, recordsDB, identityDB *pgxpool.Pool) (membership bool, err error) {
+	err = checkSyntheticComposition(ctx, recordsDB, identityDB, &membership)
+	return membership && err == nil, err
+}
+
+func checkSyntheticComposition(ctx context.Context, recordsDB, identityDB *pgxpool.Pool, membership *bool) error {
 	if recordsDB == nil || identityDB == nil || recordsDB == identityDB {
 		return errors.New("synthetic runtime requires two distinct database pools")
 	}
@@ -61,8 +76,9 @@ func CheckSyntheticRuntime(ctx context.Context, recordsDB, identityDB *pgxpool.P
 	if i.group != "" {
 		return errors.New("synthetic identity login must not inherit application roles")
 	}
-	if r.mode != "pp10-synthetic-inspection" || !r.migration {
-		return errors.New("database is not explicitly provisioned for synthetic inspection with migrations 0014 and 0015 applied")
+	*membership = r.mode == syntheticMembershipMode
+	if (r.mode != "pp10-synthetic-inspection" && !*membership) || !r.migration || (*membership && !r.membershipMigration) {
+		return errors.New("database is not explicitly provisioned and migrated for the requested synthetic profile")
 	}
 	var legacyAccess bool
 	if err := recordsDB.QueryRow(ctx, `SELECT EXISTS (
@@ -74,10 +90,10 @@ func CheckSyntheticRuntime(ctx context.Context, recordsDB, identityDB *pgxpool.P
 		ELSE false END)`, r.schema).Scan(&legacyAccess); err != nil || legacyAccess {
 		return errors.New("legacy database roles must be isolated from the synthetic schema")
 	}
-	if err := verifySyntheticACL(ctx, recordsDB, r.user, "records", r.schema); err != nil {
+	if err := verifySyntheticACL(ctx, recordsDB, r.user, "records", r.schema, *membership); err != nil {
 		return err
 	}
-	if err := verifySyntheticACL(ctx, identityDB, i.user, "identity", i.schema); err != nil {
+	if err := verifySyntheticACL(ctx, identityDB, i.user, "identity", i.schema, false); err != nil {
 		return err
 	}
 	return nil
@@ -85,7 +101,7 @@ func CheckSyntheticRuntime(ctx context.Context, recordsDB, identityDB *pgxpool.P
 
 type syntheticLogin struct {
 	user, database, schema, mode, group string
-	migration                           bool
+	migration, membershipMigration      bool
 }
 
 func inspectSyntheticLogin(ctx context.Context, db *pgxpool.Pool, kind string) (syntheticLogin, error) {
@@ -95,7 +111,8 @@ func inspectSyntheticLogin(ctx context.Context, db *pgxpool.Pool, kind string) (
 	if kind == "records" {
 		if err == nil {
 			err = db.QueryRow(ctx, `SELECT (SELECT deployment_mode FROM instance WHERE singleton),
-				(SELECT count(*)=2 FROM schema_migrations WHERE version IN ('0014_synthetic_inspection.sql','0015_synthetic_refusal_audit.sql'))`).Scan(&s.mode, &s.migration)
+				(SELECT count(*)=2 FROM schema_migrations WHERE version IN ('0014_synthetic_inspection.sql','0015_synthetic_refusal_audit.sql')),
+				EXISTS (SELECT 1 FROM schema_migrations WHERE version='0016_synthetic_membership.sql')`).Scan(&s.mode, &s.migration, &s.membershipMigration)
 		}
 	}
 	if err != nil {
@@ -145,7 +162,7 @@ func inspectSyntheticLogin(ctx context.Context, db *pgxpool.Pool, kind string) (
 	return s, nil
 }
 
-func verifySyntheticACL(ctx context.Context, db *pgxpool.Pool, user, kind, schema string) error {
+func verifySyntheticACL(ctx context.Context, db *pgxpool.Pool, user, kind, schema string, membership bool) error {
 	// search_path is not an access control: qualified names can reach any
 	// usable namespace. Ignore standard system schemas and allow default
 	// public USAGE only when it confers no application data access.
@@ -163,11 +180,21 @@ func verifySyntheticACL(ctx context.Context, db *pgxpool.Pool, user, kind, schem
 		return errors.New("synthetic credential has access outside its admitted relations")
 	}
 	allowed := map[string]map[string]bool{}
+	reads, writes := syntheticRecordsReads, syntheticRecordsWrites
+	sequences := []string{"audit_log_id_seq", "synthetic_inspection_audit_audit_id_seq"}
+	if membership {
+		reads = slices.Concat(reads, []string{"synthetic_membership_policies", "synthetic_membership_documents", "synthetic_membership_requests", "synthetic_membership_grants"})
+		writes = maps.Clone(writes)
+		writes["synthetic_membership_requests"] = map[string][]string{"INSERT": {"*"}}
+		writes["synthetic_membership_grants"] = map[string][]string{"INSERT": {"*"}, "UPDATE": {"revoked_at"}}
+		writes["synthetic_membership_audit"] = map[string][]string{"INSERT": {"*"}}
+		sequences = append(sequences, "synthetic_membership_audit_id_seq")
+	}
 	if kind == "records" {
-		for _, t := range syntheticRecordsReads {
+		for _, t := range reads {
 			allowed[t] = map[string]bool{"SELECT": true}
 		}
-		for t, ops := range syntheticRecordsWrites {
+		for t, ops := range writes {
 			if allowed[t] == nil {
 				allowed[t] = map[string]bool{}
 			}
@@ -210,7 +237,7 @@ func verifySyntheticACL(ctx context.Context, db *pgxpool.Pool, user, kind, schem
 			}
 		}
 		if kind == "records" {
-			for op, cols := range syntheticRecordsWrites[table] {
+			for op, cols := range writes[table] {
 				var whole bool
 				if err := db.QueryRow(ctx, `SELECT has_table_privilege($1,$2,$3)`, user, pgx.Identifier{schema, table}.Sanitize(), op).Scan(&whole); err != nil {
 					return err
@@ -251,12 +278,12 @@ func verifySyntheticACL(ctx context.Context, db *pgxpool.Pool, user, kind, schem
 	}
 	var required, unexpected int
 	if err := db.QueryRow(ctx, `SELECT
-		count(*) FILTER (WHERE $3='records' AND c.relname IN ('audit_log_id_seq','synthetic_inspection_audit_audit_id_seq')
+		count(*) FILTER (WHERE $3='records' AND c.relname=ANY($4::text[])
 		 AND has_sequence_privilege($2,c.oid,'USAGE') AND NOT has_sequence_privilege($2,c.oid,'SELECT, UPDATE')),
-		count(*) FILTER (WHERE ($3<>'records' OR c.relname NOT IN ('audit_log_id_seq','synthetic_inspection_audit_audit_id_seq'))
+		count(*) FILTER (WHERE ($3<>'records' OR NOT(c.relname=ANY($4::text[])))
 		 AND has_sequence_privilege($2,c.oid,'USAGE, SELECT, UPDATE'))
-		FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind='S'`, schema, user, kind).
-		Scan(&required, &unexpected); err != nil || unexpected != 0 || (kind == "records" && required != 2) {
+		FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind='S'`, schema, user, kind, sequences).
+		Scan(&required, &unexpected); err != nil || unexpected != 0 || (kind == "records" && required != len(sequences)) {
 		return errors.New("synthetic credential has unexpected or missing sequence privileges")
 	}
 	return nil
