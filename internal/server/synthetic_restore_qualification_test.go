@@ -195,7 +195,10 @@ func TestSyntheticRestoreStaleAuthorizationCharacterization(t *testing.T) {
 		{"audit", auditPath, auditBefore.NextCursor},
 	} {
 		before := pp10RestoreOutcomes(t, e.st.DB, f.ctx, e.tenant, e.users["alice"], f.matter, item.projection)
-		f.call(t, "alice", "GET", item.path+"&cursor="+item.cursor, "", 404)
+		raw := f.call(t, "alice", "GET", item.path+"&cursor="+item.cursor, "", 404)
+		if raw != pp10RestoreNotFoundBody || pp10RestoreLeaks(raw) {
+			t.Fatal("revoked source cursor refusal was not the exact sanitized denial")
+		}
 		delta := pp10RestoreOutcomes(t, e.st.DB, f.ctx, e.tenant, e.users["alice"], f.matter, item.projection).minus(before)
 		if delta != (pp10RestoreDeltas{0, 1, 0}) {
 			t.Fatal("revoked source cursor refusal lacks an exact attributable durable deny")
