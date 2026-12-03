@@ -719,7 +719,23 @@ func (s *Service) EnsureProtected(ctx context.Context, tenant, matter, custodian
 // the effective transition itself (MarkEffective) refuses any report with
 // uncovered records and binds to the scope revision it verified.
 func (s *Service) Place(ctx context.Context, p store.Principal, scope Scope, reason, idempotencyKey string) (*Hold, error) {
-	h, err := s.Store.PlaceHold(ctx, p, scope, reason, idempotencyKey)
+	return s.place(ctx, p, scope, reason, idempotencyKey, false)
+}
+
+// PlaceSynthetic is the synthetic-only preservation entrypoint. Its duty
+// check runs inside Store.PlaceSyntheticHold's tenant-locked transaction.
+func (s *Service) PlaceSynthetic(ctx context.Context, p store.Principal, scope Scope, reason, idempotencyKey string) (*Hold, error) {
+	return s.place(ctx, p, scope, reason, idempotencyKey, true)
+}
+
+func (s *Service) place(ctx context.Context, p store.Principal, scope Scope, reason, idempotencyKey string, synthetic bool) (*Hold, error) {
+	var h *Hold
+	var err error
+	if synthetic {
+		h, err = s.Store.PlaceSyntheticHold(ctx, p, scope, reason, idempotencyKey)
+	} else {
+		h, err = s.Store.PlaceHold(ctx, p, scope, reason, idempotencyKey)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -738,7 +754,7 @@ func (s *Service) Place(ctx context.Context, p store.Principal, scope Scope, rea
 		if merr := s.Store.MarkFailed(ctx, h.ID, report, err.Error(), h.Epoch); merr != nil {
 			s.logf("records: hold %s failure recording: %v", h.ID, merr)
 		}
-		return nil, fmt.Errorf("%w: protection establishment: %v", ErrRetry, err)
+		return s.placeFailure(ctx, p, h, err, synthetic)
 	}
 	if err := s.Store.MarkEffective(ctx, h.ID, report, h.Epoch); err != nil {
 		// A concurrent scope change moved the scope revision: the
@@ -747,9 +763,21 @@ func (s *Service) Place(ctx context.Context, p store.Principal, scope Scope, rea
 		if merr := s.Store.MarkFailed(ctx, h.ID, report, err.Error(), h.Epoch); merr != nil {
 			s.logf("records: hold %s failure recording: %v", h.ID, merr)
 		}
-		return nil, fmt.Errorf("%w: protection establishment: %v", ErrRetry, err)
+		return s.placeFailure(ctx, p, h, err, synthetic)
 	}
 	return s.Store.GetHold(ctx, p, h.ID)
+}
+
+func (s *Service) placeFailure(ctx context.Context, p store.Principal, h *Hold, cause error, synthetic bool) (*Hold, error) {
+	if !synthetic {
+		return nil, fmt.Errorf("%w: protection establishment: %v", ErrRetry, cause)
+	}
+	// Acknowledge only the persisted fence, never storage diagnostics.
+	observed, err := s.Store.GetHold(ctx, p, h.ID)
+	if err == nil && observed.Epoch == h.Epoch && Applies(observed.State) {
+		return observed, ErrRetry
+	}
+	return nil, ErrRetry
 }
 
 // establish applies and verifies protection for every in-scope turn from

@@ -259,6 +259,26 @@ func equalCanonicalSet(a, b []string) bool {
 // is the acknowledgment boundary that fences disposal, and effective is
 // acknowledged only after protection is verified.
 func (s *Store) PlaceHold(ctx context.Context, p store.Principal, scope Scope, reason, idempotencyKey string) (*Hold, error) {
+	return s.placeHold(ctx, p, scope, reason, idempotencyKey, nil)
+}
+
+// PlaceSyntheticHold uses the ordinary hold transaction and state machine,
+// while checking an independent synthetic preserve duty inside that same
+// tenant-locked transaction. It does not change ordinary hold authorization.
+func (s *Store) PlaceSyntheticHold(ctx context.Context, p store.Principal, scope Scope, reason, idempotencyKey string) (*Hold, error) {
+	return s.placeHold(ctx, p, scope, reason, idempotencyKey, func(tx pgx.Tx, tenantID, matterID, actorID string) error {
+		var active bool
+		err := tx.QueryRow(ctx, `SELECT d.active FROM synthetic_preserve_duties d
+			WHERE d.tenant_id=$1 AND d.matter_id=$2 AND d.actor_id=$3
+			  AND EXISTS (SELECT 1 FROM projects p WHERE p.tenant_id=d.tenant_id AND p.matter_id=d.matter_id)`, tenantID, matterID, actorID).Scan(&active)
+		if err != nil || !active {
+			return ErrForbidden
+		}
+		return nil
+	})
+}
+
+func (s *Store) placeHold(ctx context.Context, p store.Principal, scope Scope, reason, idempotencyKey string, guard func(pgx.Tx, string, string, string) error) (*Hold, error) {
 	p, ok := canonP(p)
 	if !ok {
 		return nil, ErrForbidden
@@ -283,6 +303,11 @@ func (s *Store) PlaceHold(ctx context.Context, p store.Principal, scope Scope, r
 	}
 	created := &Hold{}
 	err := s.beginTx(ctx, p, store.RoleRecordsOfficer, func(tx pgx.Tx) error {
+		if guard != nil {
+			if err := guard(tx, p.TenantID, matterID, p.UserID); err != nil {
+				return err
+			}
+		}
 		// Idempotent retry: the same officer key with the SAME authorized
 		// placement intent returns the durable hold with its current state;
 		// it never places a second hold, and a CHANGED intent fails
