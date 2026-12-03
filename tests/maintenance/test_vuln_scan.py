@@ -20,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 assert sys.argv[1:3] == ['-json', '-db=https://vuln.go.dev']
 flags = {(): 'source', ('-test',): 'tests', ('-tags', 'retention_drill', '-test'): 'retention-tests'}
 assert sys.argv[-1] == './...'
@@ -27,6 +28,10 @@ scope = flags[tuple(sys.argv[3:-1])]
 sys.stderr.write(os.environ['VULN_TEST_SENTINEL'])
 plan = json.loads(Path(os.environ['VULN_TEST_PLAN']).read_text())[scope]
 sys.stdout.write(plan['stream'])
+if plan.get('hold_open'):
+    sys.stdout.flush()
+    time.sleep(0.6)
+    Path(os.environ['VULN_TEST_MARKER']).touch()
 sys.exit(plan['status'])
 '''
 GO = '''#!/usr/bin/env python3
@@ -91,7 +96,7 @@ def finding(osv, tier):
 
 
 class ScanTests(unittest.TestCase):
-    def run_scan(self, *, custom=None, revisions=None, install_fail=False):
+    def run_scan(self, *, custom=None, revisions=None, install_fail=False, limit=None, expect_stopped=False):
         spec = importlib.util.spec_from_file_location("ci_vuln_scan", SCRIPT)
         assert spec is not None and spec.loader is not None
         app = importlib.util.module_from_spec(spec)
@@ -108,15 +113,19 @@ class ScanTests(unittest.TestCase):
                 "PATH": f"{scratch}:{os.environ['PATH']}", "VULN_TEST_PLAN": str(scratch / "plan.json"),
                 "VULN_TEST_SCANNER": str(scratch / "fixture-scanner"), "VULN_TEST_SENTINEL": SENTINEL,
                 "VULN_TEST_INSTALL_FAIL": "1" if install_fail else "",
+                "VULN_TEST_MARKER": str(scratch / "scanner-finished"),
             }
             argv = [str(SCRIPT)]
             out, err = io.StringIO(), io.StringIO()
             with capture_child_descriptors() as child, patch.dict(os.environ, env), patch.object(sys, "argv", argv), \
+                    patch.object(app, "MAX_STREAM", app.MAX_STREAM if limit is None else limit), \
                     patch.object(app, "database_revision", side_effect=revisions or [REVISION, REVISION]), \
                     contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 status = app.main()
                 child.seek(0)
                 self.assertFalse(child.read(1), "child process wrote to a public descriptor")
+            if expect_stopped:
+                self.assertFalse((scratch / "scanner-finished").exists(), "scanner was allowed to finish after crossing the output cap")
         self.assertNotIn(SENTINEL, out.getvalue() + err.getvalue())
         self.assertNotIn("GO-2026-", out.getvalue() + err.getvalue())
         self.assertEqual(err.getvalue(), "")
@@ -175,3 +184,13 @@ class ScanTests(unittest.TestCase):
         for error in (OSError(SENTINEL), IncompleteRead(SENTINEL.encode())):
             with self.subTest(error_type=type(error).__name__):
                 self.assert_failure(revisions=[error])
+
+    def test_output_at_limit_still_gets_a_verdict(self):
+        status, out = self.run_scan(limit=len(stream().encode()))
+        self.assertEqual(status, 0)
+        self.assertIn("verdict=clean", out)
+
+    def test_output_over_limit_is_stopped_before_scanner_completion(self):
+        raw = stream() + " "
+        self.assert_failure(limit=len(raw.encode()) - 1, expect_stopped=True,
+                            custom={"source": {"stream": raw, "status": 0, "hold_open": True}})

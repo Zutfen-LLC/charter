@@ -8,8 +8,11 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
+import signal
 import subprocess
 import tempfile
+import time
 from urllib.request import Request, urlopen
 
 
@@ -24,6 +27,7 @@ SCOPES = (
     ("retention-tests", ("-tags", "retention_drill", "-test")),
 )
 MAX_STREAM = 32 * 1024 * 1024
+SCAN_TIMEOUT = 300
 REVISION = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z")
 ADVISORY = re.compile(r"GO-[0-9]{4}-[0-9]{4,}")
 
@@ -123,20 +127,43 @@ def go_environment(bindir):
                 GONOSUMDB="", GONOPROXY="", GOFLAGS="-mod=readonly", GOTELEMETRY="off")
 
 
+def scanner_output(scanner, flags, env):
+    args = [str(scanner), "-json", "-db=" + DATABASE, *flags, "./..."]
+    deadline = time.monotonic() + SCAN_TIMEOUT
+    raw = bytearray()
+    with subprocess.Popen(args, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          env=env, start_new_session=True) as process:
+        assert process.stdout is not None
+        try:
+            with selectors.DefaultSelector() as reader:
+                reader.register(process.stdout, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    require(remaining > 0 and reader.select(remaining))
+                    # Read at most one byte above the remaining budget. This
+                    # distinguishes exact-cap EOF from overflow while running.
+                    chunk = os.read(process.stdout.fileno(), min(65536, MAX_STREAM - len(raw) + 1))
+                    if not chunk:
+                        break
+                    require(len(chunk) <= MAX_STREAM - len(raw))
+                    raw.extend(chunk)
+            status = process.wait(timeout=max(0, deadline - time.monotonic()))
+        except BaseException:
+            # Terminate the scanner and its Go child processes; the Popen
+            # context closes the pipe and reaps the scanner before returning.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise
+    # JSON mode exits zero with findings. No nonzero subprocess status is
+    # a vulnerability disposition, even if stdout parses.
+    require(status == 0)
+    return raw
+
+
 def run_scopes(scanner, env, revision):
-    results = []
-    for label, flags in SCOPES:
-        with tempfile.TemporaryFile() as output:
-            status = subprocess.run(
-                [str(scanner), "-json", "-db=" + DATABASE, *flags, "./..."],
-                cwd=ROOT, stdout=output, stderr=subprocess.DEVNULL, env=env, timeout=300,
-            ).returncode
-            # JSON mode exits zero with findings. No nonzero subprocess
-            # status is a vulnerability disposition, even if stdout parses.
-            require(status == 0 and output.tell() <= MAX_STREAM)
-            output.seek(0)
-            results.append((label, scan_counts(output.read(MAX_STREAM + 1), revision)))
-    return results
+    return [(label, scan_counts(scanner_output(scanner, flags, env), revision)) for label, flags in SCOPES]
 
 
 def main():
