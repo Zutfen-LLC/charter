@@ -2,7 +2,7 @@
 
 Use the issue number to scope each change. Put new behavior on a branch and open a focused pull request with the issue, tests run and results, and any limitations. Use synthetic fixtures so another contributor can reproduce the work without a cloud account or credentials.
 
-For changes to identity, routing, retention, or export, state the trust boundaries and include a negative-path test. Keep credentials, private endpoints, actual client or matter information, and non-synthetic evidence out of commits, issues, and CI artifacts. Do not report suspected vulnerabilities or credentials in public issues.
+For changes to identity, routing, retention, or export, state the trust boundaries and include a negative-path test. Keep credentials, private endpoints, actual client or matter information, and non-synthetic evidence out of commits, issues, and CI artifacts. Report suspected vulnerabilities privately as described in [the security policy](SECURITY.md). Do not post credentials or vulnerability details in public.
 
 ## Licensing and contribution provenance
 
