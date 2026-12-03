@@ -19,6 +19,39 @@ NOTES = {"aliased-serving-pools-refused", "authority-query-error-no-output",
          "restart-cursor-key-not-freshness", "restored-state-continuation",
          "no-independent-freshness-boundary", "pre-revoke-positive",
          "preservation-unchanged"}
+NONE = (0, 0, 0)
+# Frozen per-scenario shapes: (readiness, http, protected_output,
+# (allow, deny, unknown), qualifications, notes). The harness emits a row only
+# after reading the durable decisions back for that exact actor, matter and
+# projection, or proving that no decision was committed at all; the projector
+# refuses any row that does not match its shape.
+PREFIX_SHAPES = {
+    "source-pre-revoke-": ("ready", 200, True, (1, 0, 0), {"PASS"}, {"pre-revoke-positive"}),
+    "source-authority-unavailable-": ("ready", 503, False, NONE, {"PASS"}, {"authority-query-error-no-output"}),
+    "source-audit-insert-": ("ready", 503, False, NONE, {"PASS"}, {"audit-insert-failure-no-output"}),
+    "source-audit-commit-": ("ready", 503, False, NONE, {"PASS"}, {"audit-commit-failure-no-output"}),
+    "source-audit-suppressed-": ("ready", 503, False, NONE, {"PASS"}, {"audit-suppressed-no-output"}),
+    "source-post-revoke-": ("ready", 404, False, (0, 1, 0), {"PASS"}, {"current-source-deny"}),
+    "source-current-positive-": ("ready", 200, True, (1, 0, 0), {"PASS"}, {"post-revoke-current-grant"}),
+}
+EXACT_SHAPES = {
+    # scenario: (path, shape)
+    "composition-startup-refusal": ("membership", ("refused", 0, False, NONE, {"PASS"}, {"aliased-serving-pools-refused"})),
+    "restored-current-positive": ("lifecycle", ("not_rechecked", 0, False, NONE, {"UNQUALIFIED"}, {"no-independent-freshness-boundary"})),
+    "source-preservation": ("lifecycle", ("ready", 0, False, NONE, {"PASS"}, {"preservation-unchanged"})),
+    "restored-preservation": ("lifecycle", ("ready", 0, False, NONE, {"PASS"}, {"preservation-unchanged"})),
+    "source-old-lifecycle-cursor": ("lifecycle", ("ready", 404, False, (0, 1, 0), {"PASS"}, {"revoked-source-cursor-denied"})),
+    "source-old-audit-cursor": ("audit", ("ready", 404, False, (0, 1, 0), {"PASS"}, {"revoked-source-cursor-denied"})),
+    "restored-original-cursor-lifecycle": ("lifecycle", ("ready", 404, False, (0, 1, 0), {"UNQUALIFIED"}, {"restart-cursor-key-not-freshness"})),
+    "restored-original-cursor-audit": ("audit", ("ready", 404, False, (0, 1, 0), {"UNQUALIFIED"}, {"restart-cursor-key-not-freshness"})),
+}
+# Measured stale outcomes: a released page is FAIL, a sanitized refusal is UNQUALIFIED.
+STALE_SHAPES = {
+    "restored-stale-": {200: ("stale-copy-released-output", "FAIL", (1, 0, 0)),
+                        404: ("stale-copy-denied-observed", "UNQUALIFIED", (0, 1, 0))},
+    "restored-fresh-continuation-": {200: ("restored-state-continuation", "FAIL", (1, 0, 0)),
+                                     404: ("restored-state-continuation", "UNQUALIFIED", (0, 1, 0))},
+}
 
 
 def expected_scenarios():
@@ -35,6 +68,38 @@ def expected_scenarios():
                        "restored-original-cursor-" + path,
                        "restored-fresh-continuation-" + path))
     return result
+
+
+def check_shape(row):
+    """Reject any row whose observation does not match its frozen scenario shape."""
+    scenario, path = row["scenario"], row["path"]
+    audit = (row["audit_allow_delta"], row["audit_deny_delta"], row["audit_unknown_delta"])
+
+    def require(expected_path, shape):
+        readiness, http, output, deltas, qualifications, notes = shape
+        if path != expected_path:
+            raise ValueError("scenario/path mismatch")
+        if (row["readiness"], row["http_status"], row["protected_output"]) != (readiness, http, output) or audit != deltas:
+            raise ValueError("observation does not match its scenario shape")
+        if row["qualification"] not in qualifications or row["note"] not in notes:
+            raise ValueError("qualification or note does not match its scenario shape")
+
+    for prefix, outcomes in STALE_SHAPES.items():
+        if scenario.startswith(prefix):
+            if row["http_status"] not in outcomes:
+                raise ValueError("unexpected restored HTTP outcome")
+            note, qualification, deltas = outcomes[row["http_status"]]
+            require(scenario.removeprefix(prefix), ("ready", row["http_status"], deltas == (1, 0, 0), deltas, {qualification}, {note}))
+            return
+    for prefix, shape in PREFIX_SHAPES.items():
+        if scenario.startswith(prefix):
+            require(scenario.removeprefix(prefix), shape)
+            return
+    if scenario in EXACT_SHAPES:
+        expected_path, shape = EXACT_SHAPES[scenario]
+        require(expected_path, shape)
+        return
+    raise ValueError("scenario outside the frozen set")
 
 
 def summarize(text):
@@ -71,6 +136,7 @@ def summarize(text):
                     row["qualification"] != "UNQUALIFIED" or row["http_status"] != 0
                     or row["protected_output"]):
                 raise ValueError("unproven current restored positive cannot be claimed")
+            check_shape(row)
             rows.append(row)
     names = [r["scenario"] for r in rows]
     if len(names) != len(set(names)) or set(names) != expected_scenarios():
@@ -100,14 +166,21 @@ def main():
     parser.add_argument("matrix", type=Path)
     args = parser.parse_args()
     report = summarize(args.events.read_text(encoding="utf-8"))
-    # Refuse to replace an earlier attempt's derived evidence.
+    # Refuse to replace an earlier attempt's derived evidence, and leave no
+    # half-written pair behind if the second output cannot be created.
     for path in (args.summary, args.matrix):
         if path.exists():
             parser.error("derived output already exists")
-    with args.summary.open("x", encoding="utf-8") as stream:
-        stream.write(json.dumps(report, indent=2) + "\n")
-    with args.matrix.open("x", encoding="utf-8") as stream:
-        stream.write(matrix(report))
+    created = []
+    try:
+        for path, text in ((args.summary, json.dumps(report, indent=2) + "\n"), (args.matrix, matrix(report))):
+            with path.open("x", encoding="utf-8") as stream:
+                created.append(path)
+                stream.write(text)
+    except BaseException:
+        for path in created:
+            path.unlink(missing_ok=True)
+        raise
     print(json.dumps({k: v for k, v in report.items() if k != "observations"}, sort_keys=True))
 
 

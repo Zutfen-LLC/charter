@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Disposable synthetic qualification only; never accepts a database endpoint.
+# Requires a clean checkout (no tracked or untracked change); set PP10_EXPECT_HEAD
+# to additionally bind the executed head to an exact commit.
 set -euo pipefail
 umask 077
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 if (( $# < 1 )); then
-  printf 'usage: GO_TOOLCHAIN_DIR=... GO_MODULE_CACHE_DIR=... %s NEW_OUTPUT_DIR [command ...]\n' "$0" >&2
+  printf 'usage: [PP10_EXPECT_HEAD=<sha>] GO_TOOLCHAIN_DIR=... GO_MODULE_CACHE_DIR=... %s NEW_OUTPUT_DIR [command ...]\n' "$0" >&2
   exit 2
 fi
 out=$1
@@ -28,13 +30,18 @@ cleanup() {
   if [[ -n "$cid" ]]; then
     docker rm -fv "$cid" >>"$out/cleanup.log" 2>&1 || status=1
     if docker inspect "$cid" >/dev/null 2>&1; then status=1; fi
-    if [[ -n "${vol:-}" ]] && docker volume inspect "$vol" >/dev/null 2>&1; then status=1; fi
-    printf 'container_absent=%s\n' "$(! docker inspect "$cid" >/dev/null 2>&1 && printf true || printf false)" >>"$out/cleanup.log"
-    if [[ -z "${vol:-}" ]] || ! docker volume inspect "$vol" >/dev/null 2>&1; then
-      printf 'volume_absent=true\n' >>"$out/cleanup.log"
-    else
-      printf 'volume_absent=false\n' >>"$out/cleanup.log"
-    fi
+  fi
+  # Receipts are written even when setup failed before a container existed.
+  if [[ -n "$cid" ]] && docker inspect "$cid" >/dev/null 2>&1; then
+    printf 'container_absent=false\n' >>"$out/cleanup.log"
+  else
+    printf 'container_absent=true\n' >>"$out/cleanup.log"
+  fi
+  if [[ -n "${vol:-}" ]] && docker volume inspect "$vol" >/dev/null 2>&1; then
+    status=1
+    printf 'volume_absent=false\n' >>"$out/cleanup.log"
+  else
+    printf 'volume_absent=true\n' >>"$out/cleanup.log"
   fi
   printf '%s\n' "$status" >"$out/exit-status"
   exit "$status"
@@ -42,8 +49,19 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+# The executed tree must be the committed candidate: refuse any tracked or
+# untracked change, and optionally bind an expected head.
 git -C "$repo" rev-parse HEAD >"$out/source-head"
+git -C "$repo" status --porcelain >"$out/source-status.txt"
+if [[ -s "$out/source-status.txt" ]]; then
+  printf 'worktree is not clean; run from a clean checkout\n' >&2
+  exit 2
+fi
 git -C "$repo" diff --binary HEAD >"$out/source-diff.patch"
+if [[ -n "${PP10_EXPECT_HEAD:-}" && "$PP10_EXPECT_HEAD" != "$(cat "$out/source-head")" ]]; then
+  printf 'source head does not match PP10_EXPECT_HEAD\n' >&2
+  exit 2
+fi
 (
   cd "$repo"
   for f in scripts/pp10-restore/run.sh internal/server/synthetic_restore*_test.go; do

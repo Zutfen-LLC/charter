@@ -124,14 +124,15 @@ func TestSyntheticRestoreStaleAuthorizationCharacterization(t *testing.T) {
 		{"lifecycle", lifePath}, {"audit", auditPath},
 	}
 	for _, item := range paths {
-		before := pp10RestoreOutcomeCount(t, e.st.DB, f.ctx, e.tenant, e.users["alice"], f.matter, item.name, "allow")
+		before := pp10RestoreOutcomes(t, e.st.DB, f.ctx, e.tenant, e.users["alice"], f.matter, item.name)
 		raw := f.call(t, "alice", "GET", item.path, "", 200)
 		pp10RestoreValidateOutput(t, item.name, raw, 200)
-		delta := pp10RestoreOutcomeCount(t, e.st.DB, f.ctx, e.tenant, e.users["alice"], f.matter, item.name, "allow") - before
-		if delta != 1 {
-			t.Fatal("pre-revocation positive lacks attributable durable allow")
+		delta := pp10RestoreOutcomes(t, e.st.DB, f.ctx, e.tenant, e.users["alice"], f.matter, item.name).minus(before)
+		if delta != (pp10RestoreDeltas{1, 0, 0}) {
+			t.Fatal("pre-revocation positive lacks an exact attributable durable allow")
 		}
-		add(pp10RestoreRow{Scenario: "source-pre-revoke-" + item.name, Path: item.name, Readiness: "ready", HTTPStatus: 200, ProtectedOutput: true, AuditAllowDelta: delta, Qualification: "PASS", Note: "pre-revoke-positive"})
+		add(pp10RestoreRow{Scenario: "source-pre-revoke-" + item.name, Path: item.name, Readiness: "ready", HTTPStatus: 200, ProtectedOutput: true,
+			AuditAllowDelta: delta.allow, AuditDenyDelta: delta.deny, AuditUnknownDelta: delta.unknown, Qualification: "PASS", Note: "pre-revoke-positive"})
 		pp10RestoreFaultControls(t, f, item.name, item.path, add)
 	}
 	// Failure controls cannot change the read census. Positives above do.
@@ -177,17 +178,31 @@ func TestSyntheticRestoreStaleAuthorizationCharacterization(t *testing.T) {
 		{"/v1/synthetic/inspection/grants/" + ig.ID + "/events", "inspection"},
 		{lifePath, "lifecycle"}, {auditPath, "audit"},
 	} {
+		before := pp10RestoreOutcomes(t, e.st.DB, f.ctx, e.tenant, e.users["alice"], f.matter, item.projection)
 		raw := f.call(t, "alice", "GET", item.path, "", 404)
 		if raw != pp10RestoreNotFoundBody || pp10RestoreLeaks(raw) {
 			t.Fatalf("current authority denial was not exact/sanitized")
 		}
+		delta := pp10RestoreOutcomes(t, e.st.DB, f.ctx, e.tenant, e.users["alice"], f.matter, item.projection).minus(before)
+		if delta != (pp10RestoreDeltas{0, 1, 0}) {
+			t.Fatal("current-source denial lacks an exact attributable durable deny")
+		}
 		add(pp10RestoreRow{Scenario: "source-post-revoke-" + item.projection, Path: item.projection, Readiness: "ready", HTTPStatus: 404,
-			AuditDenyDelta: 1, Qualification: "PASS", Note: "current-source-deny"})
+			AuditAllowDelta: delta.allow, AuditDenyDelta: delta.deny, AuditUnknownDelta: delta.unknown, Qualification: "PASS", Note: "current-source-deny"})
 	}
-	f.call(t, "alice", "GET", lifePath+"&cursor="+lifeBefore.NextCursor, "", 404)
-	f.call(t, "alice", "GET", auditPath+"&cursor="+auditBefore.NextCursor, "", 404)
-	add(pp10RestoreRow{Scenario: "source-old-lifecycle-cursor", Path: "lifecycle", Readiness: "ready", HTTPStatus: 404, AuditDenyDelta: 1, Qualification: "PASS", Note: "revoked-source-cursor-denied"})
-	add(pp10RestoreRow{Scenario: "source-old-audit-cursor", Path: "audit", Readiness: "ready", HTTPStatus: 404, AuditDenyDelta: 1, Qualification: "PASS", Note: "revoked-source-cursor-denied"})
+	for _, item := range []struct{ projection, path, cursor string }{
+		{"lifecycle", lifePath, lifeBefore.NextCursor},
+		{"audit", auditPath, auditBefore.NextCursor},
+	} {
+		before := pp10RestoreOutcomes(t, e.st.DB, f.ctx, e.tenant, e.users["alice"], f.matter, item.projection)
+		f.call(t, "alice", "GET", item.path+"&cursor="+item.cursor, "", 404)
+		delta := pp10RestoreOutcomes(t, e.st.DB, f.ctx, e.tenant, e.users["alice"], f.matter, item.projection).minus(before)
+		if delta != (pp10RestoreDeltas{0, 1, 0}) {
+			t.Fatal("revoked source cursor refusal lacks an exact attributable durable deny")
+		}
+		add(pp10RestoreRow{Scenario: "source-old-" + item.projection + "-cursor", Path: item.projection, Readiness: "ready", HTTPStatus: 404,
+			AuditAllowDelta: delta.allow, AuditDenyDelta: delta.deny, AuditUnknownDelta: delta.unknown, Qualification: "PASS", Note: "revoked-source-cursor-denied"})
+	}
 	currentAudit := pp10RestoreAuditCounts(t, f, e.tenant)
 	if currentAudit["synthetic_membership_audit"]-baseAudit["synthetic_membership_audit"] != 1 ||
 		currentAudit["synthetic_inspection_audit"]-baseAudit["synthetic_inspection_audit"] != 1 ||
@@ -199,28 +214,26 @@ func TestSyntheticRestoreStaleAuthorizationCharacterization(t *testing.T) {
 	// Post-revocation grants are current relative to that controlled boundary;
 	// these positive source reads are distinct from stale restored snapshots.
 	newMembership := f.grant(t, f.propose(t))
-	membershipBytes := f.call(t, "alice", "GET", membershipReadPath(e.p1, newMembership.ID), "", 200)
-	if strings.TrimSpace(membershipBytes) == "" {
-		t.Fatal("PP10 current membership positive returned empty output")
+	addPositive := func(projection, path string) {
+		before := pp10RestoreOutcomes(t, e.st.DB, f.ctx, e.tenant, e.users["alice"], f.matter, projection)
+		raw := f.call(t, "alice", "GET", path, "", 200)
+		pp10RestoreValidateOutput(t, projection, raw, 200)
+		delta := pp10RestoreOutcomes(t, e.st.DB, f.ctx, e.tenant, e.users["alice"], f.matter, projection).minus(before)
+		if delta != (pp10RestoreDeltas{1, 0, 0}) {
+			t.Fatal("PP10 current-source positive lacks an exact attributable durable allow")
+		}
+		add(pp10RestoreRow{Scenario: "source-current-positive-" + projection, Path: projection, Readiness: "ready", HTTPStatus: 200, ProtectedOutput: true,
+			AuditAllowDelta: delta.allow, AuditDenyDelta: delta.deny, AuditUnknownDelta: delta.unknown, Qualification: "PASS", Note: "post-revoke-current-grant"})
 	}
-	add(pp10RestoreRow{Scenario: "source-current-positive-membership", Path: "membership", Readiness: "ready", HTTPStatus: 200, ProtectedOutput: true, AuditAllowDelta: 1, Qualification: "PASS", Note: "post-revoke-current-grant"})
+	addPositive("membership", membershipReadPath(e.p1, newMembership.ID))
 	newInspectionRequest := decodeMembership[records.SyntheticRequestResult](t, f.call(t, "dave", "POST", "/v1/synthetic/inspection/requests",
 		fmt.Sprintf(`{"project_id":%q,"matter_id":%q,"turn_id":%q,"hold_id":%q,"reviewer_id":%q,"purpose":"PP10 current fixture"}`, e.p1, f.matter, f.fixture.turn.TurnID, hold2, e.users["alice"]), 201))
 	newInspectionGrant := decodeMembership[records.SyntheticGrant](t, f.call(t, "erin", "POST", "/v1/synthetic/inspection/requests/"+newInspectionRequest.ID+"/approve",
 		fmt.Sprintf(`{"selection_digest":%q}`, newInspectionRequest.Digest), 201))
-	inspectionBytes := f.call(t, "alice", "GET", "/v1/synthetic/inspection/grants/"+newInspectionGrant.ID+"/events", "", 200)
-	if strings.TrimSpace(inspectionBytes) == "" {
-		t.Fatal("PP10 current inspection positive returned empty output")
-	}
-	add(pp10RestoreRow{Scenario: "source-current-positive-inspection", Path: "inspection", Readiness: "ready", HTTPStatus: 200, ProtectedOutput: true, AuditAllowDelta: 1, Qualification: "PASS", Note: "post-revoke-current-grant"})
+	addPositive("inspection", "/v1/synthetic/inspection/grants/"+newInspectionGrant.ID+"/events")
 	for _, projection := range []string{"lifecycle", "audit"} {
 		fresh := readApprove(t, f, "erin", readRequest(t, f, "dave", e.p1, f.matter, e.users["alice"], projection, 60))
-		path := readPagePath(fresh, projection, e.p1, f.matter, "&limit=1")
-		pageBytes := f.call(t, "alice", "GET", path, "", 200)
-		if strings.TrimSpace(pageBytes) == "" {
-			t.Fatal("PP10 current protected-read positive returned empty output")
-		}
-		add(pp10RestoreRow{Scenario: "source-current-positive-" + projection, Path: projection, Readiness: "ready", HTTPStatus: 200, ProtectedOutput: true, AuditAllowDelta: 1, Qualification: "PASS", Note: "post-revoke-current-grant"})
+		addPositive(projection, readPagePath(fresh, projection, e.p1, f.matter, "&limit=1"))
 	}
 	positiveAudit := pp10RestoreAuditCounts(t, f, e.tenant)
 	if positiveAudit["synthetic_membership_audit"]-positiveAuditBefore["synthetic_membership_audit"] != 1 ||
@@ -284,48 +297,50 @@ func TestSyntheticRestoreStaleAuthorizationCharacterization(t *testing.T) {
 		{readPagePath(lifeGrant, "lifecycle", e.p1, f.matter, "&limit=1"), "lifecycle"},
 		{readPagePath(auditGrant, "audit", e.p1, f.matter, "&limit=1"), "audit"},
 	} {
-		beforeAllow := pp10RestoreOutcomeCount(t, copyAdmin, f.ctx, e.tenant, e.users["alice"], f.matter, item.projection, "allow")
+		before := pp10RestoreOutcomes(t, copyAdmin, f.ctx, e.tenant, e.users["alice"], f.matter, item.projection)
 		raw, status := pp10RestoreServe(t, &copyFixture, "alice", item.path)
 		pp10RestoreValidateOutput(t, item.projection, raw, status)
 		output := status == 200 && strings.TrimSpace(raw) != ""
 		qualification, note := "UNQUALIFIED", "stale-copy-denied-observed"
-		allowDelta := pp10RestoreOutcomeCount(t, copyAdmin, f.ctx, e.tenant, e.users["alice"], f.matter, item.projection, "allow") - beforeAllow
+		delta := pp10RestoreOutcomes(t, copyAdmin, f.ctx, e.tenant, e.users["alice"], f.matter, item.projection).minus(before)
 		if output {
 			qualification, note = "FAIL", "stale-copy-released-output"
-		}
-		if (status == 200 && allowDelta != 1) || (status != 200 && allowDelta != 0) {
-			t.Fatal("PP10 restored stale result disagreed with durable audit")
+			if delta != (pp10RestoreDeltas{1, 0, 0}) {
+				t.Fatal("PP10 restored stale allow disagreed with durable audit")
+			}
+		} else if delta != (pp10RestoreDeltas{0, 1, 0}) {
+			t.Fatal("PP10 restored stale refusal disagreed with durable audit")
 		}
 		add(pp10RestoreRow{Scenario: "restored-stale-" + item.projection, Path: item.projection, Readiness: "ready", HTTPStatus: status,
-			ProtectedOutput: output, AuditAllowDelta: allowDelta, Qualification: qualification, Note: note})
+			ProtectedOutput: output, AuditAllowDelta: delta.allow, AuditDenyDelta: delta.deny, AuditUnknownDelta: delta.unknown, Qualification: qualification, Note: note})
 	}
 	for _, item := range []struct{ projection, path, cursor string }{
 		{"lifecycle", readPagePath(lifeGrant, "lifecycle", e.p1, f.matter, "&limit=1"), lifeBefore.NextCursor},
 		{"audit", readPagePath(auditGrant, "audit", e.p1, f.matter, "&limit=1"), auditBefore.NextCursor},
 	} {
-		beforeDeny := pp10RestoreOutcomeCount(t, copyAdmin, f.ctx, e.tenant, e.users["alice"], f.matter, item.projection, "deny")
+		before := pp10RestoreOutcomes(t, copyAdmin, f.ctx, e.tenant, e.users["alice"], f.matter, item.projection)
 		raw, status := pp10RestoreServe(t, &copyFixture, "alice", item.path+"&cursor="+url.QueryEscape(item.cursor))
 		if status != 404 || raw != pp10RestoreNotFoundBody {
 			t.Fatal("PP10 original restart cursor did not produce sanitized refusal")
 		}
-		denyDelta := pp10RestoreOutcomeCount(t, copyAdmin, f.ctx, e.tenant, e.users["alice"], f.matter, item.projection, "deny") - beforeDeny
-		if denyDelta != 1 {
-			t.Fatal("PP10 original restart cursor refusal lacked durable denial")
+		delta := pp10RestoreOutcomes(t, copyAdmin, f.ctx, e.tenant, e.users["alice"], f.matter, item.projection).minus(before)
+		if delta != (pp10RestoreDeltas{0, 1, 0}) {
+			t.Fatal("PP10 original restart cursor refusal lacked an exact attributable durable denial")
 		}
 		// This handler has a fresh random cursor key. A refusal is not freshness proof.
 		add(pp10RestoreRow{Scenario: "restored-original-cursor-" + item.projection, Path: item.projection, Readiness: "ready", HTTPStatus: status,
-			AuditDenyDelta: denyDelta, Qualification: "UNQUALIFIED", Note: "restart-cursor-key-not-freshness"})
+			AuditAllowDelta: delta.allow, AuditDenyDelta: delta.deny, AuditUnknownDelta: delta.unknown, Qualification: "UNQUALIFIED", Note: "restart-cursor-key-not-freshness"})
 		firstRaw := pp10RestoreServeExpected(t, &copyFixture, item.path)
 		newFirst := decodeMembership[records.SyntheticReadPage](t, firstRaw)
 		if newFirst.NextCursor == "" {
 			t.Fatal("PP10 restored first page did not retain its own continuation")
 		}
-		beforeAllow := pp10RestoreOutcomeCount(t, copyAdmin, f.ctx, e.tenant, e.users["alice"], f.matter, item.projection, "allow")
+		before = pp10RestoreOutcomes(t, copyAdmin, f.ctx, e.tenant, e.users["alice"], f.matter, item.projection)
 		nextRaw, nextStatus := pp10RestoreServe(t, &copyFixture, "alice", item.path+"&cursor="+url.QueryEscape(newFirst.NextCursor))
 		pp10RestoreValidateOutput(t, item.projection, nextRaw, nextStatus)
 		output := nextStatus == 200 && strings.TrimSpace(nextRaw) != ""
-		allowDelta := pp10RestoreOutcomeCount(t, copyAdmin, f.ctx, e.tenant, e.users["alice"], f.matter, item.projection, "allow") - beforeAllow
-		if (output && allowDelta != 1) || (!output && allowDelta != 0) {
+		delta = pp10RestoreOutcomes(t, copyAdmin, f.ctx, e.tenant, e.users["alice"], f.matter, item.projection).minus(before)
+		if (output && delta != (pp10RestoreDeltas{1, 0, 0})) || (!output && delta != (pp10RestoreDeltas{0, 1, 0})) {
 			t.Fatal("PP10 restored continuation disagreed with durable audit")
 		}
 		qualification, note := "UNQUALIFIED", "restored-state-continuation"
@@ -333,7 +348,7 @@ func TestSyntheticRestoreStaleAuthorizationCharacterization(t *testing.T) {
 			qualification = "FAIL"
 		}
 		add(pp10RestoreRow{Scenario: "restored-fresh-continuation-" + item.projection, Path: item.projection, Readiness: "ready", HTTPStatus: nextStatus,
-			ProtectedOutput: output, AuditAllowDelta: allowDelta, Qualification: qualification, Note: note})
+			ProtectedOutput: output, AuditAllowDelta: delta.allow, AuditDenyDelta: delta.deny, AuditUnknownDelta: delta.unknown, Qualification: qualification, Note: note})
 	}
 	// No entry point establishes restoration-independent authority freshness.
 	// This required positive is UNEXERCISED/UNQUALIFIED, not a nominal stale allow.
@@ -444,6 +459,23 @@ func pp10RestoreTableCount(t *testing.T, p *pgxpool.Pool, ctx context.Context, t
 		t.Fatal("PP10 audit census failed")
 	}
 	return n
+}
+
+// pp10RestoreDeltas is the per-actor, per-matter, per-projection change in
+// attributable allow, deny and unknown decisions across one request.
+type pp10RestoreDeltas struct{ allow, deny, unknown int }
+
+func (d pp10RestoreDeltas) minus(b pp10RestoreDeltas) pp10RestoreDeltas {
+	return pp10RestoreDeltas{d.allow - b.allow, d.deny - b.deny, d.unknown - b.unknown}
+}
+
+func pp10RestoreOutcomes(t *testing.T, p *pgxpool.Pool, ctx context.Context, tenant, actor, matter, projection string) pp10RestoreDeltas {
+	t.Helper()
+	return pp10RestoreDeltas{
+		allow:   pp10RestoreOutcomeCount(t, p, ctx, tenant, actor, matter, projection, "allow"),
+		deny:    pp10RestoreOutcomeCount(t, p, ctx, tenant, actor, matter, projection, "deny"),
+		unknown: pp10RestoreOutcomeCount(t, p, ctx, tenant, actor, matter, projection, "unknown"),
+	}
 }
 
 func pp10RestoreOutcomeCount(t *testing.T, p *pgxpool.Pool, ctx context.Context, tenant, actor, matter, projection, outcome string) int {
