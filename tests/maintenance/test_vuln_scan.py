@@ -45,6 +45,20 @@ shutil.copy2(os.environ['VULN_TEST_SCANNER'], Path(os.environ['GOBIN']) / 'govul
 '''
 
 
+@contextlib.contextmanager
+def capture_child_descriptors():
+    with tempfile.TemporaryFile() as child_output:
+        saved = [os.dup(fd) for fd in (1, 2)]
+        try:
+            for fd in (1, 2):
+                os.dup2(child_output.fileno(), fd)
+            yield child_output
+        finally:
+            for fd, original in enumerate(saved, start=1):
+                os.dup2(original, fd)
+                os.close(original)
+
+
 def stream(*findings, revision=REVISION, config=None, sbom=True):
     cfg = {
         "protocol_version": "v1.0.0", "scanner_name": "govulncheck", "scanner_version": "v1.10.0",
@@ -97,10 +111,12 @@ class ScanTests(unittest.TestCase):
             }
             argv = [str(SCRIPT)]
             out, err = io.StringIO(), io.StringIO()
-            with patch.dict(os.environ, env), patch.object(sys, "argv", argv), \
+            with capture_child_descriptors() as child, patch.dict(os.environ, env), patch.object(sys, "argv", argv), \
                     patch.object(app, "database_revision", side_effect=revisions or [REVISION, REVISION]), \
                     contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 status = app.main()
+                child.seek(0)
+                self.assertFalse(child.read(1), "child process wrote to a public descriptor")
         self.assertNotIn(SENTINEL, out.getvalue() + err.getvalue())
         self.assertNotIn("GO-2026-", out.getvalue() + err.getvalue())
         self.assertEqual(err.getvalue(), "")
@@ -121,7 +137,8 @@ class ScanTests(unittest.TestCase):
 
     def test_findings_take_the_strongest_tier_without_duplicate_traces(self):
         a, b, c = (f"GO-2026-{i}" for i in range(1000, 1003))
-        raw = stream(finding(a, 0), finding(a, 2), finding(a, 2), finding(b, 0), finding(b, 1), finding(c, 0))
+        raw = stream(finding(a, 0), finding(a, 2), finding(a, 2), finding(a, 0),
+                     finding(b, 1), finding(b, 0), finding(c, 0))
         status, out = self.run_scan(custom={"retention-tests": {"stream": raw, "status": 0}})
         self.assertEqual(status, 3)
         self.assertIn("verdict=called_findings", out)
