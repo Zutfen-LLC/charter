@@ -138,17 +138,19 @@ owner-only evidence root on the contributor host and cited only by digest.
 Earlier attempts are retained separately and are not product evidence: seven
 harness development iterations by the delegated worker, one controller
 accounting correction where a control compared against a baseline taken before
-a legitimate positive, and one 24-row intermediate run. Three complete 42-row
+a legitimate positive, and one 24-row intermediate run. Four complete 42-row
 runs at the same product source preceded the final run and produced
-observations identical to the published projection: the first two preceded the
-removal of an unused assignment flagged by staticcheck; the third was the head
-an independent review found to assert per-row audit deltas and positive
-controls rather than measure them (that review also reproduced the 42 rows
-independently). The corrected harness measures every delta and validates every
-positive exactly; the final run below is at those bytes. Every attempt recorded
-verified container and volume teardown. Static gates at the final harness
-bytes: `gofmt`, `go vet ./...`, `go vet -tags pp10restore ./...`, tagged
-compile-only, and staticcheck 0.8.2 for `./...` and `-tags pp10restore
+observations identical to the published projection. The first two preceded the
+removal of an unused assignment flagged by staticcheck; the third and fourth
+were heads an independent review found to assert per-row audit deltas and
+positive controls rather than measure them (round 1), and then to leave the
+two revoked source cursor refusal bodies unchecked (round 2). The reviewer
+also reproduced the 42 rows independently at both heads. The corrected
+harness measures every delta, validates every positive exactly and asserts
+every refusal body; the final run below is at those bytes. Every attempt
+recorded verified container and volume teardown. Static gates at the final
+harness bytes: `gofmt`, `go vet ./...`, `go vet -tags pp10restore ./...`,
+tagged compile-only, and staticcheck 0.8.2 for `./...` and `-tags pp10restore
 ./internal/server` all passed.
 
 Final run (harness digests below, identical to the committed files):
@@ -156,9 +158,9 @@ Final run (harness digests below, identical to the committed files):
 | Artifact | SHA-256 |
 | --- | --- |
 | `scripts/pp10-restore/run.sh` | `dfbe686e9d75f7e4ec86ef9155dcd2b9324296e203390cb2037c04fb0f98747f` |
-| `internal/server/synthetic_restore_qualification_test.go` | `a120bfa7f2ca8473300a0ef7c03b93b7bab09bc5bc949aaf9444d757bccc34ef` |
+| `internal/server/synthetic_restore_qualification_test.go` | `7f793d6651aa1a3fc65676c6a48220a6daf666ddba0c577c9b2d6be2d4ce5546` |
 | `internal/server/synthetic_restore_controls_test.go` | `8608390c71bad49774c2ae8f3cd007d6561778416b950ce152fbd6c57c045378` |
 | `internal/server/synthetic_restore_custody_test.go` | `b49a6934910510ade19f085fba4879a0f1e49d87f21da3bccf4573e8e4554f11` |
-| Raw `go test -json` events | `1faeb05a4c63e4415517cc4792480695b6bd9a2f4b0409a5f447ba6f79eb34d4` |
-| Private pre-revocation dump | `154993c81159c2e6e576cc3691e8d686a17cbb9c803b9e372c64d0b676f0a044` |
-| Environment record | `93a083d6c665bcc45cbf2ca483693f1f499afbd5ab548e150fe46952722a1b94` |
+| Raw `go test -json` events | `ffcfa010663ae3a84332e093dc1b586ff18e7fbb9e135ca0d8b46d57b9c4108c` |
+| Private pre-revocation dump | `d611c00ed80a8709d7ac73bec7bdf79e319a85f7170f7aa85ada9e57d6dda0f2` |
+| Environment record | `c488730df9e39beb9f4525644aefcae60a7b0a6f39a1f9923362e026311b5f4a` |
