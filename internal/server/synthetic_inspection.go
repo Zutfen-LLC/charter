@@ -18,11 +18,28 @@ import (
 // is deliberately not an option for the ordinary or historical server and
 // is not selectable through request data, an environment variable, or a CLI.
 func NewSyntheticInspection(ctx context.Context, verifier *oidc.Verifier, identityDB *pgxpool.Pool, service *records.Service, readback records.SyntheticReadback) (http.Handler, error) {
+	return newSyntheticServer(ctx, verifier, identityDB, service, readback, false)
+}
+
+// NewSyntheticProtectedReads explicitly composes the disposable P05 profile.
+// It is not selectable through request data, configuration or the CLI.
+func NewSyntheticProtectedReads(ctx context.Context, verifier *oidc.Verifier, identityDB *pgxpool.Pool, service *records.Service, readback records.SyntheticReadback) (http.Handler, error) {
+	return newSyntheticServer(ctx, verifier, identityDB, service, readback, true)
+}
+
+func newSyntheticServer(ctx context.Context, verifier *oidc.Verifier, identityDB *pgxpool.Pool, service *records.Service, readback records.SyntheticReadback, protectedReads bool) (http.Handler, error) {
 	inspection, err := records.NewSyntheticInspectionStore(service, readback)
 	if err != nil || verifier == nil {
 		return nil, records.ErrSyntheticUnavailable
 	}
-	membership, err := records.CheckSyntheticComposition(ctx, service.Store.DB, identityDB)
+	var membership bool
+	var reads *records.SyntheticProtectedReads
+	if protectedReads {
+		reads, err = records.NewSyntheticProtectedReadStore(ctx, inspection, identityDB)
+		membership = true
+	} else {
+		membership, err = records.CheckSyntheticComposition(ctx, service.Store.DB, identityDB)
+	}
 	if err != nil {
 		return nil, records.ErrSyntheticUnavailable
 	}
@@ -30,13 +47,16 @@ func NewSyntheticInspection(ctx context.Context, verifier *oidc.Verifier, identi
 		return nil, records.ErrSyntheticUnavailable
 	}
 	a := &Auth{Verifier: verifier, Store: &store.Store{DB: identityDB}, Logf: func(string, ...any) {}}
-	return syntheticInspectionMux(a, service, inspection, membership), nil
+	return syntheticInspectionMux(a, service, inspection, membership, reads), nil
 }
 
-func syntheticInspectionMux(a *Auth, service *records.Service, inspection *records.SyntheticInspection, membership bool) http.Handler {
+func syntheticInspectionMux(a *Auth, service *records.Service, inspection *records.SyntheticInspection, membership bool, reads *records.SyntheticProtectedReads) http.Handler {
 	mux := http.NewServeMux()
 	if membership {
 		mountSyntheticMembership(mux, a, records.NewSyntheticMembershipStore(inspection))
+	}
+	if reads != nil {
+		mountSyntheticProtectedReads(mux, a, reads)
 	}
 	a.route(mux, "POST /v1/synthetic/holds", func(w http.ResponseWriter, r *http.Request, p store.Principal) {
 		var in holdRequest
