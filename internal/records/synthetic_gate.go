@@ -103,15 +103,21 @@ var governingQueries = []string{
 }
 
 // GoverningDigest computes the canonical governing digest of the tenant's
-// authority-bearing rows as visible inside the caller's transaction.
-func GoverningDigest(ctx context.Context, tx pgx.Tx, tenant string) (authority.Digest, error) {
+// authority-bearing rows as visible inside the caller's transaction or
+// pool. This is the single canonical serialization: the transitions, the
+// handoff grant, the recovery fence/attestation and every C5 recompute all
+// bind through it.
+func GoverningDigest(ctx context.Context, q interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}, tenant string) (authority.Digest, error) {
 	h := sha256.New()
 	h.Write([]byte(governingDomain))
 	h.Write([]byte{0})
 	h.Write([]byte(tenant))
 	h.Write([]byte{0})
-	for _, q := range governingQueries {
-		rows, err := tx.Query(ctx, q, tenant)
+	for _, query := range governingQueries {
+		rows, err := q.Query(ctx, query, tenant)
 		if err != nil {
 			return authority.Digest{}, err
 		}

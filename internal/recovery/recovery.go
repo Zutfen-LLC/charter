@@ -12,9 +12,9 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
-	"strings"
 
 	"github.com/Zutfen-LLC/charter/internal/authority"
+	"github.com/Zutfen-LLC/charter/internal/records"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -163,31 +163,6 @@ type Capture struct {
 	Chain             []authority.Record
 }
 
-// TEMPORARY-DUPLICATE: replace with records.GoverningDigest(ctx, tx, tenant)
-// when that canonical export is integrated. This implements the specified row
-// sets and field ordering, with deterministic JSON aggregation per set.
-func governingDigest(ctx context.Context, tx pgx.Tx, tenant string) (authority.Digest, error) {
-	sets := []struct{ name, query string }{
-		{"inspection", `SELECT coalesce(jsonb_agg(jsonb_build_array(id::text,coalesce((extract(epoch from revoked_at)*1000000)::bigint::text,'')) ORDER BY id)::text,'[]') FROM synthetic_inspection_requests WHERE tenant_id=$1`},
-		{"membership", `SELECT coalesce(jsonb_agg(jsonb_build_array(id::text,coalesce((extract(epoch from revoked_at)*1000000)::bigint::text,'')) ORDER BY id)::text,'[]') FROM synthetic_membership_grants WHERE tenant_id=$1`},
-		{"reads", `SELECT coalesce(jsonb_agg(jsonb_build_array(id::text,coalesce((extract(epoch from revoked_at)*1000000)::bigint::text,'')) ORDER BY id)::text,'[]') FROM synthetic_read_grants WHERE tenant_id=$1`},
-		{"invalidations", `SELECT coalesce(jsonb_agg(jsonb_build_array(grant_table,grant_id::text,recovery_id,reason) ORDER BY grant_table,grant_id,recovery_id,reason)::text,'[]') FROM synthetic_grant_invalidations WHERE tenant_id=$1`},
-		{"users", `SELECT coalesce(jsonb_agg(jsonb_build_array(id::text,protected_membership_epoch) ORDER BY id)::text,'[]') FROM users WHERE tenant_id=$1`},
-		{"projects", `SELECT coalesce(jsonb_agg(jsonb_build_array(id::text,protected_membership_epoch,matter_id::text) ORDER BY id)::text,'[]') FROM projects WHERE tenant_id=$1`},
-	}
-	var b strings.Builder
-	b.WriteString("pp10-governing-v1")
-	b.WriteString(tenant)
-	for _, q := range sets {
-		var v string
-		if err := tx.QueryRow(ctx, q.query, tenant).Scan(&v); err != nil {
-			return authority.Digest{}, err
-		}
-		b.WriteString(v)
-	}
-	return digest([]byte(b.String())), nil
-}
-
 func (s *Service) CaptureAndFence(ctx context.Context, tenant, recoveryID string, generation uint64) (*Capture, error) {
 	bind := binding(recoveryID, generation)
 	tx, err := s.PG.Begin(ctx)
@@ -230,7 +205,7 @@ func (s *Service) CaptureAndFence(ctx context.Context, tenant, recoveryID string
 	if ackRec == nil || !equalBytes(ackBytes, ackRec.Digest[:]) {
 		return nil, errors.New("R2 refused: PostgreSQL acknowledged digest does not match verified AC record")
 	}
-	baseline, err := governingDigest(ctx, tx, tenant)
+	baseline, err := records.GoverningDigest(ctx, tx, tenant)
 	if err != nil {
 		return nil, err
 	}
@@ -348,7 +323,7 @@ func (s *Service) Step(ctx context.Context, tenant, recoveryID, fenceID string, 
 		if !equalBytes(receiptPrepare, prepDigest[:]) || !equalBytes(receiptAfter, step.AfterDigest[:]) {
 			return errors.New("step receipt binding mismatch")
 		}
-		live, ge := governingDigest(ctx, tx, tenant)
+		live, ge := records.GoverningDigest(ctx, tx, tenant)
 		if ge != nil {
 			return ge
 		}
@@ -356,7 +331,7 @@ func (s *Service) Step(ctx context.Context, tenant, recoveryID, fenceID string, 
 			return errors.New("receipt exists but live rows are not its exact after-state")
 		}
 	} else if errors.Is(err, pgx.ErrNoRows) {
-		before, ge := governingDigest(ctx, tx, tenant)
+		before, ge := records.GoverningDigest(ctx, tx, tenant)
 		if ge != nil {
 			return ge
 		}
@@ -374,7 +349,7 @@ func (s *Service) Step(ctx context.Context, tenant, recoveryID, fenceID string, 
 				return err
 			}
 		}
-		after, ge := governingDigest(ctx, tx, tenant)
+		after, ge := records.GoverningDigest(ctx, tx, tenant)
 		if ge != nil {
 			return ge
 		}
@@ -443,13 +418,13 @@ func (s *Service) Invalidate(ctx context.Context, tenant, recoveryID, fenceID st
 			_ = dry.Rollback(ctx)
 			return e
 		}
-		before, e := governingDigest(ctx, dry, tenant)
+		before, e := records.GoverningDigest(ctx, dry, tenant)
 		if e == nil {
 			_, e = dry.Exec(ctx, `INSERT INTO synthetic_grant_invalidations(tenant_id,grant_table,grant_id,recovery_id,reason) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, tenant, g.GrantTable, g.GrantID, recoveryID, reason)
 		}
 		var after authority.Digest
 		if e == nil {
-			after, e = governingDigest(ctx, dry, tenant)
+			after, e = records.GoverningDigest(ctx, dry, tenant)
 		}
 		_ = dry.Rollback(ctx)
 		if e != nil {
@@ -504,7 +479,7 @@ func (s *Service) Attest(ctx context.Context, tenant, recoveryID string, generat
 		return err
 	}
 	defer tx.Rollback(ctx)
-	post, err := governingDigest(ctx, tx, tenant)
+	post, err := records.GoverningDigest(ctx, tx, tenant)
 	if err != nil {
 		return err
 	}

@@ -11,10 +11,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
 	"time"
 
 	"github.com/Zutfen-LLC/charter/internal/authority"
+	"github.com/Zutfen-LLC/charter/internal/records"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -293,7 +293,7 @@ func (s *Service) ackGrant(ctx context.Context, tenant string, grant authority.R
 	if err = tx.QueryRow(ctx, `SELECT id::text FROM tenants WHERE id=$1 FOR NO KEY UPDATE`, tenant).Scan(&locked); err != nil {
 		return err
 	}
-	gov, err := governingDigestTx(ctx, tx, tenant)
+	gov, err := records.GoverningDigest(ctx, tx, tenant)
 	if err != nil {
 		return err
 	}
@@ -411,7 +411,7 @@ func (s *Service) verifyCurrentGoverning(ctx context.Context, tenant string, h a
 	return nil
 }
 func (s *Service) governingDigest(ctx context.Context, tenant string) (authority.Digest, error) {
-	return governingDigestTx(ctx, s.PG, tenant)
+	return records.GoverningDigest(ctx, s.PG, tenant)
 }
 func (s *Service) auditDrain(ctx context.Context, tenant string, allowed bool, e DrainEvidence) error {
 	outcome := "deny"
@@ -458,120 +458,4 @@ func receiptDigest(tenant, id string, generation uint64, lineage, gov authority.
 	}{"pp10-lineage-ack-v1", tenant, id, generation, lineage, gov, e, audit})
 	sum := sha256.Sum256(b)
 	return authority.Digest(sum)
-}
-
-type governingRow struct {
-	ID      string `json:"id"`
-	Revoked string `json:"revoked_at"`
-}
-type governingInvalidation struct {
-	Table    string `json:"grant_table"`
-	Grant    string `json:"grant_id"`
-	Recovery string `json:"recovery_id"`
-	Reason   string `json:"reason"`
-}
-type governingEpoch struct {
-	ID     string `json:"id"`
-	Epoch  string `json:"protected_membership_epoch"`
-	Matter string `json:"matter_id,omitempty"`
-}
-
-// TEMPORARY-DUPLICATE: canonical PP10 governing serialization pending the
-// records-layer implementation/integration. Sort by stable primary key and
-// encode nullable revocation as UTC Unix microseconds, then SHA-256 the JSON frame.
-func governingDigestTx(ctx context.Context, q interface {
-	Query(context.Context, string, ...any) (pgx.Rows, error)
-}, tenant string) (authority.Digest, error) {
-	var inspections, memberships, reads []governingRow
-	for _, spec := range []struct {
-		table string
-		dst   *[]governingRow
-	}{{"synthetic_inspection_requests", &inspections}, {"synthetic_membership_grants", &memberships}, {"synthetic_read_grants", &reads}} {
-		rows, err := q.Query(ctx, `SELECT id::text,COALESCE((extract(epoch from revoked_at)*1000000)::bigint::text,'') FROM `+spec.table+` WHERE tenant_id=$1 ORDER BY id`, tenant)
-		if err != nil {
-			return authority.Digest{}, err
-		}
-		for rows.Next() {
-			var r governingRow
-			if err = rows.Scan(&r.ID, &r.Revoked); err != nil {
-				rows.Close()
-				return authority.Digest{}, err
-			}
-			*spec.dst = append(*spec.dst, r)
-		}
-		if err = rows.Err(); err != nil {
-			rows.Close()
-			return authority.Digest{}, err
-		}
-		rows.Close()
-	}
-	invRows, err := q.Query(ctx, `SELECT grant_table,grant_id::text,recovery_id,reason FROM synthetic_grant_invalidations WHERE tenant_id=$1 ORDER BY grant_table,grant_id,recovery_id,reason`, tenant)
-	if err != nil {
-		return authority.Digest{}, err
-	}
-	var invalidations []governingInvalidation
-	for invRows.Next() {
-		var v governingInvalidation
-		if err = invRows.Scan(&v.Table, &v.Grant, &v.Recovery, &v.Reason); err != nil {
-			invRows.Close()
-			return authority.Digest{}, err
-		}
-		invalidations = append(invalidations, v)
-	}
-	if err = invRows.Err(); err != nil {
-		invRows.Close()
-		return authority.Digest{}, err
-	}
-	invRows.Close()
-	users, err := readEpochs(ctx, q, `SELECT id::text,protected_membership_epoch::text,'' FROM users WHERE tenant_id=$1 ORDER BY id`, tenant)
-	if err != nil {
-		return authority.Digest{}, err
-	}
-	projects, err := readEpochs(ctx, q, `SELECT id::text,protected_membership_epoch::text,matter_id::text FROM projects WHERE tenant_id=$1 ORDER BY id`, tenant)
-	if err != nil {
-		return authority.Digest{}, err
-	}
-	// Defensive stable ordering is retained even if a driver/query implementation changes.
-	sort.Slice(invalidations, func(i, j int) bool {
-		a, b := invalidations[i], invalidations[j]
-		if a.Table != b.Table {
-			return a.Table < b.Table
-		}
-		if a.Grant != b.Grant {
-			return a.Grant < b.Grant
-		}
-		if a.Recovery != b.Recovery {
-			return a.Recovery < b.Recovery
-		}
-		return a.Reason < b.Reason
-	})
-	frame := struct {
-		Domain, Tenant                  string
-		Inspections, Memberships, Reads []governingRow
-		Invalidations                   []governingInvalidation
-		Users, Projects                 []governingEpoch
-	}{"pp10-governing-v1", tenant, inspections, memberships, reads, invalidations, users, projects}
-	b, err := json.Marshal(frame)
-	if err != nil {
-		return authority.Digest{}, err
-	}
-	return authority.Digest(sha256.Sum256(b)), nil
-}
-func readEpochs(ctx context.Context, q interface {
-	Query(context.Context, string, ...any) (pgx.Rows, error)
-}, sql, tenant string) ([]governingEpoch, error) {
-	rows, err := q.Query(ctx, sql, tenant)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []governingEpoch
-	for rows.Next() {
-		var e governingEpoch
-		if err = rows.Scan(&e.ID, &e.Epoch, &e.Matter); err != nil {
-			return nil, err
-		}
-		out = append(out, e)
-	}
-	return out, rows.Err()
 }
