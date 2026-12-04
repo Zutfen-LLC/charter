@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -67,6 +68,7 @@ type pp10ContinuityFixture struct {
 	pool     interface{ Close() }
 	guarded  *pgxpool.Pool
 	listener net.Listener
+	acServer *http.Server
 	counts   func() pp10AuditCounts
 }
 
@@ -100,7 +102,8 @@ func newPP10ContinuityFixture(t *testing.T) *pp10ContinuityFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
-	go func() { _ = srv.Serve(ln) }()
+	acServer := &http.Server{Handler: srv.Handler()}
+	go func() { _ = acServer.Serve(ln) }()
 	vk, err := authority.ParseKey(genesis.VerifyingKey)
 	if err != nil {
 		t.Fatal(err)
@@ -131,7 +134,7 @@ func newPP10ContinuityFixture(t *testing.T) *pp10ContinuityFixture {
 		t.Fatalf("gated composition: %v", err)
 	}
 	f.h = gated
-	ff := &pp10ContinuityFixture{http: f, serving: serving, operator: operator, lineage: lineage, handoff: handoffService, pool: f.records, guarded: guarded, listener: ln}
+	ff := &pp10ContinuityFixture{http: f, serving: serving, operator: operator, lineage: lineage, handoff: handoffService, pool: f.records, guarded: guarded, listener: ln, acServer: acServer}
 	ff.counts = func() pp10AuditCounts {
 		var c pp10AuditCounts
 		q := func(table, predicate string) int {

@@ -41,16 +41,19 @@ func TestPP10ContinuityQualification(t *testing.T) {
 			case "Q-01":
 				r := fx.http.propose(t)
 				g := fx.http.grant(t, r)
+				// The matrix's "+1 allow" is per release: baseline after
+				// setup (request+approve) so only the gated read counts.
+				releaseBefore := fx.counts()
 				body := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 200)
 				after := fx.counts()
 				row.Scenario, row.Path, row.Readiness, row.HTTPStatus = "current source, gate open, live grant", "M", "ready", 200
 				row.ProtectedOutput = strings.Contains(body, "protected fixture body")
-				row.AuditDelta = pp10AuditDelta(after, before)
+				row.AuditDelta = pp10AuditDelta(after, releaseBefore)
 				head, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
 				if err != nil {
 					t.Fatalf("head read: %v", err)
 				}
-				if !row.ProtectedOutput || row.AuditDelta.Allow != 1 || head.AuthorityHead != 1 {
+				if !row.ProtectedOutput || row.AuditDelta.Allow != 1 || head.AuthorityHead != 2 {
 					t.Fatalf("Q-01 expectations failed: row=%+v head=%+v", row, head)
 				}
 				chain, err := fx.serving.Chain(fx.http.ctx, fx.http.e.tenant, 0)
@@ -66,8 +69,14 @@ func TestPP10ContinuityQualification(t *testing.T) {
 				}
 				row.Qualification, row.Note = "PASS", "exact protected membership output; one durable allow; AC chain and markers agree"
 			case "Q-09":
+				// Closing the listener alone leaves established keep-alive
+				// connections alive; acServer.Close() also kills tracked
+				// connections, so unreachability is deterministic.
+				if err := fx.acServer.Close(); err != nil {
+					t.Fatalf("close AC server: %v", err)
+				}
 				if err := fx.listener.Close(); err != nil {
-					t.Fatalf("close AC listener: %v", err)
+					t.Logf("close AC listener: %v", err)
 				}
 				if h, err := NewSyntheticProtectedReadsGated(fx.http.ctx, fx.http.e.auth.Verifier, fx.http.identity, fx.http.service, fx.http.fixture.readback, records.NewAuthorityGate(fx.serving)); h != nil || err == nil {
 					t.Fatal("composition accepted unreachable AC")
