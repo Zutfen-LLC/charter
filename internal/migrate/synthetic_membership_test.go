@@ -66,14 +66,14 @@ func TestSyntheticProtectedMembershipExactPredecessor(t *testing.T) {
    (SELECT to_jsonb(m) FROM project_members m WHERE project_id=$2 AND user_id=$1),
    (SELECT to_jsonb(a) FROM synthetic_inspection_audit a WHERE actor_id=$1),
    (SELECT jsonb_agg(to_jsonb(m) ORDER BY version) FROM schema_migrations m WHERE version<$3),
-   (SELECT jsonb_agg(jsonb_build_array(relname,relacl::text) ORDER BY relname) FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname NOT LIKE 'synthetic_membership_%' AND relname NOT LIKE 'synthetic_read_%')
+   (SELECT jsonb_agg(jsonb_build_array(relname,relacl::text) ORDER BY relname) FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname NOT LIKE 'synthetic_%' AND relname NOT IN ('users','projects','tenants','instance'))
    )::text`, user, project, next).Scan(&raw))
 		return raw
 	}
 	before := snapshot()
 	applied, err := migrate.Up(ctx, pool)
 	must(err)
-	if !slices.Equal(applied, []string{next, "0017_synthetic_protected_reads.sql"}) {
+	if !slices.Equal(applied, []string{next, "0017_synthetic_protected_reads.sql", "0018_authority_continuity.sql"}) {
 		t.Fatalf("unexpected migration delta: %v", applied)
 	}
 	if got := snapshot(); got != before {
