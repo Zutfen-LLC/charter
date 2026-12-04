@@ -254,11 +254,17 @@ func (g *AuthorityGate) evaluate(ctx context.Context, tx pgx.Tx, tenant string) 
 			return ErrGateClosed
 		}
 		// C5 (per release, D-5): the live rows must be the rows that
-		// produced the acknowledged position. An empty fresh chain binds
-		// its rows at genesis (the position-0 digest).
-		want := head.AuthorityHeadDigest
-		if head.AttestationHead {
-			want = head.PostRecoveryDigest
+		// produced the acknowledged position — the governing digest BOUND
+		// in the authority record at the acknowledged position (never the
+		// record's own chain digest); an attestation head compares against
+		// its post-recovery digest.
+		want := head.PostRecoveryDigest
+		if !head.AttestationHead {
+			for i := range chain {
+				if chain[i].Position == head.AuthorityHead {
+					want = chain[i].GoverningDigest
+				}
+			}
 		}
 		got, derr := GoverningDigest(ctx, tx, tenant)
 		if derr != nil || got != want {
@@ -305,7 +311,9 @@ func verifyCompletionLedger(ctx context.Context, tx pgx.Tx, tenant string, chain
 	if uint64(len(want)) != head.CompletionCount {
 		return errors.New("completion count disagrees with the chain")
 	}
-	rows, err := tx.Query(ctx, `SELECT position, record_digest, completion_root FROM synthetic_control_acknowledgments WHERE tenant_id=$1`, tenant)
+	// Only recovery acknowledgments belong to the completion ledger;
+	// lineage-grant acknowledgments prove C7's grant binding instead.
+	rows, err := tx.Query(ctx, `SELECT position, record_digest, completion_root FROM synthetic_control_acknowledgments WHERE tenant_id=$1 AND kind='recovery_attestation'`, tenant)
 	if err != nil {
 		return err
 	}

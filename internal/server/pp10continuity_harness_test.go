@@ -1,0 +1,187 @@
+//go:build pp10continuity
+
+// SPDX-License-Identifier: Apache-2.0
+
+package server
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/Zutfen-LLC/charter/internal/authority"
+	"github.com/Zutfen-LLC/charter/internal/handoff"
+	"github.com/Zutfen-LLC/charter/internal/records"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// guardedWriterPool provisions the distinct guarded recovery writer login
+// in the fixture schema (the migration's group grants apply in-schema).
+func guardedWriterPool(t *testing.T, f *membershipHTTP) *pgxpool.Pool {
+	t.Helper()
+	schema := f.records.Config().ConnConfig.RuntimeParams["search_path"]
+	if schema == "" {
+		t.Fatal("fixture schema unavailable")
+	}
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		t.Fatal(err)
+	}
+	login := "charter_syn_rcv_" + hex.EncodeToString(b[:])
+	password := "guard-" + hex.EncodeToString(b[:])
+	f.exec(t, "CREATE ROLE "+pgx.Identifier{login}.Sanitize()+" LOGIN PASSWORD '"+password+"'")
+	f.exec(t, "GRANT charter_synthetic_recovery TO "+pgx.Identifier{login}.Sanitize())
+	f.exec(t, "GRANT USAGE ON SCHEMA "+pgx.Identifier{schema}.Sanitize()+" TO "+pgx.Identifier{login}.Sanitize())
+	u, err := url.Parse(os.Getenv("CHARTER_TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.User = url.UserPassword(login, password)
+	cfg, err := pgxpool.ParseConfig(u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
+}
+
+type pp10ContinuityFixture struct {
+	http     *membershipHTTP
+	serving  *authority.Client
+	operator *authority.Client
+	lineage  *authority.LineageKey
+	handoff  *handoff.Service
+	pool     interface{ Close() }
+	guarded  *pgxpool.Pool
+	listener net.Listener
+	counts   func() pp10AuditCounts
+}
+
+type pp10AuditCounts struct {
+	Inspection    int `json:"synthetic_inspection_audit"`
+	Membership    int `json:"synthetic_membership_audit"`
+	ReadDecisions int `json:"synthetic_read_decisions"`
+	Recovery      int `json:"synthetic_recovery_audit"`
+	Allow         int `json:"allow"`
+}
+
+func newPP10ContinuityFixture(t *testing.T) *pp10ContinuityFixture {
+	t.Helper()
+	f := newReadsHTTP(t)
+	dir := t.TempDir()
+	op, err := authority.GenerateOperatorKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	genesis, err := authority.Provision(dir, "charter74-continuity", op.Public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := authority.NewServer(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(dir, "ac.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() { _ = srv.Serve(ln) }()
+	vk, err := authority.ParseKey(genesis.VerifyingKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := authority.UnixTransport(sock)
+	operator := authority.NewClient("http://ac/", genesis.DeploymentID, genesis.GenesisDigest, vk, transport).WithOperator(op)
+	lineage, err := authority.GenerateLineageKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	serving := authority.NewClient("http://ac/", genesis.DeploymentID, genesis.GenesisDigest, vk, transport).WithLineage(lineage)
+	// The guarded writer is a distinct authenticated fixture login (D-8):
+	// member of charter_synthetic_recovery only, never of the serving group.
+	guarded := guardedWriterPool(t, f)
+	handoffService, err := handoff.NewService(operator, guarded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := handoffService.Bootstrap(f.ctx, f.e.tenant, lineage.Digest()); err != nil {
+		t.Fatal(err)
+	}
+	gate := records.NewAuthorityGate(serving)
+	if err := gate.Startup(f.ctx); err != nil {
+		t.Fatalf("authority gate startup: %v", err)
+	}
+	gated, err := NewSyntheticProtectedReadsGated(f.ctx, f.e.auth.Verifier, f.identity, f.service, f.fixture.readback, gate)
+	if err != nil {
+		t.Fatalf("gated composition: %v", err)
+	}
+	f.h = gated
+	ff := &pp10ContinuityFixture{http: f, serving: serving, operator: operator, lineage: lineage, handoff: handoffService, pool: f.records, guarded: guarded, listener: ln}
+	ff.counts = func() pp10AuditCounts {
+		var c pp10AuditCounts
+		q := func(table, predicate string) int {
+			var n int
+			if err := f.e.st.DB.QueryRow(f.ctx, "SELECT count(*) FROM "+table+" WHERE tenant_id=$1"+predicate, f.e.tenant).Scan(&n); err != nil {
+				t.Fatalf("audit census: %v", err)
+			}
+			return n
+		}
+		c.Inspection = q("synthetic_inspection_audit", "")
+		c.Membership = q("synthetic_membership_audit", "")
+		c.ReadDecisions = q("synthetic_read_decisions", "")
+		c.Recovery = q("synthetic_recovery_audit", "")
+		c.Allow = q("synthetic_read_decisions", " AND outcome='allow'") + q("synthetic_inspection_audit", " AND outcome='allow'") + q("synthetic_membership_audit", " AND outcome='allow'")
+		return c
+	}
+	checkPP10ExpectedHead(t, serving, f.e.tenant)
+	return ff
+}
+
+func checkPP10ExpectedHead(t *testing.T, serving *authority.Client, tenant string) {
+	t.Helper()
+	want := os.Getenv("PP10_EXPECT_HEAD")
+	if want == "" {
+		return
+	}
+	b, err := hex.DecodeString(want)
+	if err != nil || len(b) != sha256.Size {
+		t.Fatalf("PP10_EXPECT_HEAD must be a 32-byte hex digest")
+	}
+	head, err := serving.Head(context.Background(), tenant)
+	if err != nil {
+		t.Fatalf("pinned AC head unavailable: %v", err)
+	}
+	if string(head.AuthorityHeadDigest[:]) != string(b) {
+		t.Fatalf("PP10_EXPECT_HEAD mismatch: got %s", head.AuthorityHeadDigest.String())
+	}
+}
+
+func writePP10ContinuityResults(t *testing.T, rows []pp10ContinuityRow) {
+	t.Helper()
+	path := os.Getenv("PP10_CONTINUITY_RESULTS")
+	if path == "" {
+		path = "/tmp/pp10continuity-results.json"
+	}
+	b, err := json.MarshalIndent(rows, "", "  ")
+	if err != nil {
+		t.Fatalf("encode results: %v", err)
+	}
+	if err := os.WriteFile(path, append(b, '\n'), 0600); err != nil {
+		t.Fatalf("write results: %v", err)
+	}
+}

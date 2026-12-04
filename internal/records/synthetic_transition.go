@@ -190,11 +190,11 @@ func (s *SyntheticInspection) transition(ctx context.Context, actor store.Princi
 	if _, err := tx.Exec(ctx, `INSERT INTO synthetic_authority_pending
 		(tenant_id,position,kind,sub_kind,grant_table,grant_id,actor_id,project_id,matter_id,scope,governing_digest,db_binding,intent_id)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
-		tenant, position, plan.kind, plan.subKind, plan.grantTable, plan.grantID, plan.actorID,
-		plan.projectID, plan.matterID, plan.scope, gov[:], dbBinding, intentID); err != nil {
+		tenant, position, plan.kind, pendingValue(plan.subKind), plan.grantTable, pendingValue(plan.grantID), pendingValue(plan.actorID),
+		pendingValue(plan.projectID), pendingValue(plan.matterID), pendingValue(plan.scope), gov[:], dbBinding, intentID); err != nil {
 		return ErrSyntheticUnavailable
 	}
-	if tx.Commit(ctx) != nil {
+	if err := tx.Commit(ctx); err != nil {
 		return ErrSyntheticUnavailable
 	}
 
@@ -305,6 +305,15 @@ func (s *SyntheticInspection) acknowledge(ctx context.Context, tenant string, po
 		return ErrSyntheticUnavailable
 	}
 	return nil
+}
+
+// pendingValue maps an empty protocol field to SQL NULL for the nullable
+// pending-row columns.
+func pendingValue(v string) any {
+	if v == "" {
+		return nil
+	}
+	return v
 }
 
 func dbBindingOf(ctx context.Context, tx pgx.Tx) (string, error) {
@@ -436,8 +445,8 @@ func (s *SyntheticInspection) resolveIntent(ctx context.Context, tenant string, 
 	if _, err := tx.Exec(ctx, `INSERT INTO synthetic_authority_pending
 		(tenant_id,position,kind,sub_kind,grant_table,grant_id,actor_id,project_id,matter_id,scope,governing_digest,db_binding,intent_id)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
-		tenant, position, tr.Kind, tr.SubKind, tr.GrantTable, tr.GrantID, tr.ActorID,
-		tr.ProjectID, tr.MatterID, nil, gov[:], dbBinding, ip.IntentID); err != nil {
+		tenant, position, tr.Kind, pendingValue(tr.SubKind), tr.GrantTable, pendingValue(tr.GrantID), pendingValue(tr.ActorID),
+		pendingValue(tr.ProjectID), pendingValue(tr.MatterID), nil, gov[:], dbBinding, ip.IntentID); err != nil {
 		return
 	}
 	if tx.Commit(ctx) != nil {

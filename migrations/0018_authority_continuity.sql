@@ -196,7 +196,7 @@ DO $$ BEGIN
         synthetic_recovery_steps, synthetic_control_acknowledgments, synthetic_recovery_audit,
         synthetic_inspection_requests, synthetic_membership_grants, synthetic_read_grants,
         synthetic_inspection_audit, synthetic_membership_audit, synthetic_read_decisions,
-        users, projects, tenants TO charter_synthetic_recovery;
+        users, projects, tenants, instance TO charter_synthetic_recovery;
     GRANT INSERT, UPDATE (position, acked_position, acked_digest, completion_root) ON synthetic_authority_position TO charter_synthetic_recovery;
     GRANT INSERT, DELETE ON synthetic_authority_pending TO charter_synthetic_recovery;
     GRANT INSERT ON synthetic_grant_invalidations, synthetic_recovery_steps, synthetic_control_acknowledgments,
@@ -205,6 +205,9 @@ DO $$ BEGIN
     GRANT UPDATE (revoked_at) ON synthetic_inspection_requests, synthetic_membership_grants, synthetic_read_grants TO charter_synthetic_recovery;
     GRANT UPDATE (protected_membership_epoch) ON users TO charter_synthetic_recovery;
     GRANT UPDATE (matter_id, protected_membership_epoch) ON projects TO charter_synthetic_recovery;
+    -- The guarded writer takes the same tenant fence as the serving path
+    -- (SELECT ... FOR NO KEY UPDATE requires an UPDATE privilege).
+    GRANT UPDATE (name) ON tenants TO charter_synthetic_recovery;
     GRANT UPDATE (deployment_id) ON instance TO charter_synthetic_recovery;
   END IF;
 END $$;

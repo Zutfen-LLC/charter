@@ -253,7 +253,7 @@ func (s *SyntheticMembership) Approve(ctx context.Context, p store.Principal, id
 	}
 	var out SyntheticMembershipGrant
 	if s.inspection.gate != nil {
-		return SyntheticMembershipGrant{}, s.inspection.transition(ctx, p, authorityPlan{
+		if terr := s.inspection.transition(ctx, p, authorityPlan{
 			kind: "approve", grantTable: "synthetic_membership_grants", actorID: p.UserID,
 			op: func(ctx context.Context, tx pgx.Tx, p store.Principal) error {
 				return s.approveOp(ctx, tx, p, id, presented, &out)
@@ -266,7 +266,10 @@ func (s *SyntheticMembership) Approve(ctx context.Context, p store.Principal, id
 				}
 				return "synthetic_membership_grants", grantID
 			},
-		})
+		}); terr != nil {
+			return SyntheticMembershipGrant{}, terr
+		}
+		return out, nil
 	}
 	err = s.transaction(ctx, p, func(ctx context.Context, tx pgx.Tx, p store.Principal) error {
 		return s.approveOp(ctx, tx, p, id, presented, &out)
