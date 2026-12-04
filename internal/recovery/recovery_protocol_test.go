@@ -364,9 +364,34 @@ func TestRecoverySamePositionWithUnresolvedIntentCompletesByPreparedDisposition(
 	}
 }
 
+func appendProjectedTransition(t *testing.T, ac *authority.Client, tenant, intentID, kind, grantID string) authority.Record {
+	t.Helper()
+	ctx := context.Background()
+	head, err := ac.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transition := authority.TransitionPayload{Kind: kind, GrantTable: "synthetic_read_grants", GrantID: grantID, ActorID: "projection-fixture", IntentID: intentID}
+	_, _, err = ac.Append(ctx, &authority.AppendRequest{Kind: authority.KindIntent, TenantID: tenant, ExpectedSlot: head.SlotHead + 1, ExpectedAuthorityHead: head.AuthorityHead, Payload: mustJSON(t, authority.IntentPayload{IntentID: intentID, Transition: transition})})
+	if err != nil {
+		t.Fatalf("append %s intent: %v", kind, err)
+	}
+	head, err = ac.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, _, err := ac.Append(ctx, &authority.AppendRequest{Kind: authority.Kind(kind), TenantID: tenant, Position: head.AuthorityHead + 1, GoverningDigest: authority.Digest{1}, ExpectedSlot: head.SlotHead + 1, ExpectedAuthorityHead: head.AuthorityHead, Payload: mustJSON(t, transition)})
+	if err != nil {
+		t.Fatalf("append %s transition: %v", kind, err)
+	}
+	return *record
+}
+
 func TestRecoveryNoOpStepsUseDistinctReceiptsAtIdenticalDigest(t *testing.T) {
 	ctx := context.Background()
 	svc, ac, tenant := recoveryProtocolFixture(t)
+	approved := appendProjectedTransition(t, ac, tenant, "projection-approve-intent", "approve", "11111111-1111-4111-8111-111111111111")
+	revoked := appendProjectedTransition(t, ac, tenant, "projection-revoke-intent", "revoke", "11111111-1111-4111-8111-111111111111")
 	head, err := ac.Head(ctx, tenant)
 	if err != nil {
 		t.Fatal(err)
@@ -386,11 +411,11 @@ func TestRecoveryNoOpStepsUseDistinctReceiptsAtIdenticalDigest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first := StepPlan{ID: "omitted-approval", Index: 0, Operation: "no_op", BeforeDigest: before, AfterDigest: before, Affected: raw(map[string]any{"source_record": "approval-1", "expected": "absent"}), Rationale: "plan-bound omission"}
+	first := StepPlan{ID: "omitted-approval", Index: 0, Operation: "no_op", BeforeDigest: before, AfterDigest: before, Affected: raw(NoOpSource{SourcePosition: approved.Position, SourceDigest: approved.Digest, GrantTable: "synthetic_read_grants", GrantID: "11111111-1111-4111-8111-111111111111"}), Rationale: "omitted_approval"}
 	if err = svc.Step(ctx, tenant, id, capture.FenceID, first); err != nil {
 		t.Fatalf("first plan-bound no-op: %v", err)
 	}
-	second := StepPlan{ID: "revoke-omitted-approval", Index: 1, Predecessor: first.ID, Operation: "no_op", BeforeDigest: before, AfterDigest: before, Affected: raw(map[string]any{"source_record": "revoke-1", "target": first.ID}), Rationale: "predecessor projection remains absent"}
+	second := StepPlan{ID: "revoke-omitted-approval", Index: 1, Predecessor: first.ID, Operation: "no_op", BeforeDigest: before, AfterDigest: before, Affected: raw(NoOpSource{SourcePosition: revoked.Position, SourceDigest: revoked.Digest, GrantTable: "synthetic_read_grants", GrantID: "11111111-1111-4111-8111-111111111111"}), Rationale: "revoke_omitted_approval"}
 	if err = svc.Step(ctx, tenant, id, capture.FenceID, second); err != nil {
 		t.Fatalf("second plan-bound no-op: %v", err)
 	}

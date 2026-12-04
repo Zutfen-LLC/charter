@@ -142,6 +142,26 @@ func TestDrainRefusesUnprovenTermination(t *testing.T) {
 	}
 }
 
+func TestDrainAcceptsVerifiedAdmissionBarrierAlternative(t *testing.T) {
+	ctx := context.Background()
+	svc, ac, tenant := recoveryProtocolFixture(t)
+	head, err := ac.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, generation, err := svc.Admission(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof := json.RawMessage(`{"barrier":"old-login-no-login","backends_terminated":true,"prepared_resolved":true}`)
+	if _, err = svc.Drain(ctx, tenant, id, DrainOptions{OldLineageDigest: head.ActiveLineage, AdmissionBarrierVerified: true, Evidence: proof}); err != nil {
+		t.Fatalf("verified admission-barrier drain refused: %v", err)
+	}
+	if _, err = svc.CaptureAndFence(ctx, tenant, id, generation); err != nil {
+		t.Fatalf("persisted admission-barrier proof did not survive capture validation: %v", err)
+	}
+}
+
 // The unit suite uses the owner pool; guarded-login privilege separation is
 // exercised only by the tagged qualification harness.
 var _ *pgxpool.Pool

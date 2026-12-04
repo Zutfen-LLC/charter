@@ -135,10 +135,11 @@ func (s *Service) recoveryAdmission(ctx context.Context, tenant, recoveryID stri
 // operator-identity verification key for this declaration; callers must only
 // set TerminationVerified after verifying the custody-signed external proof.
 type DrainOptions struct {
-	OldLineageDigest    authority.Digest `json:"old_lineage_digest"`
-	EngineTerminated    bool             `json:"engine_terminated"`
-	TerminationVerified bool             `json:"termination_verified"`
-	Evidence            json.RawMessage  `json:"evidence,omitempty"`
+	OldLineageDigest         authority.Digest `json:"old_lineage_digest"`
+	EngineTerminated         bool             `json:"engine_terminated"`
+	TerminationVerified      bool             `json:"termination_verified"`
+	AdmissionBarrierVerified bool             `json:"admission_barrier_verified"`
+	Evidence                 json.RawMessage  `json:"evidence,omitempty"`
 }
 type drainEvidence struct {
 	Lineage           authority.Digest `json:"lineage"`
@@ -168,7 +169,8 @@ func (s *Service) Drain(ctx context.Context, tenant, recoveryID string, opts Dra
 	if err != nil {
 		return deny(err)
 	}
-	if opts.OldLineageDigest != admission.PriorLineage || opts.OldLineageDigest == authority.ZeroDigest || !opts.EngineTerminated || !opts.TerminationVerified || len(opts.Evidence) == 0 || !json.Valid(opts.Evidence) {
+	positiveDrain := (opts.EngineTerminated && opts.TerminationVerified) || opts.AdmissionBarrierVerified
+	if opts.OldLineageDigest != admission.PriorLineage || opts.OldLineageDigest == authority.ZeroDigest || !positiveDrain || len(opts.Evidence) == 0 || !json.Valid(opts.Evidence) {
 		return deny(errors.New("positive drain proof unavailable; recovery remains closed"))
 	}
 	var prepared, idle int
@@ -257,8 +259,12 @@ func (s *Service) CaptureAndFence(ctx context.Context, tenant, recoveryID string
 		return nil, errors.New("recovery fence refused: persisted drain proof digest mismatch")
 	}
 	var proof drainEvidence
-	if json.Unmarshal(proofBytes, &proof) != nil || proof.Generation != generation || proof.Lineage != admission.PriorLineage || proof.Prepared != 0 || proof.IdleInTransaction != 0 ||
-		proof.Declaration.OldLineageDigest != admission.PriorLineage || !proof.Declaration.EngineTerminated || !proof.Declaration.TerminationVerified || len(proof.Declaration.Evidence) == 0 || !json.Valid(proof.Declaration.Evidence) {
+	if json.Unmarshal(proofBytes, &proof) != nil {
+		return nil, errors.New("recovery fence refused: persisted drain proof is malformed")
+	}
+	positiveDrain := (proof.Declaration.EngineTerminated && proof.Declaration.TerminationVerified) || proof.Declaration.AdmissionBarrierVerified
+	if proof.Generation != generation || proof.Lineage != admission.PriorLineage || proof.Prepared != 0 || proof.IdleInTransaction != 0 ||
+		proof.Declaration.OldLineageDigest != admission.PriorLineage || !positiveDrain || len(proof.Declaration.Evidence) == 0 || !json.Valid(proof.Declaration.Evidence) {
 		return nil, errors.New("recovery fence refused: persisted drain proof does not bind the admitted lineage")
 	}
 	var liveSysID string
@@ -345,6 +351,107 @@ type StepPlan struct {
 	Apply                     func(context.Context, pgx.Tx) error
 }
 
+const (
+	StepBoundaryPrepareAck     = "prepare_ack"
+	StepBoundaryPGPrecommit    = "pg_precommit"
+	StepBoundaryPGCommitAck    = "pg_commit_ack"
+	StepBoundaryProgressAppend = "progress_append"
+	StepBoundaryProgressAck    = "progress_ack"
+)
+
+// StepFault is a test-only crash seam at durable Step boundaries. In
+// production it remains nil; a true result simulates loss of the caller ACK.
+var StepFault func(boundary string) bool
+
+func stepFault(boundary string) bool { return StepFault != nil && StepFault(boundary) }
+
+type NoOpSource struct {
+	SourcePosition uint64           `json:"source_position"`
+	SourceDigest   authority.Digest `json:"source_digest"`
+	GrantTable     string           `json:"grant_table"`
+	GrantID        string           `json:"grant_id"`
+}
+
+func projectedGrantTable(table string) bool {
+	return table == "synthetic_membership_grants" || table == "synthetic_read_grants"
+}
+
+func verifyProjectedNoOp(ctx context.Context, tx pgx.Tx, chain []authority.Record, recoveryID, fenceID string, step StepPlan) error {
+	if step.Operation != "no_op" {
+		return nil
+	}
+	if step.BeforeDigest != step.AfterDigest || step.Apply != nil || len(step.Affected) == 0 || !json.Valid(step.Affected) {
+		return errors.New("recovery: projected no-op requires an explicit immutable absence proof")
+	}
+	var proof NoOpSource
+	if json.Unmarshal(step.Affected, &proof) != nil || proof.SourcePosition == 0 || proof.SourceDigest == authority.ZeroDigest || !projectedGrantTable(proof.GrantTable) || proof.GrantID == "" {
+		return errors.New("recovery: projected no-op source identity is malformed")
+	}
+	var fence *authority.RecoveryFencePayload
+	var source *authority.Record
+	for i := range chain {
+		r := chain[i]
+		if r.Kind == authority.KindRecoveryFence {
+			var p authority.RecoveryFencePayload
+			if json.Unmarshal(r.Payload, &p) == nil && p.RecoveryID == recoveryID && p.FenceID == fenceID {
+				x := p
+				fence = &x
+			}
+		}
+		if r.Position == proof.SourcePosition && r.Digest == proof.SourceDigest {
+			x := r
+			source = &x
+		}
+	}
+	if fence == nil || proof.SourcePosition < fence.GapFrom || proof.SourcePosition > fence.GapTo || source == nil {
+		return errors.New("recovery: projected no-op source is outside the authenticated gap")
+	}
+	var transition authority.TransitionPayload
+	if json.Unmarshal(source.Payload, &transition) != nil || transition.GrantTable != proof.GrantTable || transition.GrantID != proof.GrantID {
+		return errors.New("recovery: projected no-op does not identify its source transition")
+	}
+	switch {
+	case source.Kind == authority.KindApprove && transition.Kind == "approve" && step.Rationale == "omitted_approval" && step.Predecessor == "":
+	case source.Kind == authority.KindRevoke && transition.Kind == "revoke" && step.Rationale == "revoke_omitted_approval" && step.Predecessor != "":
+		var predecessorPrepare *authority.ReplayPreparePayload
+		var predecessorProgress *authority.ReplayProgressPayload
+		for _, r := range chain {
+			if r.Kind == authority.KindReplayPrepare {
+				var p authority.ReplayPreparePayload
+				if json.Unmarshal(r.Payload, &p) == nil && p.RecoveryID == recoveryID && p.StepID == step.Predecessor {
+					x := p
+					predecessorPrepare = &x
+				}
+			}
+			if r.Kind == authority.KindReplayProgress {
+				var p authority.ReplayProgressPayload
+				if json.Unmarshal(r.Payload, &p) == nil && p.RecoveryID == recoveryID && p.StepID == step.Predecessor {
+					x := p
+					predecessorProgress = &x
+				}
+			}
+		}
+		if predecessorPrepare == nil || predecessorProgress == nil || predecessorPrepare.Operation != "no_op" || predecessorPrepare.Rationale != "omitted_approval" || predecessorPrepare.AfterDigest != step.BeforeDigest || predecessorProgress.AfterDigest != step.BeforeDigest {
+			return errors.New("recovery: revoke no-op lacks completed omitted-approval predecessor")
+		}
+		var prior NoOpSource
+		if json.Unmarshal(predecessorPrepare.Affected, &prior) != nil || prior.GrantTable != proof.GrantTable || prior.GrantID != proof.GrantID {
+			return errors.New("recovery: revoke no-op target differs from omitted approval")
+		}
+	default:
+		return errors.New("recovery: no-op is not an approved absent-approval projection")
+	}
+	var exists bool
+	query := "SELECT EXISTS(SELECT 1 FROM " + proof.GrantTable + " WHERE id=$1)"
+	if err := tx.QueryRow(ctx, query, proof.GrantID).Scan(&exists); err != nil {
+		return err
+	}
+	if exists {
+		return errors.New("recovery: projected no-op target is present in the authenticated image")
+	}
+	return nil
+}
+
 func (s *Service) Step(ctx context.Context, tenant, recoveryID, fenceID string, step StepPlan) error {
 	if step.ID == "" || step.Operation == "" {
 		return errors.New("step identity and operation required")
@@ -411,12 +518,18 @@ func (s *Service) Step(ctx context.Context, tenant, recoveryID, fenceID string, 
 	if err = tx.QueryRow(ctx, `SELECT true FROM tenants WHERE id=$1 FOR NO KEY UPDATE`, tenant).Scan(&locked); err != nil {
 		return err
 	}
+	if err = verifyProjectedNoOp(ctx, tx, chain, recoveryID, fenceID, step); err != nil {
+		return err
+	}
 	if prep == nil {
 		p, _, e := s.append(ctx, tenant, authority.KindReplayPrepare, 0, authority.Digest{}, prepPayload, bind)
 		if e != nil {
 			return e
 		}
 		prep = p
+		if stepFault(StepBoundaryPrepareAck) {
+			return errors.New("recovery: replay prepare ACK fault injected")
+		}
 	} else {
 		var old authority.ReplayPreparePayload
 		if json.Unmarshal(prep.Payload, &old) != nil || !equalJSON(old, prepPayload) {
@@ -467,11 +580,17 @@ func (s *Service) Step(ctx context.Context, tenant, recoveryID, fenceID string, 
 		if err != nil {
 			return err
 		}
+		if stepFault(StepBoundaryPGPrecommit) {
+			return errors.New("recovery: PostgreSQL precommit fault injected")
+		}
 	} else {
 		return err
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return err
+	}
+	if stepFault(StepBoundaryPGCommitAck) {
+		return errors.New("recovery: PostgreSQL commit ACK fault injected")
 	}
 	// Fresh transaction readback is required before progress.
 	var gotPrepare, gotAfter []byte
@@ -480,6 +599,9 @@ func (s *Service) Step(ctx context.Context, tenant, recoveryID, fenceID string, 
 	}
 	if !equalBytes(gotPrepare, prepDigest[:]) || !equalBytes(gotAfter, step.AfterDigest[:]) {
 		return errors.New("fresh receipt readback mismatch")
+	}
+	if stepFault(StepBoundaryProgressAppend) {
+		return errors.New("recovery: replay progress append fault injected")
 	}
 	pd := authority.ReplayProgressPayload{RecoveryID: recoveryID, Generation: bind.Generation, FenceID: fenceID, StepID: step.ID, PrepareDigest: prepDigest, ReceiptDigest: digest(append(append([]byte(nil), gotPrepare...), gotAfter...)), AfterDigest: step.AfterDigest, IntentID: step.IntentID, Disposition: step.Disposition}
 	if progress != nil {
@@ -491,6 +613,9 @@ func (s *Service) Step(ctx context.Context, tenant, recoveryID, fenceID string, 
 	_, _, err = s.append(ctx, tenant, authority.KindReplayProgress, 0, authority.Digest{}, pd, bind)
 	if err != nil {
 		return err
+	}
+	if stepFault(StepBoundaryProgressAck) {
+		return errors.New("recovery: replay progress ACK fault injected")
 	}
 	return s.audit(ctx, tenant, "replay", "allow", []byte(step.ID))
 }
@@ -642,6 +767,9 @@ func (s *Service) Complete(ctx context.Context, tenant, recoveryID string, gener
 	if err != nil {
 		return err
 	}
+	if err = s.AC.VerifyChain(chain, h); err != nil {
+		return err
+	}
 	var att *authority.Record
 	for i := range chain {
 		if chain[i].Kind == authority.KindRecoveryAttestation {
@@ -655,6 +783,15 @@ func (s *Service) Complete(ctx context.Context, tenant, recoveryID string, gener
 	}
 	if att == nil {
 		return errors.New("recovery attestation not found")
+	}
+	for i := range chain {
+		if chain[i].Kind != authority.KindRecoveryComplete {
+			continue
+		}
+		var completed authority.RecoveryCompletePayload
+		if json.Unmarshal(chain[i].Payload, &completed) == nil && completed.RecoveryID == recoveryID {
+			return s.completedRecoveryReadback(ctx, tenant, recoveryID, generation, att, &chain[i], h, chain)
+		}
 	}
 	completionID, err := randomID()
 	if err != nil {
@@ -711,18 +848,20 @@ func (s *Service) Complete(ctx context.Context, tenant, recoveryID string, gener
 		return errors.New("authority position does not match pre-attestation image")
 	}
 	attDigest := att.Digest
-	tuple := authority.CompletionTuple{RecoveryID: recoveryID, AttestationPosition: att.Position, AttestationDigest: attDigest, CompletionID: completionID}
-	payloadBytes, _ := json.Marshal(tuple)
-	receiptDigest := digest(payloadBytes)
+	fenceID, imageGeneration, err := s.completionImageBinding(ctx, tx, tenant, recoveryID, generation, att)
+	if err != nil {
+		return err
+	}
+	tuple := authority.CompletionTuple{RecoveryID: recoveryID, FenceID: fenceID, ImageGeneration: imageGeneration, AttestationPosition: att.Position, AttestationDigest: attDigest, CompletionID: completionID}
+	receiptDigest := authority.CompletionReceiptDigest(tuple)
 	var auditID int64
 	if err = tx.QueryRow(ctx, `INSERT INTO synthetic_recovery_audit(tenant_id,action,outcome,detail_digest) VALUES($1,'completion','allow',$2) RETURNING id`, tenant, receiptDigest[:]).Scan(&auditID); err != nil {
 		return err
 	}
-	tuple.FenceID = ""
 	tuple.ReceiptDigest = receiptDigest
 	tuple.AuditID = fmt.Sprint(auditID)
 	newRoot := authority.FoldRoot(prior, tuple)
-	cp := authority.RecoveryCompletePayload{RecoveryID: recoveryID, Generation: generation, AttestationPosition: att.Position, AttestationDigest: attDigest, CompletionID: completionID, ReceiptDigest: receiptDigest, AuditID: fmt.Sprint(auditID), PriorRoot: prior, NewRoot: newRoot}
+	cp := authority.RecoveryCompletePayload{RecoveryID: recoveryID, Generation: generation, FenceID: fenceID, ImageGeneration: imageGeneration, AttestationPosition: att.Position, AttestationDigest: attDigest, CompletionID: completionID, ReceiptDigest: receiptDigest, AuditID: fmt.Sprint(auditID), PriorRoot: prior, NewRoot: newRoot}
 	cpJSON, _ := json.Marshal(cp)
 	_, err = tx.Exec(ctx, `UPDATE synthetic_authority_position SET position=$2,acked_position=$2,acked_digest=$3,completion_root=$4 WHERE tenant_id=$1`, tenant, att.Position, attDigest[:], newRoot[:])
 	if err != nil {
