@@ -184,8 +184,11 @@ func replayStepPlan(t *testing.T, fx *pp10ContinuityFixture, rid, id, grantID st
 		t.Fatal(err)
 	}
 	invalidation := recovery.Invalidation{GrantTable: "synthetic_membership_grants", GrantID: grantID, Reason: "uncertain"}
+	// The canonical digest includes every metadata column, including created_at.
+	// Preview and committed application must use the same exact prepared value.
+	createdAt := time.Now().UTC().Truncate(time.Microsecond)
 	apply := func(ctx context.Context, tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `INSERT INTO synthetic_grant_invalidations(tenant_id,grant_table,grant_id,recovery_id,reason) VALUES($1,$2,$3,$4,'uncertain') ON CONFLICT DO NOTHING`, fx.http.e.tenant, invalidation.GrantTable, invalidation.GrantID, rid)
+		_, err := tx.Exec(ctx, `INSERT INTO synthetic_grant_invalidations(tenant_id,grant_table,grant_id,recovery_id,reason,created_at) VALUES($1,$2,$3,$4,'uncertain',$5) ON CONFLICT DO NOTHING`, fx.http.e.tenant, invalidation.GrantTable, invalidation.GrantID, rid, createdAt)
 		return err
 	}
 	tx, err := fx.http.e.st.DB.Begin(fx.http.ctx)
@@ -228,14 +231,22 @@ func replayBarrierStart(t *testing.T, r *drillRig, fx *pp10ContinuityFixture, sv
 	return rid, generation, cap, receipt
 }
 
-func replayRowNote(t *testing.T, r *drillRig, row, sha string, details any) string {
+func replayRowNote(t *testing.T, r *drillRig, row string, details any) string {
 	t.Helper()
+	if r == nil {
+		b, err := json.Marshal(map[string]any{"row": row, "producer_sha": os.Getenv("PP10_PRODUCER_SHA"), "backend": "native PostgreSQL/in-process AC; not topology qualification", "details": details})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("PP10_REPLAY_NATIVE %s", b)
+		return row + " native replay assertions passed"
+	}
 	parent := filepath.Dir(r.results)
 	if err := os.MkdirAll(parent, 0o700); err != nil {
 		t.Fatalf("create result directory: %v", err)
 	}
 	producer := os.Getenv("PP10_PRODUCER_SHA")
-	receipt := map[string]any{"row": row, "producer_sha": producer, "source_sha": sha, "details": details}
+	receipt := map[string]any{"row": row, "producer_sha": producer, "details": details}
 	b, err := json.MarshalIndent(receipt, "", "  ")
 	if err != nil {
 		t.Fatal(err)
@@ -469,7 +480,33 @@ func replayDrillQ25(t *testing.T, r *drillRig) string {
 		}
 	}
 	sameShape := replaySamePositionIntent(t, r, fx, surfaces, "q25")
-	return replayRowNote(t, r, "Q-25", "current", map[string]any{"position_shape": "behind_head_and_same_position_intent", "gap_records": len(cap.Gap), "closed_surfaces": len(surfaces), "allow_counts_before": before, "image_position": cap.ImagePosition, "recovery_id": rid, "generation": generation, "barrier": barrierReceipt, "same_position": sameShape})
+	return replayRowNote(t, r, "Q-25", map[string]any{"position_shape": "behind_head_and_same_position_intent", "gap_records": len(cap.Gap), "closed_surfaces": len(surfaces), "allow_counts_before": before, "image_position": cap.ImagePosition, "recovery_id": rid, "generation": generation, "barrier": barrierReceipt, "same_position": sameShape})
+}
+
+// This native entry point exercises shared row assertions but cannot qualify
+// the independent rollback topology or AC storage/crash boundaries.
+func TestPP10ReplayBoundariesLocal(t *testing.T) { replayDrillQ31(t, nil) }
+
+// This regression exercises the production automatic narrowing planner, not
+// the fixture's externally prepared StepPlan implementation.
+func TestPP10RecoveryInvalidateLocal(t *testing.T) {
+	fx := newPP10ContinuityFixture(t)
+	surfaces := pp10AllSurfaces(t, fx)
+	target := pp10SurfaceByID(t, surfaces, "M")
+	svc := replayRecovery(t, fx)
+	rid, generation, cap, _ := replayBarrierStart(t, nil, fx, svc, surfaces)
+	if err := svc.Invalidate(fx.http.ctx, fx.http.e.tenant, rid, cap.FenceID, []recovery.Invalidation{{GrantTable: "synthetic_membership_grants", GrantID: target.Grant, Reason: "uncertain"}}); err != nil {
+		t.Fatalf("automatic invalidation must apply its exact authenticated preview: %v", err)
+	}
+	var gotRecovery, reason string
+	if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT recovery_id,reason FROM synthetic_grant_invalidations WHERE tenant_id=$1 AND grant_table='synthetic_membership_grants' AND grant_id=$2`, fx.http.e.tenant, target.Grant).Scan(&gotRecovery, &reason); err != nil || gotRecovery != rid || reason != "uncertain" {
+		t.Fatalf("automatic invalidation durable identity differs: %v", err)
+	}
+	head, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil || !head.RecoveryActive || head.ControlSlot.ID != rid || head.ControlSlot.Generation != generation {
+		t.Fatal("automatic invalidation released or changed recovery ownership")
+	}
+	replayClosedSurfaces(t, fx, surfaces)
 }
 
 func replayDrillQ31(t *testing.T, r *drillRig) string {
@@ -479,7 +516,7 @@ func replayDrillQ31(t *testing.T, r *drillRig) string {
 	defer func() { recovery.StepFault = previousFault }()
 	for n, boundary := range boundaries {
 		t.Run(boundary, func(t *testing.T) {
-			fx := newPP10DrillFixture(t, r, r.lineage)
+			fx := pp10SupplementFixture(t, r)
 			surfaces := pp10AllSurfaces(t, fx)
 			svc := replayRecovery(t, fx)
 			rid, generation, err := svc.Admission(fx.http.ctx, fx.http.e.tenant)
@@ -497,9 +534,16 @@ func replayDrillQ31(t *testing.T, r *drillRig) string {
 				t.Fatal(err)
 			}
 			step := replayStepPlan(t, fx, rid, fmt.Sprintf("q31-step-%02d", n), grantID, uint64(n))
-			recovery.StepFault = func(at string) bool { return at == boundary }
-			if err := svc.Step(fx.http.ctx, fx.http.e.tenant, rid, cap.FenceID, step); err == nil {
-				t.Fatalf("expected injected boundary %s", boundary)
+			injected := 0
+			recovery.StepFault = func(at string) bool {
+				if at == boundary {
+					injected++
+					return true
+				}
+				return false
+			}
+			if err := svc.Step(fx.http.ctx, fx.http.e.tenant, rid, cap.FenceID, step); err == nil || injected != 1 {
+				t.Fatalf("expected exact injected boundary %s once, observed %d: %v", boundary, injected, err)
 			}
 			wantReceipt := boundary == recovery.StepBoundaryPGCommitAck || boundary == recovery.StepBoundaryProgressAppend || boundary == recovery.StepBoundaryProgressAck
 			wantProgress := boundary == recovery.StepBoundaryProgressAck
@@ -522,7 +566,10 @@ func replayDrillQ31(t *testing.T, r *drillRig) string {
 			observations = append(observations, map[string]any{"boundary": boundary, "recovery_id": rid, "generation": generation, "step_id": step.ID, "prepare_digest": hex.EncodeToString(mustPrepareDigest(t, fx, rid, step.ID)), "receipt": true, "progress": true, "surfaces": len(surfaces), "barrier": barrierReceipt, "same_position_and_between_steps": sameShape})
 		})
 	}
-	return replayRowNote(t, r, "Q-31", "current", map[string]any{"boundaries": observations, "same_position_intent_and_between_steps": "covered by row continuation after controller marker support"})
+	if len(observations) != len(boundaries) {
+		t.Fatalf("replay boundary population incomplete: observed=%d wanted=%d", len(observations), len(boundaries))
+	}
+	return replayRowNote(t, r, "Q-31", map[string]any{"boundaries": observations, "same_position_intent_and_between_steps_cases": len(observations)})
 }
 
 func mustPrepareDigest(t *testing.T, fx *pp10ContinuityFixture, rid, stepID string) []byte {
@@ -639,5 +686,5 @@ func replayDrillQ32(t *testing.T, r *drillRig) string {
 	}
 	_ = barrierReceipt // Retained in row details while this recovery remains closed.
 	replayClosedSurfaces(t, fx, surfaces)
-	return replayRowNote(t, r, "Q-32", "current", map[string]any{"source_approval_position": approved.Position, "source_revoke_position": revoked.Position, "steps": []string{first.ID, second.ID}, "identical_digest_receipts": n, "unrelated_absence": "refused", "surfaces": len(surfaces)})
+	return replayRowNote(t, r, "Q-32", map[string]any{"source_approval_position": approved.Position, "source_revoke_position": revoked.Position, "steps": []string{first.ID, second.ID}, "identical_digest_receipts": n, "unrelated_absence": "refused", "surfaces": len(surfaces)})
 }
