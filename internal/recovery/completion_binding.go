@@ -46,6 +46,9 @@ func (s *Service) completionImageBinding(ctx context.Context, tx pgx.Tx, tenant,
 // acknowledgment. A genuinely later active owner cannot be bypassed by an old
 // completion, and an advanced ordinary head must prove its current image.
 func (s *Service) completedRecoveryReadback(ctx context.Context, tenant, id string, generation uint64, att, completion *authority.Record, head authority.HeadInfo, chain []authority.Record) error {
+	if err := s.AC.VerifyChain(chain, head); err != nil {
+		return err
+	}
 	if head.ControlSlot.Kind != "" || head.RecoveryActive {
 		return errors.New("historical completion cannot bypass an active control owner")
 	}

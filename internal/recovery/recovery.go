@@ -816,7 +816,7 @@ func (s *Service) Complete(ctx context.Context, tenant, recoveryID string, gener
 	// while the AC recovery_complete append was lost. The retry must
 	// recognize the committed receipt and resume at the append rather than
 	// reject the position.
-	alreadyCommitted := pos == att.Position && acked >= att.Position && pos != 0
+	alreadyCommitted := pos == att.Position && acked == att.Position && pos != 0
 	if alreadyCommitted {
 		if err = tx.Rollback(ctx); err != nil {
 			return err
@@ -833,7 +833,11 @@ func (s *Service) Complete(ctx context.Context, tenant, recoveryID string, gener
 			if chainNow[i].Kind == authority.KindRecoveryComplete {
 				var p authority.RecoveryCompletePayload
 				if json.Unmarshal(chainNow[i].Payload, &p) == nil && p.RecoveryID == recoveryID {
-					return nil // already complete: idempotent no-op
+					freshHead, err := s.AC.Head(ctx, tenant)
+					if err != nil {
+						return err
+					}
+					return s.completedRecoveryReadback(ctx, tenant, recoveryID, generation, att, &chainNow[i], freshHead, chainNow)
 				}
 			}
 		}
@@ -842,10 +846,14 @@ func (s *Service) Complete(ctx context.Context, tenant, recoveryID string, gener
 		}
 		// The receipt is committed without the AC completion record: only
 		// the append is missing — resume from the durable receipt.
-		return s.resumeCompletionAppend(ctx, tenant, recoveryID, generation, att, chainNow)
+		return s.resumeCompletionAppend(ctx, tenant, recoveryID, generation, att)
 	}
 	if att.Position == 0 || pos != att.Position-1 || acked >= att.Position {
 		return errors.New("authority position does not match pre-attestation image")
+	}
+	governing, err := records.GoverningDigest(ctx, tx, tenant)
+	if err != nil || governing != att.GoverningDigest {
+		return errors.New("completion governing image does not match attestation")
 	}
 	attDigest := att.Digest
 	fenceID, imageGeneration, err := s.completionImageBinding(ctx, tx, tenant, recoveryID, generation, att)
@@ -883,6 +891,13 @@ func (s *Service) Complete(ctx context.Context, tenant, recoveryID string, gener
 	if readPos != att.Position || !equalBytes(readDigest, attDigest[:]) || !equalBytes(readReceipt, receiptDigest[:]) || readAudit != auditID || !equalBytes(readRoot, newRoot[:]) {
 		return errors.New("completion receipt readback mismatch")
 	}
+	fresh, err := s.readS6Completion(ctx, tenant, recoveryID, generation, att)
+	if err != nil {
+		return err
+	}
+	if fresh != cp {
+		return errors.New("fresh S6 committed tuple differs from the proposed completion")
+	}
 	// Test-only crash seam (inert in production): the S6 receipt is
 	// committed but the AC recovery_complete append is lost (Q-21c).
 	if CompleteFault != nil && CompleteFault() {
@@ -900,25 +915,12 @@ var CompleteFault func() bool
 // the durable S6 receipt (Q-21c idempotent resume): the serialized payload
 // is read back, verified against the receipt digest, and appended — never
 // re-derived.
-func (s *Service) resumeCompletionAppend(ctx context.Context, tenant, recoveryID string, generation uint64, att *authority.Record, chain []authority.Record) error {
-	var payloadJSON []byte
-	if err := s.PG.QueryRow(ctx, `SELECT completion_payload FROM synthetic_control_acknowledgments WHERE tenant_id=$1 AND position=$2 AND kind='recovery_attestation'`, tenant, att.Position).Scan(&payloadJSON); err != nil {
-		return err
-	}
-	var cp authority.RecoveryCompletePayload
-	if err := json.Unmarshal(payloadJSON, &cp); err != nil {
-		return err
-	}
-	if cp.RecoveryID != recoveryID || cp.AttestationPosition != att.Position || cp.AttestationDigest != att.Digest {
-		return errors.New("recovery: durable completion payload does not bind the attestation")
-	}
-	bind := binding(recoveryID, generation)
-	h, err := s.AC.Head(ctx, tenant)
+func (s *Service) resumeCompletionAppend(ctx context.Context, tenant, recoveryID string, generation uint64, att *authority.Record) error {
+	cp, err := s.readS6Completion(ctx, tenant, recoveryID, generation, att)
 	if err != nil {
 		return err
 	}
-	bind.Generation = h.ControlSlot.Generation
-	_, _, err = s.append(ctx, tenant, authority.KindRecoveryComplete, 0, authority.Digest{}, cp, bind)
+	_, _, err = s.append(ctx, tenant, authority.KindRecoveryComplete, 0, authority.Digest{}, cp, binding(recoveryID, generation))
 	return err
 }
 
