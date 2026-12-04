@@ -249,7 +249,8 @@ exposing three operations over a socket with peer-credential authentication of
 the serving process: `Append(record)`, `Head(tenant)` — returning the
 authority head (position, digest), chain slot head, unresolved-intent set
 (C6), active lineage binding (C7, §7.7), recovery-admission/fence state and
-owner/generation (C8, §9.4), and cumulative completion root/history (C8) — and
+owner/generation (C8, §9.4), shared control-operation slot (kind/id/generation),
+and cumulative completion root/history (C8) — and
 `Record(tenant, position)`.
 A gated `Head` read is challenge–response authenticated with the caller's
 lineage key (§7.7): the AC rejects a read whose proof does not verify or
@@ -271,9 +272,19 @@ linearization point, not request arrival. Delayed pre-admission requests and
 retries cannot append, forward, resolve or cancel against stale state. A
 read-only exact-record lookup can return history but never authorize mutation,
 acknowledgment or reopening. Admission, baseline/gap capture and intent
-resolution share this AC ordering. Under active recovery only the same guarded
-recovery id/generation may append prepared operations; no ordinary or
-competing recovery append is accepted. The AC fsyncs and reads back before
+resolution share this AC ordering. A single persistent per-tenant control-operation slot is shared by handoff
+and recovery: `(kind, id, generation, predecessor_lineage)`, or empty.
+A `lineage_fence` or `recovery_admission` may acquire it only by an empty-slot
+CAS against the exact head/slot; an active operation of either kind rejects
+both kinds of competing admission. Refreshing an expected head does not change
+owner/generation. Every subsequent guarded record must prove that same owner
+and permitted stage. Under recovery only its owner may append prepared work;
+ordinary authority appends are rejected under either active kind. Only a
+matching terminal `lineage_grant` (handoff) or `recovery_complete` (recovery)
+clears the slot, atomically with that terminal append. There is no timeout,
+implicit takeover or cancellation path: an interrupted operation resumes the
+same id/generation or remains closed. Historical lookup cannot reacquire a
+cleared slot or authorize a second terminal record. The AC fsyncs and reads back before
 acknowledgment, never rewinds/overwrites, and exposes no restore/delete.
 It does **not** evaluate governance (who may revoke or whether prior state
 permitted the transition); that remains a PP09 semantic-transition-authority
@@ -295,8 +306,8 @@ the next chain **sequence slot** (strict slot-head `+ 1`, linked by
 | --- | --- | --- | --- |
 | `intent` | `intent_id`; the full transition payload (kind, `grant_table`, `grant_id`/`actor_id`/`project_id`, actor, scope, requested_by); `deployment_id`, `tenant_id`, `prev_digest`, `digest`, `signature` | Phase 0 (§7.1), under the tenant fence, **before any PostgreSQL commit** | A later authority record binds its `intent_id` (completion, Phase 2), or a later `cancel` names it, or recovery `replay_progress` atomically binds its prepared terminal disposition |
 | `cancel` | `intent_id`; `reason ∈ governance_refused, subject_absent, already_effect, not_carried_forward, superseded`; actor; the chain links and signature as above | The cancellation paths of §7.1.1 | — (a `cancel` *is* the resolution) |
-| `lineage_fence` | unique handoff id/generation; prior lineage identity; expected chain slot/head; reason; actor; chain links/signature | guarded handoff admission (§7.7), atomically excluding competing handoffs/stale workers before positive drain | matching `lineage_grant` after verified drain |
-| `recovery_admission` | unique `recovery_id`, admission generation, prior chain head/slot, fenced lineage, actor; exclusive per-tenant recovery mode | first recovery mutation, after authentication; atomically fences existing lineage and blocks ordinary authority append and all competing recovery | only matching `recovery_complete`; never timeout |
+| `lineage_fence` | unique handoff id/generation; prior lineage identity; expected chain slot/head; reason; actor; chain links/signature | guarded handoff admission (§7.7), acquiring the shared empty control slot, excluding both handoffs and recoveries before positive drain | matching terminal `lineage_grant` after verified drain; clears shared slot atomically |
+| `recovery_admission` | unique `recovery_id`, admission generation, prior chain head/slot, fenced lineage, actor; exclusive per-tenant recovery mode | first recovery mutation, after authentication; acquires the same empty control slot used by handoff, atomically fences existing lineage and blocks ordinary writes plus competing recovery/handoff | only matching `recovery_complete` clears shared slot atomically; never timeout |
 | `recovery_fence` | `recovery_id`/generation, `fence_id`; operator; verified image claim; baseline digest, gap, unresolved intent set, exact plan | only after admission and verified drain; R1–R4 snapshot under PG writer exclusion (§9.4) | `recovery_complete` after attestation S6 commit and fresh readback |
 | `replay_prepare` | `recovery_id`/`fence_id`; immutable step id/index and predecessor; source record/intent; operation class; exact before/after digests and canonical affected values; marker/receipt states; omit/narrowing rationale | durably appended before the corresponding PostgreSQL mutation; only one open step | matching PG `recovery_step` receipt and a `replay_progress`, or explicit refusal; never digest equality alone |
 | `replay_progress` | prepare id/digest; step identity; PG receipt digest; after-state; durable cursor | after atomic PG mutation+receipt+cursor commit and fresh transactional readback; atomically resolves a named intent with the prepared disposition in this same append | next step/final attestation only after receipt and unique intent disposition match |
@@ -390,8 +401,11 @@ stores.
    acceptance is on the chain, outside T1.
 5. **Resolution (§7.1.1).** On restart or on the next refused release, the
    instance resolves the intent against the current image — under the exact
-   before/after state rules of §7.1.1, and suspended entirely while a
-   recovery fence is unresolved (§9.3). A revocation
+   before/after state rules of §7.1.1, only if no recovery admission or handoff
+   owns the tenant control slot. From the instant recovery admission wins,
+   even before a recovery fence exists, every ordinary serving-instance
+   resolution is suspended; only that guarded recovery id/generation may
+   resolve through prepared PG receipt/progress (§9.4). A revocation
    whose grant is present and unrevoked **and whose live rows equal the
    recorded before-state** is re-driven through Phase 1–3 —
    the image is current, so this is ordinary protocol operation, not
@@ -677,8 +691,9 @@ order, and no step serves:
 
 1. **Fence/admit.** The guarded handoff appends a conditional `lineage_fence`
    carrying unique handoff id/generation and expected AC slot/head, atomically
-   excluding competing handoffs and stale workers while naming the current
-   lineage. From that append, C7 fails for the fenced lineage on its next gated
+   acquiring the shared control-operation slot only if empty; active recovery
+   or handoff rejects it. It excludes both competing kinds and stale workers
+   while naming the current lineage. From that append, C7 fails for the fenced lineage on its next gated
    read and the AC rejects its challenges: no new protected release can pass
    a gate on any copy.
 2. **Drain.** The 5 s gate context is not a drain bound or proof. Positive
@@ -691,7 +706,11 @@ order, and no step serves:
    basis into the grant; the unresolved evidence standard is D-15 (§9.4).
 3. **Grant.** The `lineage_grant` record is appended through the guarded
    operator channel only after verified drain, naming the new lineage and
-   evidence. A recovery grant also requires the active `recovery_admission`
+   evidence. This exact terminal handoff record clears its shared control
+   slot atomically; it cannot clear recovery ownership. Any Phase 3 retry
+   afterward requires this exact grant, the still-granted target image and
+   no newer control owner, not a renewed handoff append. A recovery grant
+   instead requires the active `recovery_admission`
    and cannot reopen before `recovery_complete` (§9.4).
 4. **Acknowledgment.** The grant takes a position and is acknowledged by
    Phase 3 on the new lineage's PostgreSQL, exactly as §7.1 specifies for
@@ -936,8 +955,10 @@ unpositioned AC append through the guarded channel, with a unique
 `recovery_id`, monotonically allocated admission generation, expected chain
 slot/head, prior lineage identity and authenticated operator. At its AC append
 linearization point it atomically establishes the sole active recovery for the
-tenant, fences the prior lineage, and rejects ordinary authority appends and
-all competing recovery admissions. The AC persists this mode across restarts;
+tenant by acquiring the shared empty control-operation slot (§5.4), fences
+the prior lineage, and rejects ordinary authority appends and all competing
+recovery or handoff admissions. An already-active handoff likewise rejects
+recovery admission, even if the request refreshes its expected head. The AC persists this mode across restarts;
 it can only be resumed with the same recovery id/generation and cannot be
 cleared by timeout. Every mutating request is bound to recovery id/generation,
 request lineage, expected slot/head and exact intent/step identity. The AC
@@ -955,8 +976,13 @@ ordering serializes the admission, baseline/gap capture and every intent
 resolution. Ordinary writes are already blocked by C6/C8; the admission
 additionally blocks new writes and resolution races. Handoff uses the same per-tenant AC conditional-admission serialization and
 positive drain proof: its `lineage_fence` carries a unique handoff id/generation
-and expected chain head/slot, atomically excludes competing handoffs and stale
-workers, then the guarded service verifies drain before `lineage_grant`. It
+and expected chain head/slot, atomically acquires the same empty control slot
+and excludes both handoffs and recoveries, then verifies drain before its
+terminal `lineage_grant`. Neither kind can supersede the other; an interrupted
+owner resumes the same id/generation or remains closed. After its terminal
+record clears the slot, a new control operation gets a fresh generation;
+delayed old completion/grant/prepare requests fail owner/stage checks even
+when retried with a newly read expected head. It
 uses the lineage-fence record class rather than opening a recovery admission.
 
 Admission is **not** drain evidence. Before any authoritative baseline or gap
@@ -1186,7 +1212,7 @@ never inferred success or reopening.
 
 | Boundary | Required resume rule | Gate |
 | --- | --- | --- |
-| Admission append/ACK uncertain | exact lookup of recovery id/generation/head; only same guarded owner resumes | closed |
+| Admission append/ACK uncertain | exact lookup of kind/id/generation/head in shared control slot; only that handoff/recovery owner resumes; no mixed-mode takeover | closed |
 | Drain, snapshot, or fence not complete | re-prove drain, recapture only under writer exclusion, conditionally bind exact snapshot; no competing admission | closed |
 | Prepare append/ACK uncertain | exact prepare lookup; no PG mutation unless that exact prepare is durable | closed |
 | PG before commit | apply exact prepared operation; no widening | closed |
@@ -1208,9 +1234,9 @@ Gate state is per tenant, per serving instance.
 | --- | --- | --- | --- | --- |
 | `OPEN_CURRENT` | C1–C4, C6–C8 hold | Evaluated per grant: exact projection + `allow`, or sanitized `404` + `deny` | Allowed | Any condition failing → `CLOSED_*` |
 | `CLOSED_UNVERIFIED` | Startup before the first AC read; AC unreachable or timing out; no head for the tenant | Sanitized `503`, no output, `unknown/authority_unproven` where writable, signal | Refused, no state change | AC reachable, C1–C4 and C6–C8 hold, and startup C5 succeeds → `OPEN_CURRENT`; otherwise stays |
-| `CLOSED_TRANSITION` | An in-flight transition holds the tenant: C1 fails (position > acked, pending row present) **or C6 fails** (an unresolved intent is on the chain, §5.5) — and the chain suffix above the acknowledged position is explained by this image's in-flight work (its pending rows, its unresolved intents); AC authority head == acknowledged, or == position with equal digest. While a recovery fence is unresolved the state is `RECOVERY_PENDING` (C8) instead | As above | Refused, except fence-resolution actions (§7.6, D-7 refined — suspended under a recovery fence, §9.3) | Automatic replay or fence resolution (§7.4, §7.1.1); conflict → `CLOSED_CONFLICT` |
+| `CLOSED_TRANSITION` | An in-flight transition holds the tenant: C1 fails (position > acked, pending row present) **or C6 fails** (an unresolved intent is on the chain, §5.5) — and the chain suffix above the acknowledged position is explained by this image's in-flight work (its pending rows, its unresolved intents); AC authority head == acknowledged, or == position with equal digest. While recovery admission or its fence owns the control slot the state is `RECOVERY_PENDING` (C8) instead | As above | Refused, except fence-resolution actions (§7.6, D-7 refined — suspended from recovery admission onward, §9.4) | Automatic replay or fence resolution (§7.4, §7.1.1); conflict → `CLOSED_CONFLICT` |
 | `CLOSED_CONFLICT` | C2, C3 or C4 fails and the suffix above the acknowledged position is **not** explained by this image's in-flight work: PostgreSQL behind the AC (stale or rolled back past a completed record), digest mismatch, fork, foreign genesis, chain break, AC behind PostgreSQL, or a recovery attestation from another lineage advanced the head (lineage superseded, §7.7) | As above, signal carries head digest | Refused | Operator recovery attestation only (§9) |
-| `RECOVERY_PENDING` | Recovery admission/fence is active, attestation/S6 is in progress, or `recovery_complete` is absent/unproven (§9.4, C8); every lineage and copy closed | As above | Refused | same admission/generation; positive drain; writer-excluded capture; exact prepared replay; S6 fresh readback; `recovery_complete` durable/read back; exact C8 proof. Any unrecognized state → `CLOSED_CONFLICT` |
+| `RECOVERY_PENDING` | Recovery admission/fence is active, attestation/S6 is in progress, or `recovery_complete` is absent/unproven (§9.4, C8); every lineage and copy closed | As above | Refused | same recovery owner in shared control slot; positive drain; writer-excluded capture; exact prepared replay; S6 fresh readback; `recovery_complete` durable/read back; exact C8 proof. Any unrecognized state → `CLOSED_CONFLICT` |
 | `CLOSED_LINEAGE` | C7 fails: this instance's lineage is not the active grant — never granted (a restored or promoted copy that did not go through handoff), fenced by a `lineage_fence`, or superseded by a later `lineage_grant` (§7.7) | As above, signal carries the lineage digest | Refused — the guarded handoff is the exit path, not a transition API | `lineage_grant` via the guarded handoff (fence → drain → grant), or via a recovery attestation that binds the new lineage (§7.7, §9.3) |
 
 Readiness reports the gate state per protected tenant. The constructor refuses
@@ -1313,8 +1339,8 @@ Q-01–Q-17; nothing below has been run.
 | Q-26 | **Narrowing classification and ambiguity refusal** (round 3 amended): (a) projected exact revoke/disable/remap before→after proves narrowing; (b) omitted absent approval and subsequent revoke have distinct explicit no-op receipts; (c) re-enable never auto-applies; (d) later epoch is not provably narrowing; (e) widening Phase-1 retry from restored vs same granted image | M/I/L/A | (a),(b) resume exactly; (c) `not_carried_forward`; (d) conservative refusal; (e) only same-image exact original committed provenance may forward | no widening allow; sanitized `503` on refusal | exact prepared receipts/dispositions; no generic automatic replay | projected state and provenance are authenticated; prepared interruptions resume, unknown states refuse | — |
 | Q-27 | Partition old lineage with outstanding admitted authority transaction beyond 5 s, including prepared/in-doubt transaction; try handoff/recovery with only operator-unreachable or network-isolated evidence | M/I/L/A | closed indefinitely; no completion/fence/attestation/grant may open | sanitized `503`, no bytes | zero old-lineage commits after verified drain or any later replacement-lineage O1; before drain outcome unknown, never inferred terminated | no recovery replay/resolution, new-lineage O1 or baseline/gap capture until positive termination/isolation proof; unavailable proof remains HOLD CLOSED | — |
 | Q-28 | Delayed pre-fence Phase-2 forwarding and retries: vary request arrival before admission but append linearization after it; include intent, resolution, forwarding and cancel | M/I/L/A | admitted recovery remains exclusive; stale request refused | sanitized `503` | no stale append/ack/reopen | exact recovery id/generation + expected head/slot CAS at append; exact read-only lookup cannot authorize mutation | — |
-| Q-29 | Race ordinary intent resolution against recovery-admission CAS in both orders | M/I/L/A | ordinary resolution wins → included in subsequent immutable capture; admission wins → delayed resolution rejected and only guarded recovery can resolve | closed throughout recovery | exact single legal append order; no duplicate resolution | per-tenant AC conditional append order and owner/generation | — |
-| Q-30 | Recovery complete at A, then ordinary transitions A+1 and A+2 including approval/re-enable, followed by rollback to same/later head | M/I/L/A | completion root carried unchanged; rollback/missing receipt closes and requires guarded completion/recovery | `503` on mismatch; no stale grant revival | exact receipt/audit/root ancestry at current acknowledged record | no unchecked `>=`; completed old fences do not reactivate; no auto re-enable/approval | — |
+| Q-29 | Race ordinary intent resolution against recovery admission in both CAS orders; additionally race handoff against recovery admission in both orders, then retry delayed old grant/completion after terminal clearance and a fresh owner | M/I/L/A | resolution first → included in immutable capture; recovery first → ordinary resolution rejected. For mixed kinds, only the empty shared control slot CAS wins; losing kind remains refused | closed until the winning operation's exact terminal record and all gate predicates; no protected bytes on losing target | one owner/generation; no duplicate intent resolution, terminal grant or completion | both kinds acquire the same persistent empty slot; matching terminal lineage_grant/recovery_complete alone clears it; refreshed expected head cannot revive stale ownership | — |
+| Q-30 | Recovery complete at A, then ordinary transitions A+1 and A+2 including approval/re-enable; lose completion ACK and interleave exact lookup with those transitions; then rollback to same/later head | M/I/L/A | completion root carried unchanged; rollback/missing receipt closes and requires guarded completion/recovery | `503` on mismatch; no stale grant revival | exact receipt/audit/root ancestry at current acknowledged record | no unchecked `>=`; completed old fences do not reactivate; no auto re-enable/approval | — |
 | Q-31 | Inject crash at every replay_prepare append/fsync/ACK, PG precommit, commit/unknown ACK, replay_progress append/fsync/ACK and between steps; repeat restore at earlier authenticated cursor | M/I/L/A | closed; resume only exact contiguous prepared receipts; unknown rows refuse | `503` through recovery; no protected bytes | no duplicate/widening mutation; cursor/receipt identities match | prepare, PG receipt/cursor and progress chain prove each boundary; AC never rewinds | — |
 | Q-32 | Consecutive no-op/omitted steps with identical governing digests, including absent omitted approval then its later revoke | M/I/L/A | resume by immutable step+receipt identity; explicit plan-bound absent no-op accepted; unrelated absent state refuses | no widening; closed until completion | distinct receipt/cursor per no-op; no false unexpected-drift refusal | projected authenticated before/after state, source identity, omission rationale and exact predecessor | — |
 | Q-33 | Repeated recovery with a prior recovery attestation in the gap; restore pre-completion or later image and replay prior narrowing steps and retained/invalidated dispositions | M/I/L/A | only exact authenticated historical post-state can complete; absent source decision audits are not fabricated | stale grants remain non-authoritative; no imported decisions | recovery bridge/root proves ancestry and local receipt/audit | historical attestation is not an ordinary no-op; exact completion provenance and disposition ledger required | — |
@@ -1351,7 +1377,7 @@ policy editing, production topology, anchors or compaction, key rotation.
 | D-7 | Transition APIs while closed | (a) All refuse with no state change; (b) allow a local `revoke` that cannot be acknowledged. Recovery admission/intent resolution stays exclusive to the guarded same-id/generation path (§9.4). |
 | D-8 | Recovery actor | Which synthetic identity may attest, and whether it must differ from the fixture restore credential |
 | D-9 | Attestation and completion in the chain | Recommendation: AC `recovery_attestation` plus `recovery_complete` records, with S6 receipt/audit proof (§9.4). PostgreSQL-only attestation is not a viable recovery design because it cannot release or prove AC admission/completion. Maintainer must approve the AC custody/record contract. |
-| D-10 | AC append and admission ordering | The round-4 contract requires one AC per-tenant conditional append order for intent, recovery admission, capture and resolution. Separate journals or a serving-local fence file cannot satisfy atomic owner/generation/head checks and are not viable. Maintainer must approve the AC record/storage custody design; record classes remain unpositioned chain records (§5.5, §9.4). |
+| D-10 | AC append and admission ordering | The round-4 contract requires one AC per-tenant conditional append order and shared empty-slot CAS for recovery and handoff; intent, capture and resolution bind the winning owner/stage. Separate journals or a serving-local fence file cannot satisfy atomic owner/generation/head checks and are not viable. Maintainer must approve the AC record/storage custody design; record classes remain unpositioned chain records (§5.5, §9.4). |
 | D-11 | Auto-resolution scope after a fence closure on an otherwise-current image | (a) Provably narrowing sub-kinds only, under the exact recorded before/after state (`revoke`, user disable, project remap — re-enable excluded as widening), §7.1.1; (b) operator-only resolution |
 | D-12 | Continuation cursor binding | (a) Current chain head (slot, position, digest) — any append invalidates; (b) attestation lineage only — cursors survive ordinary transitions |
 | D-13 | Allow-row governing binding | (a) Bind (position, digest) into every `allow` (§7.3); (b) bind on refusals only, as today |
