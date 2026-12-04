@@ -66,19 +66,20 @@ func TestSyntheticProtectedMembershipExactPredecessor(t *testing.T) {
    (SELECT to_jsonb(m) FROM project_members m WHERE project_id=$2 AND user_id=$1),
    (SELECT to_jsonb(a)-'authority_position'-'authority_digest' FROM synthetic_inspection_audit a WHERE actor_id=$1),
    (SELECT jsonb_agg(to_jsonb(m) ORDER BY version) FROM schema_migrations m WHERE version<$3),
-   (SELECT jsonb_agg(jsonb_build_array(relname,relacl::text) ORDER BY relname) FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname NOT LIKE 'synthetic_%' AND relname NOT IN ('users','projects','tenants','instance'))
+   (SELECT jsonb_agg(jsonb_build_array(relname,`+continuityOrdinaryACL+`) ORDER BY relname) FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname NOT LIKE 'synthetic_%' AND relname NOT IN ('users','projects','tenants','instance'))
    )::text`, user, project, next).Scan(&raw))
 		return raw
 	}
 	before := snapshot()
 	applied, err := migrate.Up(ctx, pool)
 	must(err)
-	if !slices.Equal(applied, []string{next, "0017_synthetic_protected_reads.sql", "0018_authority_continuity.sql", "0019_release_authority_binding.sql"}) {
+	if !slices.Equal(applied, []string{next, "0017_synthetic_protected_reads.sql", "0018_authority_continuity.sql", "0019_release_authority_binding.sql", "0020_recovery_drain_binding.sql", "0021_governing_authority_reads.sql"}) {
 		t.Fatalf("unexpected migration delta: %v", applied)
 	}
 	if got := snapshot(); got != before {
 		t.Fatal("predecessor data, recorded migrations or relation ACLs changed")
 	}
+	assertGoverningTenantRoleReadOnly(t, pool)
 	applied, err = migrate.Up(ctx, pool)
 	must(err)
 	if len(applied) != 0 || snapshot() != before {

@@ -84,7 +84,7 @@ func TestSyntheticAuthorityContinuityMigration(t *testing.T) {
    (SELECT jsonb_agg(to_jsonb(a)-'authority_position'-'authority_digest' ORDER BY audit_id) FROM synthetic_inspection_audit a WHERE actor_id=$1),
    (SELECT jsonb_agg(to_jsonb(m)-'authority_position'-'authority_digest' ORDER BY id) FROM synthetic_membership_audit m WHERE actor_id=$1),
    (SELECT jsonb_agg(version ORDER BY version) FROM schema_migrations WHERE version<$2),
-   (SELECT jsonb_agg(jsonb_build_array(relname,relacl::text) ORDER BY relname) FROM pg_class WHERE relnamespace=current_schema()::regnamespace
+   (SELECT jsonb_agg(jsonb_build_array(relname,`+continuityOrdinaryACL+`) ORDER BY relname) FROM pg_class WHERE relnamespace=current_schema()::regnamespace
      AND relname NOT LIKE 'synthetic_%' AND relname <> 'instance' AND relname NOT IN ('users','projects','tenants'))
    )::text`, user, authorityNext).Scan(&raw))
 		return raw
@@ -93,7 +93,7 @@ func TestSyntheticAuthorityContinuityMigration(t *testing.T) {
 
 	applied, err := migrate.Up(ctx, pool)
 	must(err)
-	if !slices.Equal(applied, []string{authorityNext, "0019_release_authority_binding.sql"}) {
+	if !slices.Equal(applied, []string{authorityNext, "0019_release_authority_binding.sql", "0020_recovery_drain_binding.sql", "0021_governing_authority_reads.sql"}) {
 		t.Fatalf("unexpected migration delta: %v", applied)
 	}
 	if got := snapshot(); got != before {
@@ -107,6 +107,7 @@ func TestSyntheticAuthorityContinuityMigration(t *testing.T) {
 	if recoveryReads != "projects=true,tenants=true,users=true" {
 		t.Fatalf("unexpected ordinary ACL delta: %s", recoveryReads)
 	}
+	assertGoverningTenantRoleReadOnly(t, pool)
 	applied, err = migrate.Up(ctx, pool)
 	must(err)
 	if len(applied) != 0 || snapshot() != before {
