@@ -1,0 +1,348 @@
+// SPDX-License-Identifier: Apache-2.0
+package recovery
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"path/filepath"
+	"testing"
+
+	"github.com/Zutfen-LLC/charter/internal/authority"
+	"github.com/Zutfen-LLC/charter/internal/handoff"
+	"github.com/Zutfen-LLC/charter/internal/records"
+	"github.com/Zutfen-LLC/charter/internal/store"
+	"github.com/Zutfen-LLC/charter/internal/testdb"
+	"github.com/jackc/pgx/v5"
+)
+
+// recoveryProtocolFixture provisions an operator AC, activates a bootstrap
+// lineage through the guarded handoff service, and binds its PG image marker.
+func recoveryProtocolFixture(t *testing.T) (*Service, *authority.Client, string) {
+	t.Helper()
+	ctx := context.Background()
+	pool := testdb.New(t)
+	tenant, err := (&store.Store{DB: pool}).CreateTenant(ctx, "https://fixture.invalid", "recovery-protocol", "recovery protocol fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	op, err := authority.GenerateOperatorKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	genesis, err := authority.Provision(dir, "recovery-protocol-test", op.Public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := authority.NewServer(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(dir, "ac.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() { _ = srv.Serve(ln) }()
+	vk, err := authority.ParseKey(genesis.VerifyingKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := authority.UnixTransport(sock)
+	operator := authority.NewClient("http://ac/", genesis.DeploymentID, genesis.GenesisDigest, vk, transport).WithOperator(op)
+	lineageKey, err := authority.GenerateLineageKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootstrap, err := handoff.NewService(operator, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bootstrap.Bootstrap(ctx, tenant, lineageKey.Digest()); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewService(operator, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return svc, operator, tenant
+}
+
+type recoveryRun struct {
+	id         string
+	generation uint64
+	capture    *Capture
+	step       StepPlan
+}
+
+func startRecoveryThroughStep(t *testing.T, svc *Service, lineage authority.Digest, tenant string) recoveryRun {
+	t.Helper()
+	ctx := context.Background()
+	id, generation, err := svc.Admission(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = svc.Drain(ctx, tenant, id, DrainOptions{
+		OldLineageDigest: lineage, EngineTerminated: true, TerminationVerified: true,
+		Evidence: json.RawMessage(`{"custody_receipt":"fixture-positive"}`),
+	}); err != nil {
+		t.Fatalf("positive drain declaration refused: %v", err)
+	}
+	capture, err := svc.CaptureAndFence(ctx, tenant, id, generation)
+	if err != nil {
+		t.Fatalf("capture and fence: %v", err)
+	}
+	before, err := records.GoverningDigest(ctx, svc.PG, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grantID := "123e4567-e89b-42d3-a456-426614174000"
+	insertInvalidation := func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `INSERT INTO synthetic_grant_invalidations(tenant_id,grant_table,grant_id,recovery_id,reason) VALUES($1,'synthetic_read_grants',$2,$3,'uncertain')`, tenant, grantID, id)
+		return err
+	}
+	dry, err := svc.PG.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = dry.QueryRow(ctx, `SELECT id FROM tenants WHERE id=$1 FOR NO KEY UPDATE`, tenant).Scan(new(string)); err != nil {
+		_ = dry.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err = insertInvalidation(ctx, dry); err != nil {
+		_ = dry.Rollback(ctx)
+		t.Fatal(err)
+	}
+	after, err := records.GoverningDigest(ctx, dry, tenant)
+	_ = dry.Rollback(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	step := StepPlan{
+		ID: "invalidate-fixture-grant", Index: 0, Operation: "invalidate", BeforeDigest: before,
+		AfterDigest: after, Affected: raw(Invalidation{GrantTable: "synthetic_read_grants", GrantID: grantID}),
+		Rationale: "uncertain", Apply: insertInvalidation,
+	}
+	if err = svc.Step(ctx, tenant, id, capture.FenceID, step); err != nil {
+		t.Fatalf("narrowing step: %v", err)
+	}
+	return recoveryRun{id: id, generation: generation, capture: capture, step: step}
+}
+
+func TestRecoveryHappyPathCompletesAndClears(t *testing.T) {
+	ctx := context.Background()
+	svc, ac, tenant := recoveryProtocolFixture(t)
+	// The test uses the activated lineage digest as the recovery's prior lineage.
+	lineage, err := ac.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := startRecoveryThroughStep(t, svc, lineage.ActiveLineage, tenant)
+	if err = svc.Attest(ctx, tenant, run.id, run.generation); err != nil {
+		t.Fatalf("attest: %v", err)
+	}
+	preComplete, err := ac.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain, err := ac.Chain(ctx, tenant, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var att *authority.Record
+	for i := range chain {
+		if chain[i].Kind == authority.KindRecoveryAttestation {
+			var p authority.RecoveryAttestationPayload
+			if json.Unmarshal(chain[i].Payload, &p) == nil && p.RecoveryID == run.id {
+				x := chain[i]
+				att = &x
+			}
+		}
+	}
+	if att == nil {
+		t.Fatal("recovery attestation missing from AC chain")
+	}
+	if err = svc.Complete(ctx, tenant, run.id, run.generation); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	head, err := ac.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if head.ControlSlot.Kind != "" {
+		t.Fatalf("control slot not cleared: %+v", head.ControlSlot)
+	}
+	if head.CompletionCount != 1 {
+		t.Fatalf("completion count=%d, want 1", head.CompletionCount)
+	}
+	var position, acked uint64
+	var ackDigest, root []byte
+	if err = svc.PG.QueryRow(ctx, `SELECT position,acked_position,acked_digest,completion_root FROM synthetic_authority_position WHERE tenant_id=$1`, tenant).Scan(&position, &acked, &ackDigest, &root); err != nil {
+		t.Fatal(err)
+	}
+	if position != att.Position || acked != att.Position || !equalBytes(ackDigest, att.Digest[:]) {
+		t.Fatalf("marker does not acknowledge attestation: position=%d acked=%d att=%d digest=%x", position, acked, att.Position, ackDigest)
+	}
+	var ackCount int
+	if err = svc.PG.QueryRow(ctx, `SELECT count(*) FROM synthetic_control_acknowledgments WHERE tenant_id=$1 AND kind='recovery_attestation' AND position=$2 AND record_digest=$3`, tenant, att.Position, att.Digest[:]).Scan(&ackCount); err != nil {
+		t.Fatal(err)
+	}
+	if ackCount != 1 {
+		t.Fatalf("attestation acknowledgment rows=%d, want 1", ackCount)
+	}
+	var completion authority.RecoveryCompletePayload
+	completedChain, err := ac.Chain(ctx, tenant, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rec := range completedChain {
+		if rec.Kind == authority.KindRecoveryComplete {
+			if err = json.Unmarshal(rec.Payload, &completion); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	tuple := authority.CompletionTuple{
+		RecoveryID: completion.RecoveryID, FenceID: completion.FenceID,
+		AttestationPosition: completion.AttestationPosition, AttestationDigest: completion.AttestationDigest,
+		CompletionID: completion.CompletionID, ReceiptDigest: completion.ReceiptDigest,
+		AuditID: completion.AuditID, ImageGeneration: completion.ImageGeneration,
+	}
+	if expected := authority.FoldRoot(preComplete.CompletionRoot, tuple); !equalBytes(root, expected[:]) || head.CompletionRoot != expected {
+		t.Fatalf("completion root mismatch: PG=%x AC=%s expected=%s", root, head.CompletionRoot, expected)
+	}
+	var stepCount int
+	if err = svc.PG.QueryRow(ctx, `SELECT count(*) FROM synthetic_recovery_steps WHERE tenant_id=$1 AND recovery_id=$2`, tenant, run.id).Scan(&stepCount); err != nil {
+		t.Fatal(err)
+	}
+	if stepCount != 1 {
+		t.Fatalf("step receipts=%d, want 1", stepCount)
+	}
+}
+
+func TestRecoveryStepResumeIsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	svc, ac, tenant := recoveryProtocolFixture(t)
+	head, err := ac.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := startRecoveryThroughStep(t, svc, head.ActiveLineage, tenant)
+	if err = svc.Step(ctx, tenant, run.id, run.capture.FenceID, run.step); err != nil {
+		t.Fatalf("resuming exact step: %v", err)
+	}
+	var steps int
+	if err = svc.PG.QueryRow(ctx, `SELECT count(*) FROM synthetic_recovery_steps WHERE tenant_id=$1 AND recovery_id=$2`, tenant, run.id).Scan(&steps); err != nil {
+		t.Fatal(err)
+	}
+	if steps != 1 {
+		t.Fatalf("step receipts=%d after resume, want 1", steps)
+	}
+	chain, err := ac.Chain(ctx, tenant, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var progress int
+	for _, rec := range chain {
+		if rec.Kind == authority.KindReplayProgress {
+			var p authority.ReplayProgressPayload
+			if json.Unmarshal(rec.Payload, &p) == nil && p.RecoveryID == run.id && p.StepID == run.step.ID {
+				progress++
+			}
+		}
+	}
+	if progress != 1 {
+		t.Fatalf("replay progress records=%d, want 1", progress)
+	}
+	var current, after authority.Digest
+	var afterBytes []byte
+	if err = svc.PG.QueryRow(ctx, `SELECT after_digest FROM synthetic_recovery_steps WHERE tenant_id=$1 AND recovery_id=$2 AND step_id=$3`, tenant, run.id, run.step.ID).Scan(&afterBytes); err != nil {
+		t.Fatal(err)
+	}
+	if len(afterBytes) != len(after) {
+		t.Fatalf("stored after digest length=%d, want %d", len(afterBytes), len(after))
+	}
+	copy(after[:], afterBytes)
+	current, err = records.GoverningDigest(ctx, svc.PG, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current != after {
+		t.Fatalf("governing state changed on duplicate step: current=%s receipt=%s", current, after)
+	}
+}
+
+func TestRecoveryDrainRefusalHoldsClosed(t *testing.T) {
+	ctx := context.Background()
+	svc, ac, tenant := recoveryProtocolFixture(t)
+	active, err := ac.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _, err := svc.Admission(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = svc.Drain(ctx, tenant, id, DrainOptions{OldLineageDigest: active.ActiveLineage, EngineTerminated: true}); err == nil {
+		t.Fatal("incomplete drain proof accepted")
+	}
+	head, err := ac.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if head.ControlSlot.Kind != "recovery" || head.ControlSlot.ID != id {
+		t.Fatalf("recovery did not remain closed: %+v", head.ControlSlot)
+	}
+	var denied int
+	if err = svc.PG.QueryRow(ctx, `SELECT count(*) FROM synthetic_recovery_audit WHERE tenant_id=$1 AND action='drain' AND outcome='deny'`, tenant).Scan(&denied); err != nil {
+		t.Fatal(err)
+	}
+	if denied != 1 {
+		t.Fatalf("drain denial audit count=%d, want 1", denied)
+	}
+	chain, err := ac.Chain(ctx, tenant, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rec := range chain {
+		if rec.Kind == authority.KindRecoveryFence {
+			t.Fatal("fence appended despite drain refusal")
+		}
+	}
+}
+
+func TestRecoveryCaptureR2MismatchRefuses(t *testing.T) {
+	ctx := context.Background()
+	svc, ac, tenant := recoveryProtocolFixture(t)
+	active, err := ac.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, generation, err := svc.Admission(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = svc.Drain(ctx, tenant, id, DrainOptions{
+		OldLineageDigest: active.ActiveLineage, EngineTerminated: true, TerminationVerified: true,
+		Evidence: json.RawMessage(`{"custody_receipt":"fixture-positive"}`),
+	}); err != nil {
+		t.Fatalf("drain: %v", err)
+	}
+	if _, err = svc.PG.Exec(ctx, `UPDATE synthetic_authority_position SET acked_digest=decode(repeat('00',32),'hex') WHERE tenant_id=$1`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = svc.CaptureAndFence(ctx, tenant, id, generation); err == nil {
+		t.Fatal("capture accepted mismatched R2 digest")
+	}
+	chain, err := ac.Chain(ctx, tenant, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rec := range chain {
+		if rec.Kind == authority.KindRecoveryFence {
+			t.Fatalf("R2 mismatch appended fence at slot %d", rec.Slot)
+		}
+	}
+}

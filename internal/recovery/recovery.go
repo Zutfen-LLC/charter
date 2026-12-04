@@ -562,7 +562,7 @@ func (s *Service) Complete(ctx context.Context, tenant, recoveryID string, gener
 	if err = tx.QueryRow(ctx, `SELECT position,acked_position,acked_digest FROM synthetic_authority_position WHERE tenant_id=$1 FOR UPDATE`, tenant).Scan(&pos, &acked, &receipt); err != nil {
 		return err
 	}
-	if pos != h.AuthorityHead || acked >= att.Position {
+	if att.Position == 0 || pos != att.Position-1 || acked >= att.Position {
 		return errors.New("authority position does not match pre-attestation image")
 	}
 	attDigest := att.Digest
