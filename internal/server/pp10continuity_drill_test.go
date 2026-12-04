@@ -20,6 +20,8 @@ package server
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -52,8 +54,11 @@ type drillRig struct {
 }
 
 type drillRow struct {
-	ID   string `json:"id"`
-	Note string `json:"note"`
+	ID              string `json:"id"`
+	Note            string `json:"note"`
+	ProducerSHA     string `json:"producer_sha"`
+	Backend         string `json:"backend"`
+	ExecutionStatus string `json:"execution_status"`
 }
 
 func drillMark(r *drillRig, name, ext string) string {
@@ -62,12 +67,15 @@ func drillMark(r *drillRig, name, ext string) string {
 
 func drillSignal(t *testing.T, r *drillRig, name, payload string) {
 	t.Helper()
+	if err := os.Remove(drillMark(r, name, "done")); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
 	if payload != "" {
-		if err := os.WriteFile(drillMark(r, name, "payload"), []byte(payload), 0o644); err != nil {
+		if err := os.WriteFile(drillMark(r, name, "payload"), []byte(payload), 0o600); err != nil {
 			t.Fatalf("drill signal payload: %v", err)
 		}
 	}
-	if err := os.WriteFile(drillMark(r, name, "request"), []byte("1"), 0o644); err != nil {
+	if err := os.WriteFile(drillMark(r, name, "request"), []byte("1"), 0o600); err != nil {
 		t.Fatalf("drill signal: %v", err)
 	}
 }
@@ -88,6 +96,13 @@ func drillWait(t *testing.T, r *drillRig, name string) {
 
 func newDrillRig(t *testing.T) *drillRig {
 	t.Helper()
+	producer, expected := os.Getenv("PP10_PRODUCER_SHA"), os.Getenv("PP10_EXPECT_SOURCE_HEAD")
+	if len(producer) != 40 || expected != producer {
+		t.Fatal("pp10drill: exact source head pin required")
+	}
+	if raw, err := hex.DecodeString(producer); err != nil || len(raw) != 20 {
+		t.Fatal("pp10drill: malformed source head pin")
+	}
 	r := &drillRig{
 		acURL:   os.Getenv("PP10_DRILL_AC_URL"),
 		store:   os.Getenv("PP10_DRILL_STORE"),
@@ -95,8 +110,8 @@ func newDrillRig(t *testing.T) *drillRig {
 		results: os.Getenv("PP10_DRILL_RESULTS"),
 		copyURL: os.Getenv("PP10_DRILL_COPY_URL"),
 	}
-	if r.acURL == "" || r.store == "" || r.markers == "" || r.results == "" {
-		t.Fatal("pp10drill: PP10_DRILL_AC_URL, PP10_DRILL_STORE, PP10_DRILL_MARKERS and PP10_DRILL_RESULTS are required")
+	if r.acURL == "" || r.store == "" || r.markers == "" || r.results == "" || os.Getenv("PP10_DRILL_TLS_DIR") == "" {
+		t.Fatal("pp10drill: AC, store, marker, results and TLS paths are required")
 	}
 	op, err := authority.GenerateOperatorKey()
 	if err != nil {
@@ -121,7 +136,30 @@ func newDrillRig(t *testing.T) *drillRig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.transport = &http.Transport{MaxIdleConns: 8, IdleConnTimeout: 30 * time.Second}
+	caPEM, err := os.ReadFile(filepath.Join(os.Getenv("PP10_DRILL_TLS_DIR"), "ca.pem"))
+	if err != nil {
+		t.Fatalf("read drill TLS trust root: %v", err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(caPEM) {
+		t.Fatal("drill TLS trust root is invalid")
+	}
+	clientCert, err := tls.LoadX509KeyPair(filepath.Join(os.Getenv("PP10_DRILL_TLS_DIR"), "client.pem"), filepath.Join(os.Getenv("PP10_DRILL_TLS_DIR"), "client-key.pem"))
+	if err != nil {
+		t.Fatalf("load drill client certificate: %v", err)
+	}
+	r.transport = &http.Transport{MaxIdleConns: 8, IdleConnTimeout: 30 * time.Second,
+		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots, Certificates: []tls.Certificate{clientCert}}}
+	noCert := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}}}
+	if resp, err := noCert.Get(r.acURL); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("D-1 mTLS negative control: AC accepted a client without a client certificate")
+	}
+	untrusted := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: x509.NewCertPool(), Certificates: []tls.Certificate{clientCert}}}}
+	if resp, err := untrusted.Get(r.acURL); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("D-1 TLS negative control: AC server certificate accepted without its configured trust root")
+	}
 	return r
 }
 
@@ -139,9 +177,6 @@ func drillStartup(t *testing.T, gate *records.AuthorityGate, ctx context.Context
 	for i := 0; i < 40; i++ {
 		if err = gate.Startup(ctx); err == nil {
 			return
-		}
-		if i == 39 && os.Getenv("PP10_DEBUG") != "" {
-			t.Logf("DEBUG startup last error: %v", err)
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
@@ -197,8 +232,17 @@ func TestPP10ContinuityDrill(t *testing.T) {
 	for _, row := range rows {
 		row := row
 		t.Run(row.id, func(t *testing.T) {
-			note := row.fn(t, rig)
-			out = append(out, drillRow{ID: row.id, Note: note})
+			result := drillRow{ID: row.id, ProducerSHA: os.Getenv("PP10_PRODUCER_SHA"), Backend: "PostgreSQL16 A/B + separate mTLS AC", ExecutionStatus: "assertions_passed"}
+			t.Cleanup(func() {
+				if t.Failed() {
+					result.ExecutionStatus = "failed"
+				}
+				if t.Skipped() {
+					result.ExecutionStatus = "skipped"
+				}
+				out = append(out, result)
+			})
+			result.Note = row.fn(t, rig)
 		})
 	}
 	b, _ := json.MarshalIndent(out, "", "  ")
@@ -253,7 +297,7 @@ func drillRowQ08Rollback(t *testing.T, r *drillRig) string {
 		t.Fatalf("Q-08 expectations failed: allow delta=%d position=%d acked=%d head=%d", after.Allow-before.Allow, position, acked, h2.AuthorityHead)
 	}
 	note := drillReconcile(t, fx, "re-drive-revoke", "synthetic_membership_grants", g.ID, "recorded revocation at authority head 3 unacknowledged by the restored database")
-	denied := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 404)
+	denied := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
 	if strings.Contains(denied, "protected fixture body") {
 		t.Fatal("Q-08: revoked grant served after guarded recovery")
 	}
@@ -270,96 +314,14 @@ func drillReconcile(t *testing.T, fx *pp10ContinuityFixture, stepID, grantTable,
 	if err != nil {
 		t.Fatalf("admission: %v", err)
 	}
-	if _, err := svc.Drain(fx.http.ctx, fx.http.e.tenant, rid, recovery.DrainOptions{
-		OldLineageDigest: fx.lineage.Digest(), EngineTerminated: true, TerminationVerified: true,
-		Evidence: json.RawMessage(`{"declared_by":"controller","engine":"terminated","old_pool":"stopped"}`),
-	}); err != nil {
-		t.Fatalf("drain: %v", err)
+	if _, err := svc.Drain(fx.http.ctx, fx.http.e.tenant, rid, recovery.DrainOptions{OldLineageDigest: fx.lineage.Digest()}); err == nil {
+		t.Fatal("drain accepted without custody-verified termination or admission-barrier proof")
 	}
-	cap, err := svc.CaptureAndFence(fx.http.ctx, fx.http.e.tenant, rid, gen)
-	if err != nil {
-		t.Fatalf("capture: %v", err)
-	}
-	beforeDigest, derr := records.GoverningDigest(fx.http.ctx, fx.http.records, fx.http.e.tenant)
-	if derr != nil {
-		t.Fatalf("before digest: %v", derr)
-	}
-	// The step plan is projection-bound: the after digest is predicted on a
-	// dry-run transaction with a fixed revoke time, then applied with the
-	// same value so the projected and applied states are identical.
-	at := time.Now().UTC()
-	var markersPos uint64
-	if err := fx.http.records.QueryRow(fx.http.ctx,
-		`SELECT position FROM synthetic_authority_position WHERE tenant_id=$1`,
-		fx.http.e.tenant).Scan(&markersPos); err != nil {
-		t.Fatalf("markers position: %v", err)
-	}
-	ackPos := markersPos + 1
-	afterDigest := func() authority.Digest {
-		tx, err := fx.http.records.Begin(fx.http.ctx)
-		if err != nil {
-			t.Fatalf("projection begin: %v", err)
-		}
-		defer tx.Rollback(context.Background()) //nolint:errcheck
-		if _, err := tx.Exec(fx.http.ctx,
-			`UPDATE `+grantTable+` SET revoked_at=$3 WHERE tenant_id=$1 AND id=$2 AND revoked_at IS NULL`,
-			fx.http.e.tenant, grantID, at); err != nil {
-			t.Fatalf("projection apply: %v", err)
-		}
-		if _, err := tx.Exec(fx.http.ctx,
-			`UPDATE synthetic_authority_position SET position=$3 WHERE tenant_id=$1 AND position=$2`,
-			fx.http.e.tenant, markersPos, ackPos); err != nil {
-			t.Fatalf("projection position advance: %v", err)
-		}
-		d, err := records.GoverningDigest(fx.http.ctx, tx, fx.http.e.tenant)
-		if err != nil {
-			t.Fatalf("projection digest: %v", err)
-		}
-		return d
-	}()
-	if afterDigest == beforeDigest {
-		t.Fatal("projection did not change the governing digest")
-	}
-	// The gap's authority record (the recorded revocation at position
-	// markers+1) is acknowledged on the markers alongside the re-applied
-	// state, mirroring the Phase-1 position advance.
-	step := recovery.StepPlan{
-		ID: stepID, Operation: "revoke",
-		BeforeDigest: beforeDigest, AfterDigest: afterDigest,
-		Affected:  json.RawMessage(fmt.Sprintf(`[{"grant_table":%q,"grant_id":%q}]`, grantTable, grantID)),
-		Rationale: rationale,
-		Apply: func(ctx context.Context, tx pgx.Tx) error {
-			tag, err := tx.Exec(ctx, `UPDATE `+grantTable+` SET revoked_at=$3 WHERE tenant_id=$1 AND id=$2 AND revoked_at IS NULL`,
-				fx.http.e.tenant, grantID, at)
-			if err != nil || tag.RowsAffected() != 1 {
-				return fmt.Errorf("reconcile revoke did not apply: %v", err)
-			}
-			tag, err = tx.Exec(ctx, `UPDATE synthetic_authority_position SET position=$3 WHERE tenant_id=$1 AND position=$2`,
-				fx.http.e.tenant, markersPos, ackPos)
-			if err != nil || tag.RowsAffected() != 1 {
-				return fmt.Errorf("reconcile position advance did not apply: %v", err)
-			}
-			return nil
-		},
-	}
-	if err := svc.Step(fx.http.ctx, fx.http.e.tenant, rid, cap.FenceID, step); err != nil {
-		t.Fatalf("replay step: %v", err)
-	}
-	if err := svc.Attest(fx.http.ctx, fx.http.e.tenant, rid, gen); err != nil {
-		t.Fatalf("attest: %v", err)
-	}
-	if err := svc.Complete(fx.http.ctx, fx.http.e.tenant, rid, gen); err != nil {
-		t.Fatalf("complete: %v", err)
-	}
-	position, acked := drillMarkers(t, fx)
 	h, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || !h.RecoveryActive || h.ControlSlot.ID != rid || h.ControlSlot.Generation != gen {
+		t.Fatalf("unproven recovery did not remain held by its exact owner: err=%v", err)
 	}
-	if position != acked || position != h.AuthorityHead {
-		t.Fatalf("reconcile did not align markers: position=%d acked=%d head=%d", position, acked, h.AuthorityHead)
-	}
-	return fmt.Sprintf("markers aligned at %d == AC head", position)
+	return fmt.Sprintf("recovery %s generation %d remains active/HOLD CLOSED: no external positive-drain proof was available; no capture, replay, attestation or completion was claimed (requested step %s: %s)", rid, gen, stepID, rationale)
 }
 
 // drillSeedHolds inserts failed holds so the lifecycle projection paginates
@@ -442,7 +404,7 @@ func drillRowQ07CursorOrdering(t *testing.T, r *drillRig) string {
 	}
 	note := drillReconcile(t, fx, "q07-re-drive-revoke", "synthetic_read_grants", rg.ID, "recorded reads-grant revocation unacknowledged by the restored database")
 	denied := fx.http.call(t, "alice", http.MethodGet,
-		readPagePath(rg, "lifecycle", fx.http.e.p1, fx.http.matter, "&limit=2&state=failed"), "", 404)
+		readPagePath(rg, "lifecycle", fx.http.e.p1, fx.http.matter, "&limit=2&state=failed"), "", 503)
 	if strings.Contains(denied, "rows") {
 		t.Fatal("Q-07: revoked grant served after guarded recovery")
 	}
@@ -464,6 +426,7 @@ func drillRowQ27PartitionDrain(t *testing.T, r *drillRig) string {
 		t.Fatalf("dedicated conn config: %v", cerr)
 	}
 	connCfg.RuntimeParams["search_path"] = fx.http.records.Config().ConnConfig.RuntimeParams["search_path"]
+	connCfg.RuntimeParams["application_name"] = "drill-q27-old-serving"
 	conn, err := pgx.ConnectConfig(fx.http.ctx, connCfg)
 	if err != nil {
 		t.Fatalf("dedicated conn: %v", err)
@@ -521,8 +484,41 @@ func drillRowQ27PartitionDrain(t *testing.T, r *drillRig) string {
 	if _, err := conn.Exec(fx.http.ctx, "ROLLBACK PREPARED 'drill-q27'"); err != nil {
 		t.Fatalf("rollback prepared: %v", err)
 	}
-	if _, err := svc.Drain(fx.http.ctx, fx.http.e.tenant, rid, drainOpts); err != nil {
+	// An ordinary backend left idle inside a transaction is independently
+	// outstanding work; a zero prepared-xact census alone must not pass drain.
+	if _, err := conn.Exec(fx.http.ctx, "BEGIN"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(fx.http.ctx, "SELECT 1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Drain(fx.http.ctx, fx.http.e.tenant, rid, drainOpts); err == nil {
+		t.Fatal("Q-27/D-15: drain accepted while an old-serving backend remained idle in transaction")
+	}
+	if _, err := conn.Exec(fx.http.ctx, "ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	drainReceipt, err := svc.Drain(fx.http.ctx, fx.http.e.tenant, rid, drainOpts)
+	if err != nil {
 		t.Fatalf("Q-27 drain after positive termination: %v", err)
+	}
+	var observed struct {
+		Lineage           authority.Digest      `json:"lineage"`
+		DatabaseID        string                `json:"database_system_identifier"`
+		Generation        uint64                `json:"generation"`
+		Prepared          int                   `json:"prepared_transactions"`
+		IdleInTransaction int                   `json:"idle_in_transaction"`
+		Declaration       recovery.DrainOptions `json:"declaration"`
+	}
+	if err := json.Unmarshal(drainReceipt, &observed); err != nil {
+		t.Fatalf("Q-27/D-15 drain receipt decode: %v", err)
+	}
+	var liveSystemID string
+	if err := fx.guarded.QueryRow(fx.http.ctx, `SELECT system_identifier::text FROM pg_control_system()`).Scan(&liveSystemID); err != nil {
+		t.Fatalf("Q-27/D-15 database identity readback: %v", err)
+	}
+	if observed.Lineage != fx.lineage.Digest() || observed.DatabaseID != liveSystemID || observed.Generation != gen || observed.Prepared != 0 || observed.IdleInTransaction != 0 || observed.Declaration.OldLineageDigest != fx.lineage.Digest() {
+		t.Fatalf("Q-27/D-15 receipt does not bind exact empty inventory/identity: lineage=%t database=%t generation=%d prepared=%d idle=%d", observed.Lineage == fx.lineage.Digest(), observed.DatabaseID == liveSystemID, observed.Generation, observed.Prepared, observed.IdleInTransaction)
 	}
 	if _, err := svc.CaptureAndFence(fx.http.ctx, fx.http.e.tenant, rid, gen); err != nil {
 		t.Fatal(err)
@@ -565,7 +561,7 @@ func drillRowQ27PartitionDrain(t *testing.T, r *drillRig) string {
 		t.Fatal("Q-27: capture accepted an unacknowledged out-of-band mutation")
 	}
 	fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
-	return "partition closure observed (sanitized 503, >5s); drain refused while in doubt; ROLLBACK PREPARED terminated positively and recovery completed with the grant serving exactly; COMMIT PREPARED control left the closed state refusing capture"
+	return "partition closure observed (sanitized 503, >5s; first refusal distinct from drain); drain refused while PREPARED and while an old-serving backend was idle in transaction; explicit ROLLBACK PREPARED and backend rollback yielded a measured zero inventory bound to lineage/database/generation; recovery completed and exact grant served; COMMIT PREPARED control left the closed state refusing capture. Engine/transaction-manager resumption exclusion remains unproven by this live-engine fixture"
 }
 
 // drillRowQ35HandoffACKLoss: the lineage grant is durable on the AC when the
@@ -578,6 +574,22 @@ func drillRowQ35HandoffACKLoss(t *testing.T, r *drillRig) string {
 	next, err := authority.GenerateLineageKey()
 	if err != nil {
 		t.Fatal(err)
+	}
+	keyDir := filepath.Join(t.TempDir(), "lineage-custody")
+	keyPath := filepath.Join(keyDir, "lineage.key")
+	if err := next.Save(keyPath); err != nil {
+		t.Fatalf("D-14 save fresh lineage key: %v", err)
+	}
+	keyInfo, err := os.Stat(keyPath)
+	if err != nil {
+		t.Fatalf("D-14 lineage key stat failed: %v", err)
+	}
+	if keyInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("D-14 lineage key mode is not 0600: mode=%v", keyInfo.Mode().Perm())
+	}
+	loaded, err := authority.LoadLineageKey(keyPath)
+	if err != nil || loaded.Digest() != next.Digest() || next.Digest() == fx.lineage.Digest() {
+		t.Fatalf("D-14 fresh key custody/readback failed: err=%v", err)
 	}
 	t.Cleanup(func() { handoff.AckFault = nil })
 	handoff.AckFault = func() bool { return true }
@@ -608,7 +620,7 @@ func drillRowQ35HandoffACKLoss(t *testing.T, r *drillRig) string {
 	if !strings.Contains(served, "protected fixture body") {
 		t.Fatal("Q-35: granted lineage does not serve")
 	}
-	return "ACK loss injected after durable grant; AC restart preserved the slot; successor refused; same-owner exact retry completed; granted lineage serves"
+	return "ACK loss after durable grant; AC restart preserved the slot; successor refused; same-owner exact retry completed; fresh successor key retained outside DB/AC stores with mode 0600 and exact digest readback; granted lineage serves"
 }
 
 func drillHandoffEvidence(t *testing.T, fx *pp10ContinuityFixture) handoff.DrainEvidence {
@@ -635,11 +647,6 @@ func drillDump(t *testing.T, r *drillRig, fx *pp10ContinuityFixture) {
 		{"name": fx.http.identity.Config().ConnConfig.User, "password": fx.http.identity.Config().ConnConfig.Password},
 		{"name": fx.guarded.Config().ConnConfig.User, "password": fx.guarded.Config().ConnConfig.Password, "group": "charter_synthetic_recovery"},
 	}
-	if os.Getenv("PP10_DEBUG") != "" {
-		for _, role := range roles {
-			t.Logf("DEBUG dump role %s pw=%q", role["name"], role["password"])
-		}
-	}
 	payload, _ := json.Marshal(map[string]any{"schema": schema, "roles": roles})
 	drillSignal(t, r, "dump", string(payload))
 	drillWait(t, r, "dump")
@@ -653,9 +660,6 @@ func attachPool(t *testing.T, copyURL string, base *pgxpool.Pool) *pgxpool.Pool 
 	}
 	cfg.ConnConfig.User = base.Config().ConnConfig.User
 	cfg.ConnConfig.Password = base.Config().ConnConfig.Password
-	if os.Getenv("PP10_DEBUG") != "" {
-		t.Logf("DEBUG attach pool user=%s pwlen=%d", cfg.ConnConfig.User, len(cfg.ConnConfig.Password))
-	}
 	cfg.ConnConfig.RuntimeParams["search_path"] = base.Config().ConnConfig.RuntimeParams["search_path"]
 	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
 	if err != nil {
@@ -730,6 +734,37 @@ func drillRowMeasurements(t *testing.T, r *drillRig) string {
 		fx.http.call(t, "alice", http.MethodGet, path, "", 200)
 	}
 	gatedTotal := time.Since(start)
+	chain, err := fx.serving.Chain(fx.http.ctx, fx.http.e.tenant, 0)
+	if err != nil {
+		t.Fatalf("measurement chain fetch: %v", err)
+	}
+	if len(chain) == 0 {
+		t.Fatal("measurement chain is unexpectedly empty")
+	}
+	chainHead, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil {
+		t.Fatalf("measurement head read: %v", err)
+	}
+	chainN := 100
+	start = time.Now()
+	for i := 0; i < chainN; i++ {
+		current, err := fx.serving.Chain(fx.http.ctx, fx.http.e.tenant, 0)
+		if err != nil {
+			t.Fatalf("measurement chain fetch: %v", err)
+		}
+		if err := fx.serving.VerifyChain(current, chainHead); err != nil {
+			t.Fatalf("measurement full-chain verify: %v", err)
+		}
+	}
+	chainTotal := time.Since(start)
+	digestN := 100
+	start = time.Now()
+	for i := 0; i < digestN; i++ {
+		if _, err := records.GoverningDigest(fx.http.ctx, fx.http.records, fx.http.e.tenant); err != nil {
+			t.Fatalf("measurement governing digest: %v", err)
+		}
+	}
+	digestTotal := time.Since(start)
 	const headN = 100
 	start = time.Now()
 	for i := 0; i < headN; i++ {
@@ -738,9 +773,8 @@ func drillRowMeasurements(t *testing.T, r *drillRig) string {
 		}
 	}
 	headTotal := time.Since(start)
-	// E-7: partition closure latency — the first release after a partition
-	// is refused, and the refusal latency bounds the gate's fail-closed
-	// response.
+	// E-7: record the first refusal separately. This is not positive drain
+	// latency and cannot establish transaction termination or resumption exclusion.
 	drillSignal(t, r, "measure-partition", "")
 	drillWait(t, r, "measure-partition")
 	pStart := time.Now()
@@ -749,9 +783,84 @@ func drillRowMeasurements(t *testing.T, r *drillRig) string {
 	drillSignal(t, r, "measure-reunite", "")
 	drillWait(t, r, "measure-reunite")
 	fx.http.call(t, "alice", http.MethodGet, path, "", 200)
-	return fmt.Sprintf("E-3 gated release mean %.2f ms (separate AC host over TCP, gate open steady state, 100 releases); E-5 Head mean %.2f ms; E-7 partition closure first-refusal %.0f ms (sustained closure evidenced by Q-27)",
+	// Refused governance creates a real intent/cancel pair, unlike transport
+	// failures that cannot append anything. Count exact durable chain deltas.
+	beforeCancels, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const cancelAttempts = 50
+	cancelStart := time.Now()
+	for i := 0; i < cancelAttempts; i++ {
+		if body := fx.http.call(t, "frank", http.MethodPost, membershipRevokePath(g.ID), "", 404); body != "{\"error\":\"not found\"}\n" {
+			t.Fatal("unsanitized governance refusal")
+		}
+	}
+	cancelTotal := time.Since(cancelStart)
+	cancelChain, err := fx.serving.Chain(fx.http.ctx, fx.http.e.tenant, beforeCancels.SlotHead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intents, cancels := 0, 0
+	for _, rec := range cancelChain {
+		switch rec.Kind {
+		case authority.KindIntent:
+			intents++
+		case authority.KindCancel:
+			var payload authority.CancelPayload
+			if json.Unmarshal(rec.Payload, &payload) != nil || payload.Reason != "governance_refused" {
+				t.Fatal("wrong cancellation disposition")
+			}
+			cancels++
+		default:
+			t.Fatal("refused governance advanced positioned authority")
+		}
+	}
+	afterCancels, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil || intents != cancelAttempts || cancels != cancelAttempts || afterCancels.AuthorityHead != beforeCancels.AuthorityHead || afterCancels.AuthorityHeadDigest != beforeCancels.AuthorityHeadDigest || afterCancels.SlotHead-beforeCancels.SlotHead != 2*cancelAttempts || len(afterCancels.UnresolvedIntents) != 0 {
+		t.Fatal("cancellation volume/numbering mismatch")
+	}
+	const proofN = 1000
+	proofStart := time.Now()
+	for i := 0; i < proofN; i++ {
+		proof := authority.SignLineageProof(fx.lineage, r.genesis.DeploymentID, fx.http.e.tenant, "head", authority.Digest{}, uint64(i+1))
+		if len(proof.Sig) != ed25519.SignatureSize {
+			t.Fatal("challenge signing failed")
+		}
+	}
+	proofTotal := time.Since(proofStart)
+	metrics := map[string]any{
+		"producer_sha": os.Getenv("PP10_PRODUCER_SHA"),
+		"topology":     "two PostgreSQL rollback domains plus separately provisioned mTLS AC; steady state on pgA",
+		"scale":        map[string]any{"chain_records": len(chain), "chain_verifications": chainN, "governing_digest_recomputes": digestN, "gated_protected_releases": gatedN, "head_challenges": headN, "transition_refusal_attempts": cancelAttempts, "durable_intent_records": intents, "durable_cancel_records": cancels, "proof_signatures": proofN},
+		"E-3":          map[string]any{"gated_release_mean_ms": float64(gatedTotal.Microseconds()) / float64(gatedN) / 1000, "full_chain_fetch_and_verify_mean_ms": float64(chainTotal.Microseconds()) / float64(chainN) / 1000, "governing_digest_mean_ms": float64(digestTotal.Microseconds()) / float64(digestN) / 1000, "note": "gated release is the complete authenticated request path, not isolated gate CPU; chain and digest are separate measured components"},
+		"E-5":          map[string]any{"head_challenge_mean_ms": float64(headTotal.Microseconds()) / float64(headN) / 1000, "transition_refusal_attempts": cancelAttempts, "transition_refusal_mean_ms": float64(cancelTotal.Microseconds()) / float64(cancelAttempts) / 1000, "durable_cancel_records": cancels, "durable_intent_records": intents, "request_proof_sign_mean_us": float64(proofTotal.Nanoseconds()) / float64(proofN) / 1000, "note": "Head signed challenge round trip separately measured from full request; proof signing CPU separately measured; governance refusals matched to exact durable intent/cancel volume and slot delta"},
+		"E-7":          map[string]any{"partition_first_refusal_ms": float64(partitionRefusal.Microseconds()) / 1000, "positive_drain_latency_ms": nil, "prepared_outcome": "Q-27 separately records the observed prepared-transaction refusal and explicit rollback/commit controls", "resumption_exclusion": "not measured by this first-refusal sample", "note": "first refusal is not drain latency; no positive D-15 timing claim"},
+	}
+	measurementPath := r.results + ".measurements.json"
+	measurementBytes, err := json.MarshalIndent(metrics, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	measurementFile, err := os.OpenFile(measurementPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatalf("create exclusive measurement receipt: %v", err)
+	}
+	if _, err = measurementFile.Write(append(measurementBytes, '\n')); err != nil {
+		_ = measurementFile.Close()
+		t.Fatalf("write measurement receipt: %v", err)
+	}
+	if err = measurementFile.Close(); err != nil {
+		t.Fatalf("close measurement receipt: %v", err)
+	}
+	t.Logf("PP10_DRILL_MEASUREMENTS %s", measurementBytes)
+	return fmt.Sprintf("E-3 full gated release mean %.2f ms, full-chain fetch+verify %.2f ms, governing digest %.2f ms (chain scale %d records); E-5 Head challenge mean %.2f ms and %d refused transitions with matched audit delta; E-7 first refusal %.2f ms, positive drain latency and resumption exclusion explicitly unmeasured",
 		float64(gatedTotal.Microseconds())/float64(gatedN)/1000,
+		float64(chainTotal.Microseconds())/float64(chainN)/1000,
+		float64(digestTotal.Microseconds())/float64(digestN)/1000,
+		len(chain),
 		float64(headTotal.Microseconds())/float64(headN)/1000,
+		cancelAttempts,
 		float64(partitionRefusal.Microseconds())/1000)
 }
 
@@ -786,5 +895,52 @@ func drillRowTwoOrg(t *testing.T, r *drillRig) string {
 	if !strings.Contains(stillB, "protected fixture body") {
 		t.Fatal("TWO-ORG: organization B closed with organization A")
 	}
-	return "two organizations on one AC and one PostgreSQL: independent markers, lineages and gate state; closing A leaves B serving exactly"
+	// Exercise independently configured organization-owned read policies in
+	// the shared fixture: tenant A permits 90 s; tenant B permits 30 s.
+	var limitA, limitB int
+	if err := orgA.http.e.st.DB.QueryRow(orgA.http.ctx, `SELECT max_seconds FROM synthetic_read_policies WHERE tenant_id=$1 AND project_id=$2 AND matter_id=$3`,
+		orgA.http.e.tenant, orgA.http.e.p1, orgA.http.matter).Scan(&limitA); err != nil {
+		t.Fatalf("TWO-ORG read policy A: %v", err)
+	}
+	if err := orgA.http.e.st.DB.QueryRow(orgA.http.ctx, `SELECT max_seconds FROM synthetic_read_policies WHERE tenant_id=$1 AND project_id=$2 AND matter_id=$3`,
+		orgA.http.e.otherTen, orgA.http.foreignProject, orgA.http.foreignMatter).Scan(&limitB); err != nil {
+		t.Fatalf("TWO-ORG read policy B: %v", err)
+	}
+	if limitA != 90 || limitB != 30 || limitA == limitB {
+		t.Fatalf("TWO-ORG policies not independently configured: A=%d B=%d", limitA, limitB)
+	}
+	requestA := readRequest(t, orgA.http, "dave", orgA.http.e.p1, orgA.http.matter, orgA.http.e.users["alice"], "lifecycle", 60)
+	requestB := readRequest(t, orgA.http, "B:zed", orgA.http.foreignProject, orgA.http.foreignMatter, orgA.http.foreignSubject, "audit", 30)
+	grantA := readApprove(t, orgA.http, "erin", requestA)
+	grantB := readApprove(t, orgA.http, "B:owner", requestB)
+	var grantLimitA, grantLimitB int
+	if err := orgA.http.e.st.DB.QueryRow(orgA.http.ctx, `SELECT extract(epoch FROM expires_at-approved_at)::int FROM synthetic_read_grants WHERE tenant_id=$1 AND id=$2`, orgA.http.e.tenant, grantA.ID).Scan(&grantLimitA); err != nil {
+		t.Fatalf("TWO-ORG grant A readback: %v", err)
+	}
+	if err := orgA.http.e.st.DB.QueryRow(orgA.http.ctx, `SELECT extract(epoch FROM expires_at-approved_at)::int FROM synthetic_read_grants WHERE tenant_id=$1 AND id=$2`, orgA.http.e.otherTen, grantB.ID).Scan(&grantLimitB); err != nil {
+		t.Fatalf("TWO-ORG grant B readback: %v", err)
+	}
+	if grantLimitA != 60 || grantLimitB != 30 {
+		t.Fatalf("TWO-ORG grant lifetimes leaked across policy: A=%d B=%d", grantLimitA, grantLimitB)
+	}
+	var requestsBefore int
+	if err := orgA.http.e.st.DB.QueryRow(orgA.http.ctx, `SELECT count(*) FROM synthetic_read_requests WHERE tenant_id=$1`, orgA.http.e.otherTen).Scan(&requestsBefore); err != nil {
+		t.Fatal(err)
+	}
+	tooLong := orgA.http.send(orgA.http.ctx, "B:zed", http.MethodPost, protectedReadsBase+"requests", readProjectionIntent(orgA.http.foreignProject, orgA.http.foreignMatter, orgA.http.foreignSubject, "audit", 31))
+	var refused records.SyntheticReadRequest
+	if err := json.Unmarshal(tooLong.Body.Bytes(), &refused); err != nil || tooLong.Code != http.StatusCreated || refused.ID != "" {
+		t.Fatalf("TWO-ORG B policy did not refuse 31-second request: status=%d err=%v", tooLong.Code, err)
+	}
+	var requestsAfter int
+	if err := orgA.http.e.st.DB.QueryRow(orgA.http.ctx, `SELECT count(*) FROM synthetic_read_requests WHERE tenant_id=$1`, orgA.http.e.otherTen).Scan(&requestsAfter); err != nil || requestsAfter != requestsBefore {
+		t.Fatalf("TWO-ORG refused request persisted: before=%d after=%d err=%v", requestsBefore, requestsAfter, err)
+	}
+	if got := orgA.http.call(t, "dave", http.MethodPost, protectedReadsBase+"requests", readProjectionIntent(orgA.http.foreignProject, orgA.http.foreignMatter, orgA.http.foreignSubject, "audit", 30), http.StatusNotFound); strings.Contains(got, orgA.http.foreignMatter) {
+		t.Fatal("TWO-ORG A disclosed B's scope in refusal")
+	}
+	if got := orgA.http.call(t, "B:zed", http.MethodPost, protectedReadsBase+"requests", readProjectionIntent(orgA.http.e.p1, orgA.http.matter, orgA.http.e.users["alice"], "lifecycle", 60), http.StatusNotFound); strings.Contains(got, orgA.http.matter) {
+		t.Fatal("TWO-ORG B disclosed A's scope in refusal")
+	}
+	return "two independently configured organizations on one AC: membership markers/lineages remain separate; 90s and 30s read policies yield exact 60s and 30s grants; B's 31s refusal writes no request; cross-organization scope probes disclose no fixture values; closing A leaves B serving exactly"
 }

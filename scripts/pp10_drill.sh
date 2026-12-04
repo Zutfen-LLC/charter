@@ -8,25 +8,73 @@
 #
 # Usage: scripts/pp10_drill.sh [row-id...]   (default: all rows)
 set -euo pipefail
+umask 077
 
 REPO=$(cd "$(dirname "$0")/.." && git rev-parse --show-toplevel)
-W=${PP10_DRILL_WORK:-/home/zutfen/charter-74-drill}
+BASE_W=${PP10_DRILL_WORK:-/home/zutfen/charter-74-drill}
 NET=charter74drill
 PGPW=${PP10_DRILL_PG_PASSWORD:-test}
 E=${PP10_DRILL_EVIDENCE:-/home/zutfen/charter-74-evidence}
 ROWS=${*:-}
+HEAD=$(git -C "$REPO" rev-parse HEAD)
+EXPECTED=${PP10_EXPECT_HEAD:-}
+if [ -z "$EXPECTED" ] || [ "$HEAD" != "$EXPECTED" ]; then
+  printf '[drill] expected-head pin required and must equal %s\n' "$HEAD" >&2
+  exit 2
+fi
+if [ -n "$(git -C "$REPO" status --porcelain=v1)" ]; then
+  printf '[drill] refusing dirty worktree: %s\\n' "$REPO" >&2
+  exit 2
+fi
+RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+W="$BASE_W/attempt-$RUN_ID"
+ACSTORE="$BASE_W/acstore-$RUN_ID"
+PRIVATE="$BASE_W/private-$RUN_ID"
+for resource in "$NET" drill-pgA drill-pgB drill-ac drill-go; do
+  if docker inspect "$resource" >/dev/null 2>&1; then
+    printf '[drill] refusing pre-existing resource: %s\\n' "$resource" >&2
+    exit 2
+  fi
+done
+OWN_NET=0
+OWN_PGA=0
+OWN_PGB=0
+OWN_AC=0
+OWN_GO=0
 
-mkdir -p "$W"/{markers,acstore,out,snaps,build-cache}
-rm -f "$W"/markers/*
+mkdir -p "$W"/{markers,public,out,snaps,build-cache,client-tls}
+mkdir -m 700 "$ACSTORE" "$PRIVATE"
+mkdir -m 700 "$PRIVATE/tls"
 # The AC store must start empty each run: the rig provisions it with fresh
 # operator keys (root-owned leftovers from prior runs are removed in-container).
-docker run --rm -v "$W/acstore":/store golang:1.26-bookworm sh -c 'rm -rf /store/*' >/dev/null 2>&1 || true
+test -z "$(docker ps -q --filter name=^/drill-ac$)"
 
+preserve_attempt() {
+  mkdir -p "$E"
+  ATTEMPT_E="$E/pp10-drill-$RUN_ID"
+  if ! mkdir -m 700 "$ATTEMPT_E" 2>/dev/null; then return 1; fi
+  printf '%s\n' "$HEAD" > "$ATTEMPT_E/producer.sha"
+  chmod 600 "$ATTEMPT_E/producer.sha"
+  for file in "$W"/out/*; do
+    [ -f "$file" ] || continue
+    file=$(basename "$file")
+    if [ -f "$W/out/$file" ]; then
+      cp -- "$W/out/$file" "$ATTEMPT_E/$file"
+      chmod 600 "$ATTEMPT_E/$file"
+    fi
+  done
+}
 cleanup() {
-  docker rm -f drill-go >/dev/null 2>&1 || true
-  docker rm -f drill-ac >/dev/null 2>&1 || true
-  docker rm -f drill-pgA drill-pgB >/dev/null 2>&1 || true
-  docker network rm "$NET" >/dev/null 2>&1 || true
+  for resource in drill-go drill-ac drill-pgA drill-pgB; do
+    if [ "$(docker inspect -f '{{ index .Config.Labels "pp10-run" }}' "$resource" 2>/dev/null || true)" = "$RUN_ID" ]; then
+      docker rm -f "$resource" >/dev/null 2>&1 || true
+    fi
+  done
+  if [ -n "${TESTPID:-}" ]; then wait "$TESTPID" 2>/dev/null || true; fi
+  preserve_attempt >/dev/null 2>&1 || true
+  if [ "$(docker network inspect -f '{{ index .Labels "pp10-run" }}' "$NET" 2>/dev/null || true)" = "$RUN_ID" ]; then
+    docker network rm "$NET" >/dev/null 2>&1 || true
+  fi
 }
 trap cleanup EXIT
 
@@ -43,14 +91,36 @@ wait_pg() {
   log "postgres $c did not become ready"; exit 1
 }
 
-docker network create "$NET" >/dev/null 2>&1 || true
+docker network create --label "pp10-run=$RUN_ID" "$NET" >/dev/null
+OWN_NET=1
 
-docker run -d --name drill-pgA --network "$NET" --network-alias pgA \
+# Create an attempt-local CA plus role-separated server/client certificates.
+# Private keys remain in the owner-only attempt directory and are never logged.
+openssl req -x509 -newkey rsa:3072 -nodes -days 1 -subj /CN=charter74-drill-ca \
+  -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+  -keyout "$PRIVATE/tls/ca-key.pem" -out "$PRIVATE/tls/ca.pem" >/dev/null 2>&1
+openssl req -newkey rsa:3072 -nodes -subj /CN=ac \
+  -keyout "$PRIVATE/tls/server-key.pem" -out "$PRIVATE/tls/server.csr" >/dev/null 2>&1
+printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nsubjectAltName=DNS:ac\nextendedKeyUsage=serverAuth\n' > "$PRIVATE/tls/server.ext"
+openssl x509 -req -in "$PRIVATE/tls/server.csr" -CA "$PRIVATE/tls/ca.pem" -CAkey "$PRIVATE/tls/ca-key.pem" \
+  -CAcreateserial -days 1 -extfile "$PRIVATE/tls/server.ext" -out "$PRIVATE/tls/server.pem" >/dev/null 2>&1
+openssl req -newkey rsa:3072 -nodes -subj /CN=charter74-drill-client \
+  -keyout "$PRIVATE/tls/client-key.pem" -out "$PRIVATE/tls/client.csr" >/dev/null 2>&1
+printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n' > "$PRIVATE/tls/client.ext"
+openssl x509 -req -in "$PRIVATE/tls/client.csr" -CA "$PRIVATE/tls/ca.pem" -CAkey "$PRIVATE/tls/ca-key.pem" \
+  -CAcreateserial -days 1 -extfile "$PRIVATE/tls/client.ext" -out "$PRIVATE/tls/client.pem" >/dev/null 2>&1
+chmod 600 "$PRIVATE/tls"/*-key.pem "$PRIVATE/tls/ca-key.pem"
+cp "$PRIVATE/tls/ca.pem" "$PRIVATE/tls/client.pem" "$PRIVATE/tls/client-key.pem" "$W/client-tls/"
+chmod 600 "$W/client-tls/"*
+
+docker run -d --name drill-pgA --label "pp10-run=$RUN_ID" --network "$NET" --network-alias pgA \
   -e POSTGRES_PASSWORD="$PGPW" -e POSTGRES_USER=charter -e POSTGRES_DB=charter \
   postgres:16 -c max_prepared_transactions=10 >/dev/null
-docker run -d --name drill-pgB --network "$NET" --network-alias pgB \
+OWN_PGA=1
+docker run -d --name drill-pgB --label "pp10-run=$RUN_ID" --network "$NET" --network-alias pgB \
   -e POSTGRES_PASSWORD="$PGPW" -e POSTGRES_USER=charter -e POSTGRES_DB=charter \
   postgres:16 -c max_prepared_transactions=10 >/dev/null
+OWN_PGB=1
 wait_pg drill-pgA
 wait_pg drill-pgB
 
@@ -74,12 +144,16 @@ handle() {
     keygen)
       local pub
       pub=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["operator_pub"])' "$W/markers/keygen.payload")
-      docker run -d --name drill-ac --network "$NET" --network-alias ac \
-        -v "$W/acstore":/store -v "$W/out":/ac \
+      docker run -d --name drill-ac --label "pp10-run=$RUN_ID" --network "$NET" --network-alias ac \
+        -v "$ACSTORE":/store -v "$W/out":/ac:ro -v "$PRIVATE/tls":/tls:ro \
         golang:1.26-bookworm /ac/charter-ac -store /store -addr :9091 \
-        -deployment charter74-drill -operator-key "$pub" >/dev/null
+        -deployment charter74-drill -operator-key "$pub" \
+        -tls-cert /tls/server.pem -tls-key /tls/server-key.pem -tls-client-ca /tls/ca.pem >/dev/null
+      OWN_AC=1
       sleep 2
-      log "charter-ac host provisioned"
+      docker cp drill-ac:/store/genesis.json "$W/public/genesis.json" >/dev/null
+      chmod 600 "$W/public/genesis.json"
+      log "charter-ac host provisioned with verified mTLS; only public genesis shared"
       ;;
     q07-snapshot|q08-snapshot)
       SNAP=${name%%-*}
@@ -115,12 +189,12 @@ for role in payload["roles"]:
     grant = f" GRANT {group} TO {role['name']};" if group else ""
     sql = f"BEGIN; CREATE ROLE {role['name']} LOGIN PASSWORD '{role['password']}';{grant} EXCEPTION WHEN duplicate_object THEN NULL; END;"
     sql = "DO $$ " + f"BEGIN CREATE ROLE {role['name']} LOGIN PASSWORD '{role['password']}';{grant} EXCEPTION WHEN duplicate_object THEN NULL; END $$;"
-    if os.environ.get("PP10_DEBUG"):
-        print(f"create role {role['name']} pw={role['password']!r}")
-    subprocess.run(["docker", "exec", "drill-pgB", "psql", "-U", "charter", "-d", "charter", "-c", sql], check=True, stdout=subprocess.DEVNULL)
+    created = subprocess.run(["docker", "exec", "drill-pgB", "psql", "-U", "charter", "-d", "charter", "-c", sql], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if created.returncode != 0:
+        raise SystemExit("role provisioning failed (diagnostic suppressed)")
     probe = subprocess.run(["docker", "exec", "-e", f"PGPASSWORD={role['password']}", "drill-pgB", "psql", "-U", role["name"], "-d", "postgres", "-h", "pgB", "-tAc", "SELECT 1"], capture_output=True, text=True)
     if probe.returncode != 0:
-        print(f"ROLE AUTH PROBE FAILED for {role['name']}: {probe.stderr.strip()}")
+        raise SystemExit("role authentication probe failed (diagnostic suppressed)")
 chk = subprocess.run(["docker", "exec", "drill-pgB", "psql", "-U", "charter", "-d", "charter", "-tAc", "SELECT rolname FROM pg_roles WHERE rolname LIKE 'charter_syn_%'"], capture_output=True, text=True)
 print(f"roles right after creation: {chk.stdout.strip()!r} err={chk.stderr.strip()!r}")
 print("roles created on pgB")
@@ -151,6 +225,7 @@ PY
       log "unknown marker: $name"; return 1
       ;;
   esac
+  rm -f "$W/markers/$name.request"
   touch "$W/markers/$name.done"
 }
 
@@ -169,19 +244,22 @@ if [ -n "$ROWS" ]; then
   RUNARGS="$RUNARGS/$(echo "$ROWS" | tr ' ' '|')"
 fi
 
-docker run --rm --name drill-go --network "$NET" \
+OWN_GO=1
+docker run --rm --name drill-go --label "pp10-run=$RUN_ID" --network "$NET" \
   -v "$REPO":/src -v /home/zutfen/go/pkg/mod:/mods -v "$W/build-cache":/cache \
-  -v "$W":/work -w /src \
+  -v "$W":/work -v "$W/client-tls":/tls:ro -w /src \
   -e GOTOOLCHAIN=local -e GOMODCACHE=/mods -e GOCACHE=/cache -e GOPROXY=off -e HOME=/cache \
-  -e "CHARTER_TEST_DATABASE_URL=postgres://charter:${PGPW}@pgA:5432/charter?sslmode=disable" \
-  -e "PP10_DRILL_AC_URL=http://ac:9091" \
-  -e "PP10_DRILL_STORE=/work/acstore" \
+  -e "CHARTER_TEST_DATABASE_URL=postgres://charter:***@pgA:5432/charter?sslmode=disable" \
+  -e "PP10_DRILL_AC_URL=https://ac:9091" \
+  -e "PP10_DRILL_STORE=/work/public" \
   -e "PP10_DRILL_MARKERS=/work/markers" \
+  -e "PP10_DRILL_TLS_DIR=/tls" \
+  -e "PP10_PRODUCER_SHA=$HEAD" \
+  -e "PP10_EXPECT_SOURCE_HEAD=$HEAD" \
   -e "PP10_DRILL_RESULTS=/work/out/drill-results.json" \
-  -e "PP10_DRILL_COPY_URL=postgres://charter:${PGPW}@pgB:5432/charter_copy?sslmode=disable" \
-  -e "PP10_DEBUG=${PP10_DEBUG:-}" \
+  -e "PP10_DRILL_COPY_URL=postgres://charter:***@pgB:5432/charter_copy?sslmode=disable" \
   golang:1.26-bookworm \
-  go test -tags "pp10continuity pp10drill" -count=1 -timeout 30m $RUNARGS ./internal/server/ \
+  go test -json -tags "pp10continuity pp10drill" -count=1 -timeout 30m $RUNARGS ./internal/server/ \
   >"$W/out/drill-test.log" 2>&1 &
 TESTPID=$!
 
@@ -190,15 +268,15 @@ while kill -0 $TESTPID 2>/dev/null; do
     [ -e "$req" ] || continue
     name=$(basename "$req" .request)
     if [ ! -e "$W/markers/$name.done" ]; then
-      handle "$name" || exit 1
+      handle "$name" || { log "controller action failed; EXIT cleanup will retain the attempt"; exit 1; }
     fi
   done
   sleep 0.3
 done
-wait $TESTPID || { log "drill test FAILED"; tail -40 "$W/out/drill-test.log"; exit 1; }
-log "drill test completed"
-
-mkdir -p "$E"
-cp "$W/out/drill-results.json" "$E/pp10-drill-results.json" 2>/dev/null || true
-cp "$W/out/drill-test.log" "$E/pp10-drill-test.log"
-log "results retained in $E"
+if ! wait "$TESTPID"; then
+  preserve_attempt
+  log "drill test FAILED; attempt retained at $ATTEMPT_E"
+  exit 1
+fi
+preserve_attempt
+log "drill test completed; attempt retained at $ATTEMPT_E"
