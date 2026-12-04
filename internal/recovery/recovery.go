@@ -96,6 +96,41 @@ func (s *Service) Admission(ctx context.Context, tenant string) (string, uint64,
 	return id, gen, nil
 }
 
+func (s *Service) recoveryAdmission(ctx context.Context, tenant, recoveryID string, generation uint64) (authority.RecoveryAdmissionPayload, error) {
+	h, err := s.AC.Head(ctx, tenant)
+	if err != nil {
+		return authority.RecoveryAdmissionPayload{}, err
+	}
+	if !h.RecoveryActive || h.ControlSlot.Kind != "recovery" || h.ControlSlot.ID != recoveryID || h.ControlSlot.Generation != generation {
+		return authority.RecoveryAdmissionPayload{}, errors.New("recovery admission is not the active owner")
+	}
+	chain, err := s.AC.Chain(ctx, tenant, 0)
+	if err != nil {
+		return authority.RecoveryAdmissionPayload{}, err
+	}
+	if err = s.AC.VerifyChain(chain, h); err != nil {
+		return authority.RecoveryAdmissionPayload{}, err
+	}
+	var found *authority.RecoveryAdmissionPayload
+	for _, rec := range chain {
+		if rec.Kind != authority.KindRecoveryAdmission {
+			continue
+		}
+		var payload authority.RecoveryAdmissionPayload
+		if json.Unmarshal(rec.Payload, &payload) == nil && payload.RecoveryID == recoveryID && payload.Generation == generation {
+			if found != nil {
+				return authority.RecoveryAdmissionPayload{}, errors.New("recovery admission identity is ambiguous")
+			}
+			x := payload
+			found = &x
+		}
+	}
+	if found == nil {
+		return authority.RecoveryAdmissionPayload{}, errors.New("authenticated recovery admission not found")
+	}
+	return *found, nil
+}
+
 // DrainOptions carries the operator's signed declaration. This library has no
 // operator-identity verification key for this declaration; callers must only
 // set TerminationVerified after verifying the custody-signed external proof.
@@ -126,7 +161,14 @@ func (s *Service) Drain(ctx context.Context, tenant, recoveryID string, opts Dra
 		_ = s.audit(ctx, tenant, "drain", "deny", []byte("proof unavailable"))
 		return nil, e
 	}
-	if !h.RecoveryActive || slot.ID != recoveryID || slot.Kind != "recovery" || opts.OldLineageDigest == authority.ZeroDigest || !opts.EngineTerminated || !opts.TerminationVerified || len(opts.Evidence) == 0 {
+	if slot.Kind != "recovery" || slot.ID != recoveryID || !h.RecoveryActive || slot.Generation == 0 {
+		return deny(errors.New("recovery admission is not the active owner"))
+	}
+	admission, err := s.recoveryAdmission(ctx, tenant, recoveryID, slot.Generation)
+	if err != nil {
+		return deny(err)
+	}
+	if opts.OldLineageDigest != admission.PriorLineage || opts.OldLineageDigest == authority.ZeroDigest || !opts.EngineTerminated || !opts.TerminationVerified || len(opts.Evidence) == 0 || !json.Valid(opts.Evidence) {
 		return deny(errors.New("positive drain proof unavailable; recovery remains closed"))
 	}
 	var prepared, idle int
@@ -153,7 +195,8 @@ func (s *Service) Drain(ctx context.Context, tenant, recoveryID string, opts Dra
 	}
 	e := drainEvidence{Lineage: opts.OldLineageDigest, DatabaseID: sysid, Generation: slot.Generation, Prepared: prepared, IdleInTransaction: idle, Declaration: opts}
 	b, _ := json.Marshal(e)
-	if err = s.audit(ctx, tenant, "drain", "allow", b); err != nil {
+	d := digest(b)
+	if _, err = s.PG.Exec(ctx, `INSERT INTO synthetic_recovery_audit(tenant_id,action,outcome,detail_digest,recovery_id,generation,evidence_payload) VALUES($1,'drain','allow',$2,$3,$4,$5)`, tenant, d[:], recoveryID, slot.Generation, b); err != nil {
 		return nil, err
 	}
 	return b, nil
@@ -197,6 +240,44 @@ func (s *Service) CaptureAndFence(ctx context.Context, tenant, recoveryID string
 	}
 	if err = s.AC.VerifyChain(chain, h); err != nil {
 		return nil, err
+	}
+	if !h.RecoveryActive || h.ControlSlot.Kind != "recovery" || h.ControlSlot.ID != recoveryID || h.ControlSlot.Generation != generation {
+		return nil, errors.New("recovery fence refused: admission ownership changed")
+	}
+	admission, err := s.recoveryAdmission(ctx, tenant, recoveryID, generation)
+	if err != nil {
+		return nil, err
+	}
+	var proofBytes, proofDigest []byte
+	if err = tx.QueryRow(ctx, `SELECT evidence_payload,detail_digest FROM synthetic_recovery_audit WHERE tenant_id=$1 AND action='drain' AND outcome='allow' AND recovery_id=$2 AND generation=$3 ORDER BY id DESC LIMIT 1`, tenant, recoveryID, generation).Scan(&proofBytes, &proofDigest); err != nil {
+		return nil, errors.New("recovery fence refused: successful drain proof is absent for this admission")
+	}
+	proofHash := digest(proofBytes)
+	if !equalBytes(proofDigest, proofHash[:]) {
+		return nil, errors.New("recovery fence refused: persisted drain proof digest mismatch")
+	}
+	var proof drainEvidence
+	if json.Unmarshal(proofBytes, &proof) != nil || proof.Generation != generation || proof.Lineage != admission.PriorLineage || proof.Prepared != 0 || proof.IdleInTransaction != 0 ||
+		proof.Declaration.OldLineageDigest != admission.PriorLineage || !proof.Declaration.EngineTerminated || !proof.Declaration.TerminationVerified || len(proof.Declaration.Evidence) == 0 || !json.Valid(proof.Declaration.Evidence) {
+		return nil, errors.New("recovery fence refused: persisted drain proof does not bind the admitted lineage")
+	}
+	var liveSysID string
+	if err = tx.QueryRow(ctx, `SELECT system_identifier::text FROM pg_control_system()`).Scan(&liveSysID); err != nil || liveSysID != proof.DatabaseID {
+		return nil, errors.New("recovery fence refused: database identity differs from verified drain")
+	}
+	var livePrepared, liveIdle int
+	if err = tx.QueryRow(ctx, `SELECT count(*) FROM pg_prepared_xacts`).Scan(&livePrepared); err != nil {
+		return nil, err
+	}
+	excl := "'-'"
+	if DrainIdleExcludePrefix != "" {
+		excl = "'" + DrainIdleExcludePrefix + "%'"
+	}
+	if err = tx.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE state='idle in transaction' AND pid<>pg_backend_pid() AND application_name NOT LIKE `+excl).Scan(&liveIdle); err != nil {
+		return nil, err
+	}
+	if livePrepared != 0 || liveIdle != 0 {
+		return nil, errors.New("recovery fence refused: database transaction census changed after drain")
 	}
 	var ackRec *authority.Record
 	gap := make([]authority.Record, 0)
@@ -304,19 +385,19 @@ func (s *Service) Step(ctx context.Context, tenant, recoveryID, fenceID string, 
 		}
 	}
 	if progress != nil {
-		// Idempotent success only when the recorded prepare binds the
-		// exact step being retried: same generation, fence, operation and
-		// projected digests. A different step reusing the ID is refused,
-		// never reported as complete.
+		// Progress is an AC fact, not proof that this PostgreSQL image still
+		// contains the corresponding receipt. A restored image can be behind
+		// the AC cursor, so reconcile the committed receipt and live state below.
 		if prepPayloadFound == nil {
 			return errors.New("recovery: replay progress without a matching prepare")
 		}
-		if prepPayloadFound.Generation != bind.Generation || prepPayloadFound.FenceID != fenceID || progress.FenceID != fenceID ||
+		if prepPayloadFound.Generation != bind.Generation || prepPayloadFound.FenceID != fenceID || progress.Generation != bind.Generation || progress.FenceID != fenceID ||
+			progress.PrepareDigest != prep.Digest || progress.AfterDigest != step.AfterDigest || progress.IntentID != step.IntentID || progress.Disposition != step.Disposition ||
+			prepPayloadFound.StepIndex != step.Index || prepPayloadFound.Predecessor != step.Predecessor || prepPayloadFound.SourceIntentID != step.IntentID ||
 			prepPayloadFound.Operation != step.Operation || prepPayloadFound.BeforeDigest != step.BeforeDigest || prepPayloadFound.AfterDigest != step.AfterDigest ||
-			prepPayloadFound.StepIndex != step.Index {
+			prepPayloadFound.Rationale != step.Rationale || !equalJSON(prepPayloadFound.Affected, step.Affected) {
 			return errors.New("recovery: replayed step id does not bind the requested step")
 		}
-		return nil
 	}
 	// The tenant fence serializes replay mutation: writer exclusion is held
 	// BEFORE the prepare is appended (§9.4 — same ordering as the capture),
@@ -401,6 +482,12 @@ func (s *Service) Step(ctx context.Context, tenant, recoveryID, fenceID string, 
 		return errors.New("fresh receipt readback mismatch")
 	}
 	pd := authority.ReplayProgressPayload{RecoveryID: recoveryID, Generation: bind.Generation, FenceID: fenceID, StepID: step.ID, PrepareDigest: prepDigest, ReceiptDigest: digest(append(append([]byte(nil), gotPrepare...), gotAfter...)), AfterDigest: step.AfterDigest, IntentID: step.IntentID, Disposition: step.Disposition}
+	if progress != nil {
+		if progress.ReceiptDigest != pd.ReceiptDigest {
+			return errors.New("recovery: restored receipt does not match authenticated replay progress")
+		}
+		return nil
+	}
 	_, _, err = s.append(ctx, tenant, authority.KindReplayProgress, 0, authority.Digest{}, pd, bind)
 	if err != nil {
 		return err

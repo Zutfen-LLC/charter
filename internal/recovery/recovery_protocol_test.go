@@ -227,6 +227,150 @@ func TestRecoveryHappyPathCompletesAndClears(t *testing.T) {
 	}
 }
 
+func TestCaptureRequiresSuccessfulDrainBoundToAdmission(t *testing.T) {
+	ctx := context.Background()
+	svc, ac, tenant := recoveryProtocolFixture(t)
+	head, err := ac.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, generation, err := svc.Admission(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = svc.CaptureAndFence(ctx, tenant, id, generation); err == nil {
+		t.Fatal("capture/fence accepted without a persisted successful drain for this admission")
+	}
+	chain, err := ac.Chain(ctx, tenant, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rec := range chain {
+		if rec.Kind == authority.KindRecoveryFence {
+			t.Fatal("recovery fence appended without a successful drain")
+		}
+	}
+	current, err := ac.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.ControlSlot.Kind != "recovery" || current.ControlSlot.ID != id || current.ControlSlot.Generation != generation || head.ActiveLineage == authority.ZeroDigest {
+		t.Fatalf("refusal did not preserve exact active admission: %+v", current.ControlSlot)
+	}
+}
+
+func TestRecoveryProgressDoesNotAcceptRestoredEarlierCursor(t *testing.T) {
+	ctx := context.Background()
+	svc, ac, tenant := recoveryProtocolFixture(t)
+	head, err := ac.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := startRecoveryThroughStep(t, svc, head.ActiveLineage, tenant)
+
+	// Model a restore to the authenticated pre-step cursor: both the exact
+	// mutation and its local receipt disappear, while AC prepare/progress stay.
+	if _, err = svc.PG.Exec(ctx, `ALTER TABLE synthetic_recovery_steps DISABLE TRIGGER recovery_step_immutable`); err != nil {
+		t.Fatalf("disable receipt immutability for restore simulation: %v", err)
+	}
+	if _, err = svc.PG.Exec(ctx, `DELETE FROM synthetic_recovery_steps WHERE tenant_id=$1 AND recovery_id=$2 AND step_id=$3`, tenant, run.id, run.step.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = svc.PG.Exec(ctx, `ALTER TABLE synthetic_recovery_steps ENABLE TRIGGER recovery_step_immutable`); err != nil {
+		t.Fatalf("restore receipt immutability: %v", err)
+	}
+	if _, err = svc.PG.Exec(ctx, `ALTER TABLE synthetic_grant_invalidations DISABLE TRIGGER grant_invalidation_immutable`); err != nil {
+		t.Fatalf("disable invalidation immutability for restore simulation: %v", err)
+	}
+	if _, err = svc.PG.Exec(ctx, `DELETE FROM synthetic_grant_invalidations WHERE tenant_id=$1 AND recovery_id=$2`, tenant, run.id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = svc.PG.Exec(ctx, `ALTER TABLE synthetic_grant_invalidations ENABLE TRIGGER grant_invalidation_immutable`); err != nil {
+		t.Fatalf("restore invalidation immutability: %v", err)
+	}
+	before, err := records.GoverningDigest(ctx, svc.PG, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before != run.step.BeforeDigest {
+		t.Fatalf("restore simulation did not recover exact before-state: got=%s want=%s", before, run.step.BeforeDigest)
+	}
+
+	if err = svc.Step(ctx, tenant, run.id, run.capture.FenceID, run.step); err != nil {
+		t.Fatalf("resume prepared step after authenticated earlier cursor: %v", err)
+	}
+	var receiptCount, invalidationCount int
+	if err = svc.PG.QueryRow(ctx, `SELECT count(*) FROM synthetic_recovery_steps WHERE tenant_id=$1 AND recovery_id=$2 AND step_id=$3`, tenant, run.id, run.step.ID).Scan(&receiptCount); err != nil {
+		t.Fatal(err)
+	}
+	if err = svc.PG.QueryRow(ctx, `SELECT count(*) FROM synthetic_grant_invalidations WHERE tenant_id=$1 AND recovery_id=$2`, tenant, run.id).Scan(&invalidationCount); err != nil {
+		t.Fatal(err)
+	}
+	after, err := records.GoverningDigest(ctx, svc.PG, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if receiptCount != 1 || invalidationCount != 1 || after != run.step.AfterDigest {
+		t.Fatalf("replay did not restore exact state: receipts=%d invalidations=%d digest=%s want=%s", receiptCount, invalidationCount, after, run.step.AfterDigest)
+	}
+}
+
+func TestRecoveryNoOpStepsUseDistinctReceiptsAtIdenticalDigest(t *testing.T) {
+	ctx := context.Background()
+	svc, ac, tenant := recoveryProtocolFixture(t)
+	head, err := ac.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, generation, err := svc.Admission(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = svc.Drain(ctx, tenant, id, DrainOptions{OldLineageDigest: head.ActiveLineage, EngineTerminated: true, TerminationVerified: true, Evidence: json.RawMessage(`{"custody_receipt":"no-op-control"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	capture, err := svc.CaptureAndFence(ctx, tenant, id, generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := records.GoverningDigest(ctx, svc.PG, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := StepPlan{ID: "omitted-approval", Index: 0, Operation: "no_op", BeforeDigest: before, AfterDigest: before, Affected: raw(map[string]any{"source_record": "approval-1", "expected": "absent"}), Rationale: "plan-bound omission"}
+	if err = svc.Step(ctx, tenant, id, capture.FenceID, first); err != nil {
+		t.Fatalf("first plan-bound no-op: %v", err)
+	}
+	second := StepPlan{ID: "revoke-omitted-approval", Index: 1, Predecessor: first.ID, Operation: "no_op", BeforeDigest: before, AfterDigest: before, Affected: raw(map[string]any{"source_record": "revoke-1", "target": first.ID}), Rationale: "predecessor projection remains absent"}
+	if err = svc.Step(ctx, tenant, id, capture.FenceID, second); err != nil {
+		t.Fatalf("second plan-bound no-op: %v", err)
+	}
+	var receiptCount int
+	if err = svc.PG.QueryRow(ctx, `SELECT count(*) FROM synthetic_recovery_steps WHERE tenant_id=$1 AND recovery_id=$2 AND after_digest=$3`, tenant, id, before[:]).Scan(&receiptCount); err != nil {
+		t.Fatal(err)
+	}
+	if receiptCount != 2 {
+		t.Fatalf("identical-digest no-op receipts=%d, want 2 distinct step receipts", receiptCount)
+	}
+	chain, err := ac.Chain(ctx, tenant, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	progress := map[string]authority.ReplayProgressPayload{}
+	for _, rec := range chain {
+		if rec.Kind != authority.KindReplayProgress {
+			continue
+		}
+		var p authority.ReplayProgressPayload
+		if json.Unmarshal(rec.Payload, &p) == nil && p.RecoveryID == id {
+			progress[p.StepID] = p
+		}
+	}
+	if len(progress) != 2 || progress[first.ID].AfterDigest != before || progress[second.ID].AfterDigest != before || progress[first.ID].ReceiptDigest == progress[second.ID].ReceiptDigest {
+		t.Fatalf("no-op progress failed identity/digest separation: rows=%d", len(progress))
+	}
+}
+
 func TestRecoveryStepResumeIsIdempotent(t *testing.T) {
 	ctx := context.Background()
 	svc, ac, tenant := recoveryProtocolFixture(t)

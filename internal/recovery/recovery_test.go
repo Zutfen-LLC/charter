@@ -86,6 +86,34 @@ func TestConstructorRequiresOperatorPeer(t *testing.T) {
 	}
 }
 
+func TestDrainRefusesLineageNotBoundByAdmission(t *testing.T) {
+	ctx := context.Background()
+	svc, ac, tenant := recoveryProtocolFixture(t)
+	head, err := ac.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _, err := svc.Admission(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrong := authority.Digest{9}
+	if wrong == head.ActiveLineage {
+		t.Fatal("fixture lineage collided with mismatch control")
+	}
+	_, err = svc.Drain(ctx, tenant, id, DrainOptions{OldLineageDigest: wrong, EngineTerminated: true, TerminationVerified: true, Evidence: json.RawMessage(`{"custody_receipt":"wrong-lineage"}`)})
+	if err == nil {
+		t.Fatal("drain accepted proof naming a lineage other than the admitted prior lineage")
+	}
+	var n int
+	if err = svc.PG.QueryRow(ctx, `SELECT count(*) FROM synthetic_recovery_audit WHERE tenant_id=$1 AND action='drain' AND outcome='allow' AND recovery_id=$2`, tenant, id).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("mismatched proof persisted as successful drain: rows=%d", n)
+	}
+}
+
 func TestDrainRefusesUnprovenTermination(t *testing.T) {
 	pool := testdb.New(t)
 	tenant, err := (&store.Store{DB: pool}).CreateTenant(context.Background(), "https://fixture.invalid", "recovery-test", "recovery fixture")
