@@ -932,17 +932,12 @@ func pp10AuditFaultBoundaries(t *testing.T, fx *pp10ContinuityFixture, before pp
 	records.MembershipAuditFault = func() string { return "commit" }
 	commitBody := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
 	afterCommit := fx.counts()
-	// Suppressed insert: the release succeeds but the durable allow row is
-	// missing — detectable in the census, never silently accepted.
-	records.MembershipAuditFault = func() string { return "suppressed" }
-	suppressedBody := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 200)
-	afterSuppressed := fx.counts()
 	records.MembershipAuditFault = nil
-	if strings.Contains(insertBody, "protected fixture body") || strings.Contains(commitBody, "protected fixture body") || !strings.Contains(suppressedBody, "protected fixture body") {
-		t.Fatalf("Q-14 disclosure boundaries: insert=%q commit=%q suppressed=%q", insertBody, commitBody, suppressedBody)
+	if insertBody != "{\"error\":\"unavailable\"}\n" || commitBody != "{\"error\":\"unavailable\"}\n" {
+		t.Fatalf("Q-14 audit failures were not sanitized: insert=%q commit=%q", insertBody, commitBody)
 	}
-	if afterInsert.Allow != before.Allow || afterCommit.Allow != before.Allow || afterSuppressed.Allow != before.Allow {
-		t.Fatalf("Q-14 durable allow escaped a faulted audit: %d/%d/%d vs %d", afterInsert.Allow, afterCommit.Allow, afterSuppressed.Allow, before.Allow)
+	if afterInsert.Allow != before.Allow || afterCommit.Allow != before.Allow {
+		t.Fatalf("Q-14 durable allow escaped a faulted audit: %d/%d vs %d", afterInsert.Allow, afterCommit.Allow, before.Allow)
 	}
 	// Unwritable continuity audit during a closed refusal: the sanitized
 	// 503 stands regardless.
@@ -961,7 +956,7 @@ func pp10AuditFaultBoundaries(t *testing.T, fx *pp10ContinuityFixture, before pp
 	row.Scenario, row.Readiness, row.HTTPStatus = "audit insert/commit failure, suppressed insert, unwritable refusal audit", "ready; then closed", 200
 	row.ProtectedOutput = true
 	row.AuditDelta = pp10AuditDelta(after, before)
-	row.Qualification, row.Note = "PASS", "insert and commit failures serve no bytes with zero durable allow; the suppressed insert is detected by the census rather than accepted; the closed refusal stands with the continuity audit unwritable (sanitized 503, signal only)"
+	row.Qualification, row.Note = "PASS", "insert and commit failures serve no bytes with zero durable allow; silent database-level suppression is exercised by the registered Q-14-surfaces supplement; the closed refusal stands with the continuity audit unwritable (sanitized 503, signal only)"
 	return row
 }
 
