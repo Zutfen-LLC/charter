@@ -133,11 +133,11 @@ PY
       echo "post-restore sysid: $(docker exec drill-pgB psql -U charter -d charter -tAc 'SELECT system_identifier::text FROM pg_control_system()')"
       log "pgA dumped and restored to pgB:charter_copy"
       ;;
-    partition)
+    partition|measure-partition)
       docker network disconnect "$NET" drill-ac >/dev/null
       log "AC host partitioned from the network"
       ;;
-    reunite)
+    reunite|measure-reunite)
       docker network connect --alias ac "$NET" drill-ac >/dev/null
       sleep 1
       log "AC host reattached"

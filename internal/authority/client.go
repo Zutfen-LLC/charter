@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	"net"
 	"net/http"
 	"sync/atomic"
@@ -35,7 +34,12 @@ type Client struct {
 func NewClient(endpoint, deployment string, genesis Digest, verifyingKey ed25519.PublicKey, transport http.RoundTripper) *Client {
 	c := &Client{endpoint: endpoint, deployment: deployment, genesis: genesis, verifyingKey: verifyingKey, nonce: atomic.Uint64{}}
 	c.http = &http.Client{Transport: transport, Timeout: 4 * time.Second}
-	c.nonce.Store(rand.Uint64())
+	// The nonce is seeded from wall time, not randomness: a restarted
+	// client's first nonce must exceed the previous client's high-water or
+	// the AC's replay protection would refuse every other restart (~50%
+	// with a random seed). Wall time is monotonic in practice and a
+	// replayed peer still carries a nonce below the high-water.
+	c.nonce.Store(uint64(time.Now().UnixNano()))
 	return c
 }
 

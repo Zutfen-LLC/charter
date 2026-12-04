@@ -740,13 +740,13 @@ func drillRowMeasurements(t *testing.T, r *drillRig) string {
 	// E-7: partition closure latency — the first release after a partition
 	// is refused, and the refusal latency bounds the gate's fail-closed
 	// response.
-	drillSignal(t, r, "partition", "")
-	drillWait(t, r, "partition")
+	drillSignal(t, r, "measure-partition", "")
+	drillWait(t, r, "measure-partition")
 	pStart := time.Now()
 	fx.http.call(t, "alice", http.MethodGet, path, "", 503)
 	partitionRefusal := time.Since(pStart)
-	drillSignal(t, r, "reunite", "")
-	drillWait(t, r, "reunite")
+	drillSignal(t, r, "measure-reunite", "")
+	drillWait(t, r, "measure-reunite")
 	fx.http.call(t, "alice", http.MethodGet, path, "", 200)
 	return fmt.Sprintf("E-3 gated release mean %.2f ms (separate AC host over TCP, gate open steady state, 100 releases); E-5 Head mean %.2f ms; E-7 partition closure first-refusal %.0f ms (sustained closure evidenced by Q-27)",
 		float64(gatedTotal.Microseconds())/float64(gatedN)/1000,
