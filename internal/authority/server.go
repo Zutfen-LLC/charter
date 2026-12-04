@@ -31,20 +31,20 @@ type ControlSlot struct {
 
 // HeadInfo is everything a gate needs to evaluate C1–C8 (§5.4).
 type HeadInfo struct {
-	GenesisDigest       Digest    `json:"genesis_digest"`
-	SlotHead            uint64    `json:"slot_head"`
-	AuthorityHead       uint64    `json:"authority_head"`
-	AuthorityHeadDigest Digest    `json:"authority_head_digest"`
-	AttestationHead     bool      `json:"attestation_head"` // head record is a recovery attestation
-	PostRecoveryDigest  Digest    `json:"post_recovery_digest,omitempty"`
-	UnresolvedIntents   []string  `json:"unresolved_intents"`
-	ActiveLineage       Digest    `json:"active_lineage"` // zero while fenced/pending
-	PendingLineage      Digest    `json:"pending_lineage,omitempty"`
-	LineageStatus       string    `json:"lineage_status"` // active|fenced|superseded|never_granted|unauthenticated
+	GenesisDigest       Digest      `json:"genesis_digest"`
+	SlotHead            uint64      `json:"slot_head"`
+	AuthorityHead       uint64      `json:"authority_head"`
+	AuthorityHeadDigest Digest      `json:"authority_head_digest"`
+	AttestationHead     bool        `json:"attestation_head"` // head record is a recovery attestation
+	PostRecoveryDigest  Digest      `json:"post_recovery_digest,omitempty"`
+	UnresolvedIntents   []string    `json:"unresolved_intents"`
+	ActiveLineage       Digest      `json:"active_lineage"` // zero while fenced/pending
+	PendingLineage      Digest      `json:"pending_lineage,omitempty"`
+	LineageStatus       string      `json:"lineage_status"` // active|fenced|superseded|never_granted|unauthenticated
 	ControlSlot         ControlSlot `json:"control_slot"`
-	RecoveryActive      bool      `json:"recovery_active"`
-	CompletionRoot      Digest    `json:"completion_root"`
-	CompletionCount     uint64    `json:"completion_count"`
+	RecoveryActive      bool        `json:"recovery_active"`
+	CompletionRoot      Digest      `json:"completion_root"`
+	CompletionCount     uint64      `json:"completion_count"`
 }
 
 // PeerAuth carries one authenticated peer class per request (§5.4).
@@ -137,19 +137,19 @@ func forbiddenf(format string, args ...any) error {
 }
 
 type tenantState struct {
-	records        []*Record
-	authorityHead  uint64
-	headDigest     Digest
-	intents        map[string]*Record // intent_id -> unresolved intent record
-	lineageIndex   map[Digest]uint64  // lineage digest -> slot of its grant
-	activeLineage  Digest
-	pendingGrant   Digest
-	priorLineage   Digest
-	slot           ControlSlot
-	openPrepare    *Record
-	completionRoot Digest
+	records         []*Record
+	authorityHead   uint64
+	headDigest      Digest
+	intents         map[string]*Record // intent_id -> unresolved intent record
+	lineageIndex    map[Digest]uint64  // lineage digest -> slot of its grant
+	activeLineage   Digest
+	pendingGrant    Digest
+	priorLineage    Digest
+	slot            ControlSlot
+	openPrepare     *Record
+	completionRoot  Digest
 	completionCount uint64
-	lastNonce      map[Digest]uint64
+	lastNonce       map[Digest]uint64
 }
 
 // Server is the authority checkpoint: append-only, fsynced, read back,
@@ -889,4 +889,3 @@ func (s *Server) Serve(ln net.Listener) error { return http.Serve(ln, s.Handler(
 
 // Genesis returns the pinned genesis identity.
 func (s *Server) Genesis() Genesis { return s.genesis }
-

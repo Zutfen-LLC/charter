@@ -18,17 +18,35 @@ import (
 // is deliberately not an option for the ordinary or historical server and
 // is not selectable through request data, an environment variable, or a CLI.
 func NewSyntheticInspection(ctx context.Context, verifier *oidc.Verifier, identityDB *pgxpool.Pool, service *records.Service, readback records.SyntheticReadback) (http.Handler, error) {
-	return newSyntheticServer(ctx, verifier, identityDB, service, readback, false)
+	return newSyntheticServer(ctx, verifier, identityDB, service, readback, false, nil)
 }
 
 // NewSyntheticProtectedReads explicitly composes the disposable P05 profile.
 // It is not selectable through request data, configuration or the CLI.
 func NewSyntheticProtectedReads(ctx context.Context, verifier *oidc.Verifier, identityDB *pgxpool.Pool, service *records.Service, readback records.SyntheticReadback) (http.Handler, error) {
-	return newSyntheticServer(ctx, verifier, identityDB, service, readback, true)
+	return newSyntheticServer(ctx, verifier, identityDB, service, readback, true, nil)
 }
 
-func newSyntheticServer(ctx context.Context, verifier *oidc.Verifier, identityDB *pgxpool.Pool, service *records.Service, readback records.SyntheticReadback, protectedReads bool) (http.Handler, error) {
-	inspection, err := records.NewSyntheticInspectionStore(service, readback)
+// NewSyntheticProtectedReadsGated composes the P05 profile with the
+// protected-read continuity gate (I-3/I-5). The AC must be reachable with
+// the pinned genesis at construction or the composition refuses outright
+// (composition-startup-refusal semantics, §10). Like the ungated profile it
+// is not selectable through request data, configuration or the CLI.
+func NewSyntheticProtectedReadsGated(ctx context.Context, verifier *oidc.Verifier, identityDB *pgxpool.Pool, service *records.Service, readback records.SyntheticReadback, gate *records.AuthorityGate) (http.Handler, error) {
+	if gate == nil {
+		return nil, records.ErrSyntheticUnavailable
+	}
+	return newSyntheticServer(ctx, verifier, identityDB, service, readback, true, gate)
+}
+
+func newSyntheticServer(ctx context.Context, verifier *oidc.Verifier, identityDB *pgxpool.Pool, service *records.Service, readback records.SyntheticReadback, protectedReads bool, gate *records.AuthorityGate) (http.Handler, error) {
+	var inspection *records.SyntheticInspection
+	var err error
+	if gate != nil {
+		inspection, err = records.NewGatedSyntheticInspectionStore(ctx, service, readback, gate)
+	} else {
+		inspection, err = records.NewSyntheticInspectionStore(service, readback)
+	}
 	if err != nil || verifier == nil {
 		return nil, records.ErrSyntheticUnavailable
 	}

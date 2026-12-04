@@ -38,6 +38,7 @@ type SyntheticEventSet struct {
 type SyntheticInspection struct {
 	service  *Service
 	readback SyntheticReadback
+	gate     *AuthorityGate
 }
 
 // A known selection whose coverage cannot be established. Preserve the
@@ -52,6 +53,23 @@ func NewSyntheticInspectionStore(service *Service, readback SyntheticReadback) (
 		return nil, ErrSyntheticUnavailable
 	}
 	return &SyntheticInspection{service: service, readback: readback}, nil
+}
+
+// NewGatedSyntheticInspectionStore additionally mounts the protected-read
+// continuity gate (I-3/I-5). The AC must be reachable with the pinned
+// genesis at construction or the composition refuses outright
+// (#71 composition-startup-refusal semantics); a per-tenant closure is
+// reported as closed, not as a startup failure (§10).
+func NewGatedSyntheticInspectionStore(ctx context.Context, service *Service, readback SyntheticReadback, gate *AuthorityGate) (*SyntheticInspection, error) {
+	store, err := NewSyntheticInspectionStore(service, readback)
+	if err != nil || gate == nil {
+		return nil, ErrSyntheticUnavailable
+	}
+	if err := gate.Startup(ctx); err != nil {
+		return nil, err
+	}
+	store.gate = gate
+	return store, nil
 }
 
 func (s *SyntheticInspection) transaction(ctx context.Context, p store.Principal, op func(context.Context, pgx.Tx, store.Principal) error) error {
@@ -80,6 +98,20 @@ func (s *SyntheticInspection) transaction(ctx context.Context, p store.Principal
 	}
 	if !active {
 		return ErrNotFound
+	}
+	if s.gate != nil {
+		s.resolveOutstanding(ctx, p.TenantID)
+		snap, gerr := s.gate.evaluate(ctx, tx, p.TenantID)
+		if gerr != nil {
+			// Every closed gate state refuses with the sanitized body, no
+			// protected output and no allow row (§7.3); the tenant-scoped
+			// refusal is committed to the continuity ledger.
+			gateRefusalAudit(ctx, tx, p.TenantID, snap.state, snap.head)
+			if tx.Commit(ctx) != nil {
+				return ErrSyntheticUnavailable
+			}
+			return ErrGateClosed
+		}
 	}
 	var refusal syntheticAuditedRefusal
 	if err := op(ctx, tx, p); err != nil && !errors.As(err, &refusal) {

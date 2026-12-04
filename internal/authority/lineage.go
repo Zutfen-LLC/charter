@@ -70,19 +70,19 @@ func LoadLineageKey(path string) (*LineageKey, error) {
 // Nonces must be strictly increasing per lineage so a captured proof cannot
 // be replayed against the AC.
 type LineageProof struct {
-	PublicKey string    `json:"public_key"` // ed25519 public key, hex
-	BootNonce [16]byte  `json:"boot_nonce"`
-	Nonce     uint64    `json:"nonce"`
-	Sig       []byte    `json:"sig"` // ed25519 over the proof frame
+	PublicKey string   `json:"public_key"` // ed25519 public key, hex
+	BootNonce [16]byte `json:"boot_nonce"`
+	Nonce     uint64   `json:"nonce"`
+	Sig       []byte   `json:"sig"` // ed25519 over the proof frame
 }
 
 type proofFrame struct {
-	Domain     string   `json:"domain"`
-	Deployment string   `json:"deployment"`
-	Tenant     string   `json:"tenant"`
-	Op         string   `json:"op"`
-	Lineage    Digest   `json:"lineage"`
-	Nonce      uint64   `json:"nonce"`
+	Domain     string `json:"domain"`
+	Deployment string `json:"deployment"`
+	Tenant     string `json:"tenant"`
+	Op         string `json:"op"`
+	Lineage    Digest `json:"lineage"`
+	Nonce      uint64 `json:"nonce"`
 }
 
 func (p *LineageProof) frame(deployment, tenant, op string) []byte {

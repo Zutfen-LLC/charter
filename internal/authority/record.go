@@ -28,20 +28,20 @@ import (
 type Kind string
 
 const (
-	KindIntent                  Kind = "intent"
-	KindCancel                  Kind = "cancel"
-	KindApprove                 Kind = "approve"
-	KindRevoke                  Kind = "revoke"
-	KindEpochAdvance            Kind = "epoch_advance"
-	KindRecoveryAttestation     Kind = "recovery_attestation"
-	KindLineageGrant            Kind = "lineage_grant"
-	KindLineageFence            Kind = "lineage_fence"
-	KindLineageHandoffComplete  Kind = "lineage_handoff_complete"
-	KindRecoveryAdmission       Kind = "recovery_admission"
-	KindRecoveryFence           Kind = "recovery_fence"
-	KindReplayPrepare           Kind = "replay_prepare"
-	KindReplayProgress          Kind = "replay_progress"
-	KindRecoveryComplete        Kind = "recovery_complete"
+	KindIntent                 Kind = "intent"
+	KindCancel                 Kind = "cancel"
+	KindApprove                Kind = "approve"
+	KindRevoke                 Kind = "revoke"
+	KindEpochAdvance           Kind = "epoch_advance"
+	KindRecoveryAttestation    Kind = "recovery_attestation"
+	KindLineageGrant           Kind = "lineage_grant"
+	KindLineageFence           Kind = "lineage_fence"
+	KindLineageHandoffComplete Kind = "lineage_handoff_complete"
+	KindRecoveryAdmission      Kind = "recovery_admission"
+	KindRecoveryFence          Kind = "recovery_fence"
+	KindReplayPrepare          Kind = "replay_prepare"
+	KindReplayProgress         Kind = "replay_progress"
+	KindRecoveryComplete       Kind = "recovery_complete"
 )
 
 // IsAuthority reports whether the kind occupies a position (§5.5).
@@ -90,11 +90,11 @@ func hash(b ...[]byte) Digest {
 // Genesis is pinned in the serving configuration and is the first link of
 // every tenant chain (§5.1, T2, T3).
 type Genesis struct {
-	DeploymentID string    `json:"deployment_id"`
-	VerifyingKey string    `json:"verifying_key"` // ed25519 public key, hex
-	OperatorKey  string    `json:"operator_key"`  // guarded operator public key, hex
-	CreatedAt    string    `json:"created_at"`
-	GenesisDigest Digest   `json:"genesis_digest"`
+	DeploymentID  string `json:"deployment_id"`
+	VerifyingKey  string `json:"verifying_key"` // ed25519 public key, hex
+	OperatorKey   string `json:"operator_key"`  // guarded operator public key, hex
+	CreatedAt     string `json:"created_at"`
+	GenesisDigest Digest `json:"genesis_digest"`
 }
 
 // DigestOf computes the genesis digest over its identity fields.
@@ -113,7 +113,7 @@ type Record struct {
 	PrevDigest      Digest          `json:"prev_digest"`
 	Payload         json.RawMessage `json:"payload"`
 	GoverningDigest Digest          `json:"governing_digest,omitempty"` // authority records
-	CompletionRoot  Digest          `json:"completion_root,omitempty"` // authority records
+	CompletionRoot  Digest          `json:"completion_root,omitempty"`  // authority records
 	DBBinding       string          `json:"db_binding,omitempty"`
 	Digest          Digest          `json:"digest"`
 	Signature       []byte          `json:"signature"`
@@ -165,16 +165,16 @@ func (r *Record) Sign(priv ed25519.PrivateKey) {
 // TransitionPayload is the full transition payload carried by intent
 // records and bound by the authority records that resolve them.
 type TransitionPayload struct {
-	Kind       string          `json:"kind"`       // approve|revoke|epoch_advance
-	SubKind    string          `json:"sub_kind,omitempty"` // disable|re-enable|remap
-	GrantTable string          `json:"grant_table,omitempty"`
-	GrantID    string          `json:"grant_id,omitempty"`
-	ActorID    string          `json:"actor_id,omitempty"`
-	RequestedBy string         `json:"requested_by,omitempty"`
-	ProjectID  string          `json:"project_id,omitempty"`
-	MatterID   string          `json:"matter_id,omitempty"`
-	Applied    json.RawMessage `json:"applied,omitempty"` // exact replayable values
-	IntentID   string          `json:"intent_id,omitempty"` // set on resolving records
+	Kind        string          `json:"kind"`               // approve|revoke|epoch_advance
+	SubKind     string          `json:"sub_kind,omitempty"` // disable|re-enable|remap
+	GrantTable  string          `json:"grant_table,omitempty"`
+	GrantID     string          `json:"grant_id,omitempty"`
+	ActorID     string          `json:"actor_id,omitempty"`
+	RequestedBy string          `json:"requested_by,omitempty"`
+	ProjectID   string          `json:"project_id,omitempty"`
+	MatterID    string          `json:"matter_id,omitempty"`
+	Applied     json.RawMessage `json:"applied,omitempty"`   // exact replayable values
+	IntentID    string          `json:"intent_id,omitempty"` // set on resolving records
 }
 
 // IntentPayload is the Phase-0 pending fence.
@@ -225,11 +225,11 @@ type LineageHandoffCompletePayload struct {
 
 // RecoveryAdmissionPayload exclusively owns the tenant for a recovery.
 type RecoveryAdmissionPayload struct {
-	RecoveryID  string `json:"recovery_id"`
-	Generation  uint64 `json:"generation"`
+	RecoveryID   string `json:"recovery_id"`
+	Generation   uint64 `json:"generation"`
 	PriorLineage Digest `json:"prior_lineage"`
-	ActorID     string `json:"actor_id,omitempty"`
-	ImageClaim  string `json:"image_claim,omitempty"`
+	ActorID      string `json:"actor_id,omitempty"`
+	ImageClaim   string `json:"image_claim,omitempty"`
 }
 
 // RecoveryFencePayload binds the verified baseline and gap capture (§9.3).
@@ -266,59 +266,59 @@ type ReplayPreparePayload struct {
 // ReplayProgressPayload records the committed PG receipt for one step and
 // atomically resolves a named intent with its prepared disposition.
 type ReplayProgressPayload struct {
-	RecoveryID   string `json:"recovery_id"`
-	Generation   uint64 `json:"generation"`
-	FenceID      string `json:"fence_id"`
-	StepID       string `json:"step_id"`
+	RecoveryID    string `json:"recovery_id"`
+	Generation    uint64 `json:"generation"`
+	FenceID       string `json:"fence_id"`
+	StepID        string `json:"step_id"`
 	PrepareDigest Digest `json:"prepare_digest"`
 	ReceiptDigest Digest `json:"receipt_digest"`
-	AfterDigest  Digest `json:"after_digest"`
-	IntentID     string `json:"intent_id,omitempty"`
-	Disposition  string `json:"disposition,omitempty"` // completed_in_recovery|not_carried_forward|subject_absent|already_effect|governance_refused
+	AfterDigest   Digest `json:"after_digest"`
+	IntentID      string `json:"intent_id,omitempty"`
+	Disposition   string `json:"disposition,omitempty"` // completed_in_recovery|not_carried_forward|subject_absent|already_effect|governance_refused
 }
 
 // RecoveryAttestationPayload is the positioned R7 attestation (§9.2).
 type RecoveryAttestationPayload struct {
-	RecoveryID          string          `json:"recovery_id"`
-	FenceID             string          `json:"fence_id"`
-	Generation          uint64          `json:"generation"`
-	GapFrom             uint64          `json:"gap_from"`
-	GapTo               uint64          `json:"gap_to"`
-	DispositionDigest   Digest          `json:"disposition_digest"`
-	PostRecoveryDigest  Digest          `json:"post_recovery_digest"`
-	AuditGapDigest      Digest          `json:"audit_gap_digest"`
-	RetainedDigest      Digest          `json:"retained_digest"`
-	InvalidatedDigest   Digest          `json:"invalidated_digest"`
-	NewLineage          Digest          `json:"new_lineage,omitempty"`
+	RecoveryID           string          `json:"recovery_id"`
+	FenceID              string          `json:"fence_id"`
+	Generation           uint64          `json:"generation"`
+	GapFrom              uint64          `json:"gap_from"`
+	GapTo                uint64          `json:"gap_to"`
+	DispositionDigest    Digest          `json:"disposition_digest"`
+	PostRecoveryDigest   Digest          `json:"post_recovery_digest"`
+	AuditGapDigest       Digest          `json:"audit_gap_digest"`
+	RetainedDigest       Digest          `json:"retained_digest"`
+	InvalidatedDigest    Digest          `json:"invalidated_digest"`
+	NewLineage           Digest          `json:"new_lineage,omitempty"`
 	CompletionProvenance json.RawMessage `json:"completion_provenance,omitempty"`
-	IntentID            string          `json:"intent_id,omitempty"`
+	IntentID             string          `json:"intent_id,omitempty"`
 }
 
 // RecoveryCompletePayload is the terminal durable completion (§9.4).
 type RecoveryCompletePayload struct {
-	RecoveryID         string `json:"recovery_id"`
-	Generation         uint64 `json:"generation"`
-	FenceID            string `json:"fence_id"`
+	RecoveryID          string `json:"recovery_id"`
+	Generation          uint64 `json:"generation"`
+	FenceID             string `json:"fence_id"`
 	AttestationPosition uint64 `json:"attestation_position"`
-	AttestationDigest  Digest `json:"attestation_digest"`
-	CompletionID       string `json:"completion_id"`
-	ReceiptDigest      Digest `json:"receipt_digest"`
-	AuditID            string `json:"audit_id,omitempty"`
-	PriorRoot          Digest `json:"prior_root"`
-	NewRoot            Digest `json:"new_root"`
-	ImageGeneration    string `json:"image_generation,omitempty"`
+	AttestationDigest   Digest `json:"attestation_digest"`
+	CompletionID        string `json:"completion_id"`
+	ReceiptDigest       Digest `json:"receipt_digest"`
+	AuditID             string `json:"audit_id,omitempty"`
+	PriorRoot           Digest `json:"prior_root"`
+	NewRoot             Digest `json:"new_root"`
+	ImageGeneration     string `json:"image_generation,omitempty"`
 }
 
 // CompletionTuple is the domain-separated tuple folded into the root.
 type CompletionTuple struct {
-	RecoveryID         string `json:"recovery_id"`
-	FenceID            string `json:"fence_id"`
+	RecoveryID          string `json:"recovery_id"`
+	FenceID             string `json:"fence_id"`
 	AttestationPosition uint64 `json:"attestation_position"`
-	AttestationDigest  Digest `json:"attestation_digest"`
-	CompletionID       string `json:"completion_id"`
-	ReceiptDigest      Digest `json:"receipt_digest"`
-	AuditID            string `json:"audit_id"`
-	ImageGeneration    string `json:"image_generation"`
+	AttestationDigest   Digest `json:"attestation_digest"`
+	CompletionID        string `json:"completion_id"`
+	ReceiptDigest       Digest `json:"receipt_digest"`
+	AuditID             string `json:"audit_id"`
+	ImageGeneration     string `json:"image_generation"`
 }
 
 // FoldRoot extends a prior completion root with one completion tuple.

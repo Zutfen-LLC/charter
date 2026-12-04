@@ -45,6 +45,12 @@ func (c *Client) WithLineage(k *LineageKey) *Client { c.lineage = k; return c }
 // WithOperator binds the guarded operator credential (D-8).
 func (c *Client) WithOperator(k *OperatorKey) *Client { c.operator = k; return c }
 
+// Deployment returns the pinned deployment identity (T3).
+func (c *Client) Deployment() string { return c.deployment }
+
+// Genesis returns the pinned genesis digest (T2).
+func (c *Client) Genesis() Digest { return c.genesis }
+
 // UnixTransport dials a local AC socket (development/CI only; D-1).
 func UnixTransport(path string) http.RoundTripper {
 	return &http.Transport{
@@ -123,6 +129,9 @@ func (c *Client) Head(ctx context.Context, tenant string) (HeadInfo, error) {
 	err = c.post(ctx, "/head", &HeadRequest{Peer: peer, TenantID: tenant}, &info)
 	var api *APIError
 	if errors.As(err, &api) && api.Head != nil {
+		if api.Head.GenesisDigest != c.genesis {
+			return *api.Head, &APIError{Code: "forbidden", Detail: "genesis mismatch"}
+		}
 		return *api.Head, err
 	}
 	if err != nil {

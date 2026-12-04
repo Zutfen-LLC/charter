@@ -1,0 +1,369 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package records
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+
+	"github.com/Zutfen-LLC/charter/internal/authority"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// GateState is the per-tenant continuity gate state (§10).
+type GateState string
+
+const (
+	GateOpenCurrent      GateState = "OPEN_CURRENT"
+	GateClosedUnverified GateState = "CLOSED_UNVERIFIED"
+	GateClosedTransition GateState = "CLOSED_TRANSITION"
+	GateClosedConflict   GateState = "CLOSED_CONFLICT"
+	GateClosedLineage    GateState = "CLOSED_LINEAGE"
+	GateRecoveryPending  GateState = "RECOVERY_PENDING"
+)
+
+// ErrGateClosed is the sanitized public refusal for every closed gate
+// state; it maps to the existing unavailable response (D-6) and carries no
+// protected detail.
+var ErrGateClosed = ErrSyntheticUnavailable
+
+// AuthorityGate is the fail-closed continuity gate (I-3): evaluated inside
+// the shared tenant-fence transaction after syntheticActive, before the
+// operation, on every protected release (D-5: C5 per release).
+type AuthorityGate struct {
+	client *authority.Client
+}
+
+// NewAuthorityGate binds the gate to a serving-lineage AC client.
+func NewAuthorityGate(client *authority.Client) *AuthorityGate {
+	return &AuthorityGate{client: client}
+}
+
+// gateSnapshot is the evaluated state plus the markers the caller needs.
+type gateSnapshot struct {
+	state           GateState
+	head            authority.HeadInfo
+	position, acked uint64
+	ackedDigest     authority.Digest
+	completionRoot  authority.Digest
+	chain           []authority.Record
+}
+
+type authorityMarkers struct {
+	position       uint64
+	acked          uint64
+	ackedDigest    authority.Digest
+	completionRoot authority.Digest
+	present        bool
+}
+
+func readAuthorityMarkers(ctx context.Context, tx pgx.Tx, tenant string) (authorityMarkers, error) {
+	var m authorityMarkers
+	var digest, root []byte
+	err := tx.QueryRow(ctx, `SELECT position, acked_position, acked_digest, completion_root
+		FROM synthetic_authority_position WHERE tenant_id=$1`, tenant).
+		Scan(&m.position, &m.acked, &digest, &root)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return m, nil
+	}
+	if err != nil {
+		return m, err
+	}
+	m.present = true
+	if len(digest) != 32 || len(root) != 32 {
+		return m, errors.New("synthetic authority markers malformed")
+	}
+	copy(m.ackedDigest[:], digest)
+	copy(m.completionRoot[:], root)
+	return m, nil
+}
+
+// governingDigestRows are the canonical authority-bearing row sets of §5.1
+// (D-5: all applicable authority-bearing fields, not only counters). The
+// same canonical function binds every authority record and every C5
+// recompute — it is the single definition of the rows-to-marker binding.
+const governingDomain = "pp10-governing-v1"
+
+var governingQueries = []string{
+	`SELECT id::text||'|'||COALESCE((floor(extract(epoch from revoked_at)*1000000))::text,'')
+	 FROM synthetic_inspection_requests WHERE tenant_id=$1 ORDER BY id`,
+	`SELECT id::text||'|'||COALESCE((floor(extract(epoch from revoked_at)*1000000))::text,'')
+	 FROM synthetic_membership_grants WHERE tenant_id=$1 ORDER BY id`,
+	`SELECT id::text||'|'||COALESCE((floor(extract(epoch from revoked_at)*1000000))::text,'')
+	 FROM synthetic_read_grants WHERE tenant_id=$1 ORDER BY id`,
+	`SELECT grant_table||'|'||grant_id::text||'|'||recovery_id||'|'||reason
+	 FROM synthetic_grant_invalidations WHERE tenant_id=$1 ORDER BY grant_table, grant_id`,
+	`SELECT id::text||'|'||protected_membership_epoch::text
+	 FROM users WHERE tenant_id=$1 ORDER BY id`,
+	`SELECT id::text||'|'||protected_membership_epoch::text||'|'||matter_id::text
+	 FROM projects WHERE tenant_id=$1 ORDER BY id`,
+}
+
+// GoverningDigest computes the canonical governing digest of the tenant's
+// authority-bearing rows as visible inside the caller's transaction.
+func GoverningDigest(ctx context.Context, tx pgx.Tx, tenant string) (authority.Digest, error) {
+	h := sha256.New()
+	h.Write([]byte(governingDomain))
+	h.Write([]byte{0})
+	h.Write([]byte(tenant))
+	h.Write([]byte{0})
+	for _, q := range governingQueries {
+		rows, err := tx.Query(ctx, q, tenant)
+		if err != nil {
+			return authority.Digest{}, err
+		}
+		for rows.Next() {
+			var line string
+			if err := rows.Scan(&line); err != nil {
+				rows.Close()
+				return authority.Digest{}, err
+			}
+			h.Write([]byte(line))
+			h.Write([]byte{'\n'})
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return authority.Digest{}, err
+		}
+		rows.Close()
+	}
+	var d authority.Digest
+	copy(d[:], h.Sum(nil))
+	return d, nil
+}
+
+// bindGenesis performs the first-boot genesis binding (I-5): a tenant with
+// no markers and an empty acknowledged chain binds position 0 to the pinned
+// genesis digest. It refuses to bind anything else.
+func (g *AuthorityGate) bindGenesis(ctx context.Context, tx pgx.Tx, tenant string, head authority.HeadInfo) error {
+	if head.AuthorityHead != 0 || len(head.UnresolvedIntents) != 0 {
+		return errors.New("synthetic authority genesis binding refused: chain is not empty")
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO synthetic_authority_position(tenant_id,position,acked_position,acked_digest)
+		VALUES ($1,0,0,$2) ON CONFLICT (tenant_id) DO NOTHING`, tenant, head.GenesisDigest[:]); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE instance SET deployment_id=$1 WHERE deployment_id IS NULL`, g.client.Deployment()); err != nil {
+		return err
+	}
+	return nil
+}
+
+// gateRefusalAudit writes the tenant-scoped continuity refusal ledger row
+// (the durable `unknown/authority_unproven` signal of §7.3; Q rows count
+// this ledger). Best-effort: an unwritable ledger never widens access.
+func gateRefusalAudit(ctx context.Context, tx pgx.Tx, tenant string, state GateState, head authority.HeadInfo) {
+	detail, err := json.Marshal([]any{string(state), head.AuthorityHead, head.AuthorityHeadDigest.String()})
+	if err != nil {
+		return
+	}
+	sum := sha256.Sum256(detail)
+	_, _ = tx.Exec(ctx, `INSERT INTO synthetic_recovery_audit(tenant_id,action,outcome,detail_digest)
+		VALUES ($1,'refusal','unknown',$2)`, tenant, sum[:])
+}
+
+// evaluate runs C1–C8 inside the caller's tenant-fence transaction (§5.3,
+// §7.3). It performs no writes except the first-boot genesis binding.
+func (g *AuthorityGate) evaluate(ctx context.Context, tx pgx.Tx, tenant string) (*gateSnapshot, error) {
+	head, err := g.client.Head(ctx, tenant)
+	snap := &gateSnapshot{head: head}
+	headFailed := err != nil
+	classify := func() error {
+		m, err := readAuthorityMarkers(ctx, tx, tenant)
+		if err != nil {
+			snap.state = GateClosedUnverified
+			return ErrGateClosed
+		}
+		snap.position, snap.acked, snap.ackedDigest, snap.completionRoot = m.position, m.acked, m.ackedDigest, m.completionRoot
+
+		// C8 first: an active recovery admission/fence closes every lineage.
+		if head.ControlSlot.Kind == "recovery" || head.RecoveryActive {
+			snap.state = GateRecoveryPending
+			return ErrGateClosed
+		}
+		// C7: the caller's lineage must be the active binding; the AC
+		// rejects the gated read for any other lineage with a snapshot.
+		if headFailed {
+			snap.state = GateClosedLineage
+			return ErrGateClosed
+		}
+		if !m.present {
+			if head.AuthorityHead == 0 && len(head.UnresolvedIntents) == 0 && head.LineageStatus == "active" {
+				if err := g.bindGenesis(ctx, tx, tenant, head); err != nil {
+					snap.state = GateClosedUnverified
+					return ErrGateClosed
+				}
+				snap.acked = 0
+				copy(snap.ackedDigest[:], head.GenesisDigest[:])
+				copy(snap.completionRoot[:], head.CompletionRoot[:])
+			} else {
+				// Never bootstrapped against a non-empty chain: conflict,
+				// never re-bootstrapped from PostgreSQL rows (Q-10).
+				snap.state = GateClosedConflict
+				return ErrGateClosed
+			}
+		}
+
+		// C6 (fence) and C1 (pending), distinguished from conflict by
+		// whether the chain suffix is this image's in-flight work.
+		pending := m.position > m.acked
+		if len(head.UnresolvedIntents) > 0 || pending {
+			explained := (head.AuthorityHead == m.acked && !pending) ||
+				(head.AuthorityHead == m.position && pending)
+			if explained {
+				snap.state = GateClosedTransition
+			} else {
+				snap.state = GateClosedConflict
+			}
+			return ErrGateClosed
+		}
+		// C2: PostgreSQL is behind the acknowledged history (the restore
+		// case), or ahead of the AC (lost chain).
+		if head.AuthorityHead != m.acked {
+			snap.state = GateClosedConflict
+			return ErrGateClosed
+		}
+		// C3: digest agreement at the acknowledged position; position 0 is
+		// the pinned genesis.
+		expected := head.AuthorityHeadDigest
+		if m.acked == 0 {
+			expected = head.GenesisDigest
+		}
+		if m.ackedDigest != expected {
+			snap.state = GateClosedConflict
+			return ErrGateClosed
+		}
+		// C4: the full chain from genesis verifies under the pinned key.
+		chain, cerr := g.client.Chain(ctx, tenant, 0)
+		if cerr != nil {
+			snap.state = GateClosedUnverified
+			return ErrGateClosed
+		}
+		snap.chain = chain
+		if err := g.client.VerifyChain(chain, head); err != nil {
+			snap.state = GateClosedConflict
+			return ErrGateClosed
+		}
+		// C5 (per release, D-5): the live rows must be the rows that
+		// produced the acknowledged position. An empty fresh chain binds
+		// its rows at genesis (the position-0 digest).
+		want := head.AuthorityHeadDigest
+		if head.AttestationHead {
+			want = head.PostRecoveryDigest
+		}
+		got, derr := GoverningDigest(ctx, tx, tenant)
+		if derr != nil || got != want {
+			snap.state = GateClosedConflict
+			return ErrGateClosed
+		}
+		// C8: exact completion-history agreement, never a numeric >=.
+		if err := verifyCompletionLedger(ctx, tx, tenant, chain, head, m); err != nil {
+			snap.state = GateClosedConflict
+			return ErrGateClosed
+		}
+		snap.state = GateOpenCurrent
+		return nil
+	}
+	if err != nil {
+		// Head itself failed: unverified (unreachable/timing out/genesis
+		// mismatch) or, with a snapshot, lineage/recovery classification.
+		var api *authority.APIError
+		if errors.As(err, &api) && (api.Code == "forbidden" || api.Code == "cas_stale") {
+			return snap, classify()
+		}
+		snap.state = GateClosedUnverified
+		return snap, ErrGateClosed
+	}
+	return snap, classify()
+}
+
+// verifyCompletionLedger is C8's receipt/audit check: every completed
+// recovery in the chain has an exact control acknowledgment row in this
+// image, and the cumulative root agrees (no unchecked >=, §9.4).
+func verifyCompletionLedger(ctx context.Context, tx pgx.Tx, tenant string, chain []authority.Record, head authority.HeadInfo, m authorityMarkers) error {
+	want := map[uint64]authority.Digest{}
+	for i := range chain {
+		r := &chain[i]
+		if r.Kind != authority.KindRecoveryComplete {
+			continue
+		}
+		var p authority.RecoveryCompletePayload
+		if err := json.Unmarshal(r.Payload, &p); err != nil {
+			return err
+		}
+		want[p.AttestationPosition] = p.AttestationDigest
+	}
+	if uint64(len(want)) != head.CompletionCount {
+		return errors.New("completion count disagrees with the chain")
+	}
+	rows, err := tx.Query(ctx, `SELECT position, record_digest, completion_root FROM synthetic_control_acknowledgments WHERE tenant_id=$1`, tenant)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	got := map[uint64]authority.Digest{}
+	for rows.Next() {
+		var pos uint64
+		var digest, root []byte
+		if err := rows.Scan(&pos, &digest, &root); err != nil {
+			return err
+		}
+		if len(digest) != 32 {
+			return errors.New("control acknowledgment digest malformed")
+		}
+		var d authority.Digest
+		copy(d[:], digest)
+		got[pos] = d
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(got) != len(want) {
+		return errors.New("control acknowledgment ledger disagrees with the chain")
+	}
+	for pos, digest := range want {
+		if got[pos] != digest {
+			return errors.New("control acknowledgment mismatch")
+		}
+	}
+	if m.completionRoot != head.CompletionRoot {
+		return errors.New("completion root disagrees with the head")
+	}
+	return nil
+}
+
+// Startup is the I-5 constructor check: the AC must be reachable with the
+// pinned genesis; the constructor refuses otherwise (matching #71's
+// composition-startup-refusal semantics).
+func (g *AuthorityGate) Startup(ctx context.Context) error {
+	_, err := g.client.Head(ctx, "startup-probe")
+	if err == nil {
+		return nil
+	}
+	var api *authority.APIError
+	if errors.As(err, &api) && api.Head != nil && api.Head.GenesisDigest != g.client.Genesis() {
+		// The AC answered from a different genesis: refuse outright.
+		return ErrSyntheticUnavailable
+	}
+	if errors.As(err, &api) {
+		// The AC answered for this deployment (forbidden probes carry the
+		// matching genesis snapshot); reachable is all Startup proves.
+		return nil
+	}
+	return ErrSyntheticUnavailable
+}
+
+// GateStateFor reports the per-tenant gate state for readiness (I-5). It
+// never mutates: a closed tenant is reported, not failed (§10).
+func (g *AuthorityGate) GateStateFor(ctx context.Context, pool *pgxpool.Pool, tenant string) GateState {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return GateClosedUnverified
+	}
+	defer tx.Rollback(context.Background()) //nolint:errcheck
+	snap, _ := g.evaluate(ctx, tx, tenant)
+	return snap.state
+}

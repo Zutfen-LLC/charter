@@ -78,7 +78,7 @@ func bootstrapHandoff(t *testing.T, c *Client, tenant string, lineage Digest, ge
 		Kind: KindLineageGrant, TenantID: tenant, Position: 1, GoverningDigest: Digest{1},
 		ExpectedSlot: 2, ExpectedAuthorityHead: 0,
 		Admission: &AdmissionBinding{Kind: "handoff", ID: "h1", Generation: generation},
-		Payload: mustJSON(t, LineageGrantPayload{HandoffID: "h1", Generation: generation, NewLineage: lineage, FencedLineage: ZeroDigest}),
+		Payload:   mustJSON(t, LineageGrantPayload{HandoffID: "h1", Generation: generation, NewLineage: lineage, FencedLineage: ZeroDigest}),
 	})
 	if err != nil {
 		t.Fatalf("grant: %v", err)
@@ -86,7 +86,7 @@ func bootstrapHandoff(t *testing.T, c *Client, tenant string, lineage Digest, ge
 	_, _, err = c.Append(ctx, &AppendRequest{
 		Kind: KindLineageHandoffComplete, TenantID: tenant, ExpectedSlot: 3, ExpectedAuthorityHead: 1,
 		Admission: &AdmissionBinding{Kind: "handoff", ID: "h1", Generation: generation},
-		Payload: mustJSON(t, LineageHandoffCompletePayload{HandoffID: "h1", Generation: generation, GrantPosition: grant.Position, GrantDigest: grant.Digest}),
+		Payload:   mustJSON(t, LineageHandoffCompletePayload{HandoffID: "h1", Generation: generation, GrantPosition: grant.Position, GrantDigest: grant.Digest}),
 	})
 	if err != nil {
 		t.Fatalf("complete: %v", err)
