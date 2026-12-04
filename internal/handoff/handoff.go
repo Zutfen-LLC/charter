@@ -327,6 +327,11 @@ func (s *Service) ackGrant(ctx context.Context, tenant string, grant authority.R
 		if _, e = tx.Exec(ctx, `INSERT INTO synthetic_control_acknowledgments(tenant_id,kind,position,record_digest,receipt_digest,audit_id,completion_root) VALUES($1,'lineage_grant',$2,$3,$4,$5,$6)`, tenant, grant.Position, grant.Digest[:], p.ReceiptDigest[:], auditID, grant.CompletionRoot[:]); e != nil {
 			return e
 		}
+		// The guarded writer binds the deployment identity on first
+		// acknowledgment (I-5); the serving login never writes instance.
+		if _, e = tx.Exec(ctx, `UPDATE instance SET deployment_id=$1 WHERE deployment_id IS NULL`, s.AC.Deployment()); e != nil {
+			return e
+		}
 		if _, e = tx.Exec(ctx, `INSERT INTO synthetic_recovery_audit(id,tenant_id,action,outcome,actor_id,detail_digest) VALUES($1,$2,'completion','allow',NULL,$3)`, auditID, tenant, p.ReceiptDigest[:]); e != nil {
 			return e
 		}

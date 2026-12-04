@@ -188,6 +188,18 @@ func verifySyntheticACL(ctx context.Context, db *pgxpool.Pool, user, kind, schem
 	allowed := map[string]map[string]bool{}
 	reads, writes := syntheticRecordsReads, syntheticRecordsWrites
 	sequences := []string{"audit_log_id_seq", "synthetic_inspection_audit_audit_id_seq"}
+	// Authority continuity (0018): the serving login reads the markers and
+	// ledgers, drives the pending-fence protocol and appends the gate's
+	// refusal ledger; the recovery ledgers stay guarded-writer-only.
+	reads = slices.Concat(reads, []string{
+		"synthetic_authority_position", "synthetic_authority_pending", "synthetic_grant_invalidations",
+		"synthetic_recovery_steps", "synthetic_control_acknowledgments", "synthetic_recovery_audit",
+	})
+	writes = maps.Clone(writes)
+	writes["synthetic_authority_position"] = map[string][]string{"INSERT": {"*"}, "UPDATE": {"position", "acked_position", "acked_digest", "completion_root"}}
+	writes["synthetic_authority_pending"] = map[string][]string{"INSERT": {"*"}, "DELETE": {"*"}}
+	writes["synthetic_recovery_audit"] = map[string][]string{"INSERT": {"*"}}
+	sequences = append(sequences, "synthetic_recovery_audit_id_seq")
 	if membership {
 		reads = slices.Concat(reads, []string{"synthetic_membership_policies", "synthetic_membership_documents", "synthetic_membership_requests", "synthetic_membership_grants"})
 		writes = maps.Clone(writes)

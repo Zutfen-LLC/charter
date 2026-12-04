@@ -152,9 +152,9 @@ func (g *AuthorityGate) bindGenesis(ctx context.Context, tx pgx.Tx, tenant strin
 		VALUES ($1,0,0,$2) ON CONFLICT (tenant_id) DO NOTHING`, tenant, head.GenesisDigest[:]); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE instance SET deployment_id=$1 WHERE deployment_id IS NULL`, g.client.Deployment()); err != nil {
-		return err
-	}
+	// instance.deployment_id is bound by the guarded handoff's target
+	// acknowledgment (the guarded writer owns that column), never by the
+	// serving login.
 	return nil
 }
 

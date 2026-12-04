@@ -187,7 +187,9 @@ DO $$ BEGIN
         synthetic_recovery_steps, synthetic_control_acknowledgments, synthetic_recovery_audit TO charter_synthetic_inspection;
     GRANT INSERT, UPDATE (position, acked_position, acked_digest, completion_root) ON synthetic_authority_position TO charter_synthetic_inspection;
     GRANT INSERT, DELETE ON synthetic_authority_pending TO charter_synthetic_inspection;
-    GRANT UPDATE (deployment_id) ON instance TO charter_synthetic_inspection;
+    -- The gate's tenant-scoped refusal ledger (unknown/authority_unproven).
+    GRANT INSERT ON synthetic_recovery_audit TO charter_synthetic_inspection;
+    GRANT USAGE ON SEQUENCE synthetic_recovery_audit_id_seq TO charter_synthetic_inspection;
   END IF;
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='charter_synthetic_recovery') THEN
     GRANT SELECT ON synthetic_authority_position, synthetic_authority_pending, synthetic_grant_invalidations,

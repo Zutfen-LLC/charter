@@ -43,6 +43,10 @@ jobs:
         run: go vet -tags pp10restore ./...
       - name: Compile restore harness
         run: go test -tags pp10restore -count=1 -run '^$' ./internal/server/
+      - name: Vet continuity harness
+        run: go vet -tags pp10continuity ./...
+      - name: Compile continuity harness
+        run: go test -tags pp10continuity -count=1 -run '^$' ./internal/server/
       - name: Static check
         run: |
           go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 -version
