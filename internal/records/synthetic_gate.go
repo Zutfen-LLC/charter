@@ -243,8 +243,11 @@ func (g *AuthorityGate) evaluate(ctx context.Context, tx pgx.Tx, tenant string) 
 		// whether the chain suffix is this image's in-flight work.
 		pending := m.position > m.acked
 		if len(head.UnresolvedIntents) > 0 || pending {
-			explained := (head.AuthorityHead == m.acked && !pending) ||
-				(head.AuthorityHead == m.position && pending)
+			explained, explainErr := g.explainsPending(ctx, tx, tenant, head, m)
+			if explainErr != nil {
+				snap.state = GateClosedUnverified
+				return ErrGateClosed
+			}
 			if explained {
 				snap.state = GateClosedTransition
 				gateStateDebug(GateClosedTransition, tenant, "unexplained-transition")

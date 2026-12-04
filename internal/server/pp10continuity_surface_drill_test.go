@@ -90,6 +90,7 @@ func pp10SurfaceCrashRow(t *testing.T, r *drillRig, id string, phase int) string
 			if phase == 2 {
 				pp10RestartSurfaceService(t, fx, r)
 			}
+			pp10RequireGateState(t, fx, records.GateClosedTransition)
 			before := pp10SurfaceAllows(t, fx, target)
 			unknownBefore := pp10RefusalUnknowns(t, fx)
 			body := pp10SurfaceRead(t, fx, target, http.StatusServiceUnavailable)
@@ -166,6 +167,7 @@ func pp10SurfaceRowQ03(t *testing.T, r *drillRig) string {
 			fx.http.call(t, "erin", http.MethodPost, pp10SurfaceRevokePath(target), "", 503)
 			records.TransitionFault = nil
 			pp10RestartSurfaceService(t, fx, r)
+			pp10RequireGateState(t, fx, records.GateClosedTransition)
 			unknownBefore := pp10RefusalUnknowns(t, fx)
 			pp10SurfaceRead(t, fx, target, 503)
 			if pp10RefusalUnknowns(t, fx) != unknownBefore+1 {
@@ -235,6 +237,7 @@ func pp10SurfaceRowQ05(t *testing.T, r *drillRig) string {
 			if err := fx.http.records.QueryRow(fx.http.ctx, `SELECT governing_digest FROM synthetic_authority_pending WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&pendingDigest); err != nil {
 				t.Fatal(err)
 			}
+			pp10RequireGateState(t, fx, records.GateClosedConflict)
 			unknownBefore := pp10RefusalUnknowns(t, fx)
 			target := pp10SurfaceByID(t, surfaces, pathID)
 			body := pp10SurfaceRead(t, fx, target, http.StatusServiceUnavailable)

@@ -44,8 +44,19 @@ func pp10SurfaceAllows(t *testing.T, fx *pp10ContinuityFixture, s pp10Surface) i
 	return n
 }
 
+func pp10RequireGateState(t *testing.T, fx *pp10ContinuityFixture, want records.GateState) {
+	t.Helper()
+	got := records.NewAuthorityGate(fx.serving).GateStateFor(fx.http.ctx, fx.http.e.st.DB, fx.http.e.tenant)
+	if got != want {
+		t.Fatalf("readiness state=%s want=%s", got, want)
+	}
+}
+
 func pp10SurfaceRead(t *testing.T, fx *pp10ContinuityFixture, s pp10Surface, status int) string {
 	t.Helper()
+	if status == 200 {
+		pp10RequireGateState(t, fx, records.GateOpenCurrent)
+	}
 	before := pp10SurfaceAllows(t, fx, s)
 	var expected records.SyntheticReadPage
 	if status == 200 && (s.ID == "L" || s.ID == "A") {
