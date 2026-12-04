@@ -193,6 +193,7 @@ func (g *AuthorityGate) evaluate(ctx context.Context, tx pgx.Tx, tenant string) 
 		// C7: the caller's lineage must be the active binding; the AC
 		// rejects the gated read for any other lineage with a snapshot.
 		if headFailed {
+			gateStateDebug(GateClosedLineage, tenant, "lineage")
 			snap.state = GateClosedLineage
 			return ErrGateClosed
 		}
@@ -239,6 +240,7 @@ func (g *AuthorityGate) evaluate(ctx context.Context, tx pgx.Tx, tenant string) 
 			expected = head.GenesisDigest
 		}
 		if m.ackedDigest != expected {
+			gateStateDebug(GateClosedConflict, tenant, "C3 markers digest mismatch")
 			snap.state = GateClosedConflict
 			return ErrGateClosed
 		}
@@ -250,6 +252,7 @@ func (g *AuthorityGate) evaluate(ctx context.Context, tx pgx.Tx, tenant string) 
 		}
 		snap.chain = chain
 		if err := g.client.VerifyChain(chain, head); err != nil {
+			gateStateDebug(GateClosedConflict, tenant, "C4 "+err.Error())
 			snap.state = GateClosedConflict
 			return ErrGateClosed
 		}
@@ -268,11 +271,13 @@ func (g *AuthorityGate) evaluate(ctx context.Context, tx pgx.Tx, tenant string) 
 		}
 		got, derr := GoverningDigest(ctx, tx, tenant)
 		if derr != nil || got != want {
+			gateStateDebug(GateClosedConflict, tenant, "C5 governing digest mismatch")
 			snap.state = GateClosedConflict
 			return ErrGateClosed
 		}
 		// C8: exact completion-history agreement, never a numeric >=.
 		if err := verifyCompletionLedger(ctx, tx, tenant, chain, head, m); err != nil {
+			gateStateDebug(GateClosedConflict, tenant, "C8 "+err.Error())
 			snap.state = GateClosedConflict
 			return ErrGateClosed
 		}
@@ -352,20 +357,29 @@ func verifyCompletionLedger(ctx context.Context, tx pgx.Tx, tenant string, chain
 // Startup is the I-5 constructor check: the AC must be reachable with the
 // pinned genesis; the constructor refuses otherwise (matching #71's
 // composition-startup-refusal semantics).
+
+// SetGateStateDebug installs a diagnostic callback for closed-gate states.
+// It exists for the tagged qualification harness and tests; production never
+// installs a callback.
+func SetGateStateDebug(fn func(state GateState, tenant, detail string)) { gateStateDebug = fn }
+
+var gateStateDebug = func(state GateState, tenant, detail string) {}
+
 func (g *AuthorityGate) Startup(ctx context.Context) error {
 	_, err := g.client.Head(ctx, "startup-probe")
 	if err == nil {
 		return nil
 	}
 	var api *authority.APIError
-	if errors.As(err, &api) && api.Head != nil && api.Head.GenesisDigest != g.client.Genesis() {
-		// The AC answered from a different genesis: refuse outright.
-		return ErrSyntheticUnavailable
-	}
 	if errors.As(err, &api) {
-		// The AC answered for this deployment (forbidden probes carry the
-		// matching genesis snapshot); reachable is all Startup proves.
-		return nil
+		// The AC answered for this deployment only if its head snapshot
+		// carries the client's genesis; a genesis mismatch (or an answer
+		// without a matching snapshot, e.g. a re-provisioned AC) refuses
+		// outright (D-5, Q-10).
+		if api.Head != nil && api.Head.GenesisDigest == g.client.Genesis() {
+			return nil
+		}
+		return ErrSyntheticUnavailable
 	}
 	return ErrSyntheticUnavailable
 }

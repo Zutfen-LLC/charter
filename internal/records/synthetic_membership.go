@@ -415,6 +415,15 @@ func (s *SyntheticMembership) Workspace(ctx context.Context, p store.Principal, 
 		if g.revoked {
 			return membershipRefuse(ctx, tx, p, scope, "use", "revoked")
 		}
+		// A recovery invalidation makes the grant stale (R6, D-3):
+		// conservatively refused even though revoked_at is unset.
+		var invalidated bool
+		if err := tx.QueryRow(ctx, `SELECT true FROM synthetic_grant_invalidations WHERE tenant_id=$1 AND grant_table='synthetic_membership_grants' AND grant_id=$2`, p.TenantID, id).Scan(&invalidated); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if invalidated {
+			return membershipRefuse(ctx, tx, p, scope, "use", "stale")
+		}
 		current, err := r.current(ctx, tx, p.TenantID, scope)
 		if err != nil {
 			return err

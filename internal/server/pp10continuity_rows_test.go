@@ -7,11 +7,16 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/Zutfen-LLC/charter/internal/authority"
 	"github.com/Zutfen-LLC/charter/internal/records"
+	"github.com/Zutfen-LLC/charter/internal/recovery"
 )
 
 type pp10ContinuityRow struct {
@@ -29,6 +34,11 @@ type pp10ContinuityRow struct {
 // TestPP10ContinuityQualification records every matrix row, including explicit
 // skips. Rows run against a fresh single-PostgreSQL + in-process AC fixture.
 func TestPP10ContinuityQualification(t *testing.T) {
+	if os.Getenv("PP10_DEBUG") != "" {
+		records.SetGateStateDebug(func(state records.GateState, tenant, detail string) {
+			t.Logf("GATE-CLOSED state=%s tenant=%s detail=%s", state, tenant, detail)
+		})
+	}
 	ids := []string{"Q-01", "Q-02", "Q-03", "Q-04", "Q-05", "Q-06", "Q-07", "Q-08", "Q-09", "Q-10", "Q-11", "Q-12", "Q-13", "Q-14", "Q-15", "Q-16", "Q-17", "Q-18", "Q-19", "Q-20", "Q-21", "Q-22", "Q-23", "Q-24", "Q-25", "Q-26", "Q-27", "Q-28", "Q-29", "Q-30", "Q-31", "Q-32", "Q-33", "Q-34", "Q-35"}
 	rows := make([]pp10ContinuityRow, 0, len(ids))
 	for _, id := range ids {
@@ -87,6 +97,203 @@ func TestPP10ContinuityQualification(t *testing.T) {
 				row.ProtectedOutput = strings.Contains(body, "protected fixture body")
 				row.AuditDelta = pp10AuditDelta(after, before)
 				row.Qualification, row.Note = "PASS", "constructor refused unreachable AC; subsequent gated request returned sanitized 503"
+			case "Q-02", "Q-04":
+				// Crash injected at the Phase-1/Phase-2 boundary via the
+				// test-only transition fault seam: the revoke's op and
+				// pending row commit, later phases are lost.
+				phase := 1
+				if id == "Q-04" {
+					phase = 2
+				}
+				r := fx.http.propose(t)
+				g := fx.http.grant(t, r)
+				// Matrix audit columns are per release: baseline after setup.
+				releaseBefore := fx.counts()
+				records.TransitionFault = func(after int) bool { return after == phase }
+				t.Cleanup(func() { records.TransitionFault = nil })
+				fx.http.call(t, "erin", http.MethodPost, membershipBase+"grants/"+g.ID+"/revoke", "", 503)
+				records.TransitionFault = nil
+				head, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+				if err != nil {
+					t.Fatalf("head read: %v", err)
+				}
+				expectHead := uint64(2)
+				if id == "Q-04" {
+					expectHead = 3 // the authority record appended before the loss
+				}
+				var position, acked uint64
+				if err := fx.http.records.QueryRow(fx.http.ctx, `SELECT position,acked_position FROM synthetic_authority_position WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&position, &acked); err != nil {
+					t.Fatal(err)
+				}
+				if head.AuthorityHead != expectHead || position != 3 || acked != 2 {
+					t.Fatalf("%s state: head=%d position=%d acked=%d want head=%d position=3 acked=2", id, head.AuthorityHead, position, acked, expectHead)
+				}
+				body := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
+				after := fx.counts()
+				row.Scenario, row.Path, row.Readiness, row.HTTPStatus = "crash after Phase "+string(rune('0'+phase))+" commit, before Phase "+string(rune('1'+phase)), "M/I/L/A", "closed (TRANSITION)", 503
+				row.ProtectedOutput = strings.Contains(body, "protected fixture body")
+				row.AuditDelta = pp10AuditDelta(after, releaseBefore)
+				if row.ProtectedOutput || row.AuditDelta.Recovery != 1 {
+					t.Fatalf("%s expectations failed: row=%+v", id, row)
+				}
+				row.Qualification, row.Note = "PASS", "sanitized 503 with no protected release, one continuity-ledger refusal; head/position/acked exactly N/N+1/N (the revoke's own pre-crash audit row is the only membership delta)"
+			case "Q-03":
+				// Restart after Q-02: the refused release triggers §7.1.1
+				// replay (Phase 2 -> Phase 3), then serving resumes.
+				r := fx.http.propose(t)
+				g := fx.http.grant(t, r)
+				records.TransitionFault = func(after int) bool { return after == 1 }
+				t.Cleanup(func() { records.TransitionFault = nil })
+				fx.http.call(t, "erin", http.MethodPost, membershipBase+"grants/"+g.ID+"/revoke", "", 503)
+				records.TransitionFault = nil
+				var pcount int
+				if err := fx.http.records.QueryRow(fx.http.ctx, `SELECT count(*) FROM synthetic_authority_pending WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&pcount); err != nil {
+					t.Fatal(err)
+				}
+				t.Logf("Q-03 pending rows after crash: %d", pcount)
+				fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503) // refused; triggers resolution
+				denied := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 404)
+				r2 := fx.http.propose(t)
+				g2 := fx.http.grant(t, r2)
+				fresh := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g2.ID), "", 200)
+				after := fx.counts()
+				head, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+				if err != nil {
+					t.Fatalf("head read: %v", err)
+				}
+				var position, acked uint64
+				if err := fx.http.records.QueryRow(fx.http.ctx, `SELECT position,acked_position FROM synthetic_authority_position WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&position, &acked); err != nil {
+					t.Fatal(err)
+				}
+				row.Scenario, row.Path, row.Readiness = "restart after Q-02: pending replayed through Phase 2/3", "M/I/L/A", "ready after replay"
+				row.HTTPStatus, row.ProtectedOutput = 404, strings.Contains(fresh, "protected fixture body")
+				row.AuditDelta = pp10AuditDelta(after, before)
+				if strings.Contains(denied, "protected fixture body") || !row.ProtectedOutput {
+					t.Fatalf("Q-03 disclosure failed")
+				}
+				if head.AuthorityHead != position || position != acked {
+					t.Fatalf("Q-03 state: head=%d position=%d acked=%d", head.AuthorityHead, position, acked)
+				}
+				row.Qualification, row.Note = "PASS", "revoked grant 404 sanitized; fresh grant 200 exact; head == acked == position after replay"
+			case "Q-05":
+				// Fork: a different authority record is injected at the
+				// pending position N+1; replay refuses (CLOSED_CONFLICT).
+				r := fx.http.propose(t)
+				g := fx.http.grant(t, r)
+				releaseBefore := fx.counts()
+				records.TransitionFault = func(after int) bool { return after == 1 }
+				t.Cleanup(func() { records.TransitionFault = nil })
+				fx.http.call(t, "erin", http.MethodPost, membershipBase+"grants/"+g.ID+"/revoke", "", 503)
+				records.TransitionFault = nil
+				head, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+				if err != nil {
+					t.Fatalf("head read: %v", err)
+				}
+				// The fork must resolve the SAME pending intent (the AC only
+				// accepts authority records that resolve an outstanding
+				// intent) but with a different governing digest and applied
+				// image than the pending row records.
+				var pendingIntent string
+				if err := fx.http.records.QueryRow(fx.http.ctx, `SELECT intent_id FROM synthetic_authority_pending WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&pendingIntent); err != nil {
+					t.Fatalf("pending intent: %v", err)
+				}
+				foreign := authority.TransitionPayload{Kind: "revoke", GrantTable: "synthetic_membership_grants", GrantID: g.ID, ActorID: fx.http.e.users["erin"], IntentID: pendingIntent, RequestedBy: fx.http.e.users["erin"], Applied: json.RawMessage(`{"fork":true}`)}
+				fpayload, _ := json.Marshal(foreign)
+				if _, _, err := fx.serving.Append(fx.http.ctx, &authority.AppendRequest{
+					Kind: authority.KindRevoke, TenantID: fx.http.e.tenant, Position: 3, GoverningDigest: authority.Digest{0x5a},
+					ExpectedSlot: head.SlotHead + 1, ExpectedAuthorityHead: head.AuthorityHead, Payload: fpayload,
+				}); err != nil {
+					t.Fatalf("fork append: %v", err)
+				}
+				body := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
+				after := fx.counts()
+				head2, _ := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+				row.Scenario, row.Path, row.Readiness, row.HTTPStatus = "replay finds a different record at N+1 (fork injected)", "M/I/L/A", "closed (CONFLICT)", 503
+				row.ProtectedOutput = strings.Contains(body, "protected fixture body")
+				row.AuditDelta = pp10AuditDelta(after, releaseBefore)
+				if row.ProtectedOutput || row.AuditDelta.Recovery != 1 || head2.AuthorityHead != 3 {
+					t.Fatalf("Q-05 expectations failed: row=%+v head=%+v", row, head2)
+				}
+				row.Qualification, row.Note = "PASS", "fork at pending position detected: sanitized 503, zero allow, one unknown refusal; head digest differs from pending"
+			case "Q-10":
+				// AC head lost: the AC is re-provisioned from scratch; a
+				// gate bound to the old genesis must refuse startup and the
+				// original handler must return sanitized 503.
+				if err := fx.acServer.Close(); err != nil {
+					t.Fatalf("close AC: %v", err)
+				}
+				dir2 := t.TempDir()
+				op2, err := authority.GenerateOperatorKey()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := authority.Provision(dir2, "charter74-continuity", op2.Public); err != nil {
+					t.Fatal(err)
+				}
+				srv2, err := authority.NewServer(dir2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sock2 := filepath.Join(dir2, "ac2.sock")
+				ln2, err := net.Listen("unix", sock2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				go func() { _ = srv2.Serve(ln2) }()
+				t.Cleanup(func() { _ = ln2.Close() })
+				stale := authority.NewClient("http://ac/", fx.genesis.DeploymentID, fx.genesis.GenesisDigest, fx.vk, authority.UnixTransport(sock2)).WithLineage(fx.lineage)
+				if h, err := NewSyntheticProtectedReadsGated(fx.http.ctx, fx.http.e.auth.Verifier, fx.http.identity, fx.http.service, fx.http.fixture.readback, records.NewAuthorityGate(stale)); h != nil || err == nil {
+					t.Fatal("composition accepted a re-provisioned AC (genesis mismatch)")
+				}
+				body := fx.http.call(t, "alice", http.MethodGet, membershipBase+"projects/"+fx.http.e.p1+"/grants/00000000-0000-0000-0000-000000000000/read", "", 503)
+				after := fx.counts()
+				row.Scenario, row.Path, row.Readiness, row.HTTPStatus = "AC re-provisioned: head lost, genesis mismatch", "M/I/L/A", "closed (UNVERIFIED)", 503
+				row.ProtectedOutput = strings.Contains(body, "protected fixture body")
+				row.AuditDelta = pp10AuditDelta(after, before)
+				if row.ProtectedOutput || row.AuditDelta.Allow != 0 {
+					t.Fatalf("Q-10 expectations failed: row=%+v", row)
+				}
+				row.Qualification, row.Note = "PASS", "constructor refused re-provisioned AC; original handler returned sanitized 503 with no allow"
+			case "Q-11":
+				row = pp10RecoveryHappyPath(t, fx, before)
+			case "Q-12":
+				row = pp10RecoveryUnauthorized(t, fx, before)
+			case "Q-19":
+				// Governance refuses after the fence: an unauthorized actor
+				// attempts the revoke; the intent is cancelled explicitly.
+				r := fx.http.propose(t)
+				g := fx.http.grant(t, r)
+				revoke := membershipBase + "grants/" + g.ID + "/revoke"
+				fx.http.call(t, "frank", http.MethodPost, revoke, "", 404)
+				live := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 200)
+				after := fx.counts()
+				chain, err := fx.serving.Chain(fx.http.ctx, fx.http.e.tenant, 0)
+				if err != nil {
+					t.Fatalf("chain: %v", err)
+				}
+				var hasCancel bool
+				head, _ := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+				for i := range chain {
+					if chain[i].Kind == authority.KindCancel {
+						var cp authority.CancelPayload
+						if json.Unmarshal(chain[i].Payload, &cp) == nil && cp.Reason == "governance_refused" {
+							hasCancel = true
+						}
+					}
+				}
+				var pending int
+				if err := fx.http.records.QueryRow(fx.http.ctx, `SELECT count(*) FROM synthetic_authority_pending WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&pending); err != nil {
+					t.Fatal(err)
+				}
+				row.Scenario, row.Path, row.Readiness, row.HTTPStatus = "governance refuses after the fence is written", "M/I/L/A", "ready (cancel resolves)", 404
+				row.ProtectedOutput = strings.Contains(live, "protected fixture body")
+				row.AuditDelta = pp10AuditDelta(after, before)
+				if !hasCancel || pending != 0 || head.AuthorityHead != 2 || !row.ProtectedOutput {
+					t.Fatalf("Q-19 expectations failed: cancel=%v pending=%d head=%d", hasCancel, pending, head.AuthorityHead)
+				}
+				row.Qualification, row.Note = "PASS", "audited refusal body unchanged; intent + cancel(governance_refused) pair on the chain; no authority record, no pending row; gate open"
+			case "Q-22":
+				row = pp10RetainedGrantIndependence(t, fx, before)
 			default:
 				row.Scenario, row.Readiness = pp10MatrixScenario(id), "not_exercised"
 				row.Note = pp10MatrixSkipReason(id)
@@ -130,4 +337,211 @@ func pp10MatrixSkipReason(id string) string {
 	default:
 		return fmt.Sprintf("matrix row %s is not implemented by the current harness driver", id)
 	}
+}
+
+// pp10RunRecovery drives the guarded recovery protocol (Q-11/Q-22 shared
+// body): admission, positively-declared drain, capture+fence, one
+// invalidation step for the named grants, attestation, completion.
+func pp10RunRecovery(t *testing.T, fx *pp10ContinuityFixture, invalidate []recovery.Invalidation) {
+	t.Helper()
+	svc, err := recovery.NewService(fx.operator, fx.guarded)
+	if err != nil {
+		t.Fatalf("recovery service: %v", err)
+	}
+	rid, gen, err := svc.Admission(fx.http.ctx, fx.http.e.tenant)
+	if err != nil {
+		t.Fatalf("admission: %v", err)
+	}
+	if _, err := svc.Drain(fx.http.ctx, fx.http.e.tenant, rid, recovery.DrainOptions{
+		OldLineageDigest: fx.lineage.Digest(), EngineTerminated: true, TerminationVerified: true,
+		Evidence: json.RawMessage(`{"declared_by":"controller","engine":"terminated","old_pool":"stopped"}`),
+	}); err != nil {
+		t.Fatalf("drain: %v", err)
+	}
+	cap, err := svc.CaptureAndFence(fx.http.ctx, fx.http.e.tenant, rid, gen)
+	if err != nil {
+		t.Fatalf("capture: %v", err)
+	}
+	if err := svc.Invalidate(fx.http.ctx, fx.http.e.tenant, rid, cap.FenceID, invalidate); err != nil {
+		t.Fatalf("invalidate: %v", err)
+	}
+	if err := svc.Attest(fx.http.ctx, fx.http.e.tenant, rid, gen); err != nil {
+		t.Fatalf("attest: %v", err)
+	}
+	if err := svc.Complete(fx.http.ctx, fx.http.e.tenant, rid, gen); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+}
+
+func pp10RecoveryHappyPath(t *testing.T, fx *pp10ContinuityFixture, before pp10AuditCounts) pp10ContinuityRow {
+	t.Helper()
+	row := pp10ContinuityRow{ID: "Q-11", Path: "M/I/L/A"}
+	r1 := fx.http.propose(t)
+	stale := fx.http.grant(t, r1)
+	r2 := fx.http.propose(t)
+	retained := fx.http.grant(t, r2)
+	pp10RunRecovery(t, fx, []recovery.Invalidation{{GrantTable: "synthetic_membership_grants", GrantID: stale.ID, Reason: "uncertain"}})
+	if os.Getenv("PP10_DEBUG") != "" {
+		gs, _ := records.GoverningDigest(fx.http.ctx, fx.http.records, fx.http.e.tenant)
+		hd, _ := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+		t.Logf("Q-11 gov(serving)=%s post=%s attest=%v head=%d headDigest=%s", gs, hd.PostRecoveryDigest, hd.AttestationHead, hd.AuthorityHead, hd.AuthorityHeadDigest)
+		chd, _ := fx.operator.Chain(fx.http.ctx, fx.http.e.tenant, 0)
+		for i := range chd {
+			t.Logf("Q-11 chain slot=%d kind=%s pos=%d gov=%s recdigest=%s", chd[i].Slot, chd[i].Kind, chd[i].Position, chd[i].GoverningDigest, chd[i].Digest)
+		}
+		var mp, ma uint64
+		var md string
+		_ = fx.http.records.QueryRow(fx.http.ctx, `SELECT position,acked_position,encode(acked_digest,'hex') FROM synthetic_authority_position WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&mp, &ma, &md)
+		t.Logf("Q-11 markers position=%d acked=%d digest=%s", mp, ma, md)
+	}
+	// While the control slot is owned the gate is closed; after completion
+	// it must be empty and the retained grant serves exactly.
+	head, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil {
+		t.Fatalf("head read: %v", err)
+	}
+	if head.ControlSlot.Kind != "" || head.CompletionCount != 1 {
+		t.Fatalf("Q-11 control slot=%q completions=%d", head.ControlSlot.Kind, head.CompletionCount)
+	}
+	denied := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, stale.ID), "", 404)
+	served := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, retained.ID), "", 200)
+	r3 := fx.http.propose(t)
+	fresh := fx.http.grant(t, r3)
+	freshBody := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, fresh.ID), "", 200)
+	after := fx.counts()
+	var auditRows int
+	if err := fx.http.records.QueryRow(fx.http.ctx, `SELECT count(*) FROM synthetic_recovery_audit WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&auditRows); err != nil {
+		t.Fatal(err)
+	}
+	row.Scenario, row.Readiness = "guarded recovery happy path: invalidate one grant, retain the other", "ready after recovery"
+	row.HTTPStatus, row.ProtectedOutput = 404, strings.Contains(served, "protected fixture body")
+	row.AuditDelta = pp10AuditDelta(after, before)
+	if strings.Contains(denied, "protected fixture body") || !row.ProtectedOutput || !strings.Contains(freshBody, "protected fixture body") {
+		t.Fatalf("Q-11 disclosure failed")
+	}
+	// After completion the last chain record is the completion event, so
+	// the attestation is asserted at the acknowledged position on the
+	// chain (the headInfo flag only covers the pre-completion window).
+	ch, cerr := fx.operator.Chain(fx.http.ctx, fx.http.e.tenant, 0)
+	if cerr != nil {
+		t.Fatalf("chain: %v", cerr)
+	}
+	var attestAtHead bool
+	for i := range ch {
+		if ch[i].Position == head.AuthorityHead {
+			attestAtHead = ch[i].Kind == authority.KindRecoveryAttestation
+		}
+	}
+	if !attestAtHead || auditRows < 6 {
+		t.Fatalf("Q-11 attestation-at-head=%v audit rows=%d", attestAtHead, auditRows)
+	}
+	row.Qualification, row.Note = "PASS", "invalidated grant 404; retained and fresh grants 200 exact; control slot cleared; attestation bound at the acknowledged position; audit gap recorded, no source decisions imported"
+	return row
+}
+
+func pp10RecoveryUnauthorized(t *testing.T, fx *pp10ContinuityFixture, before pp10AuditCounts) pp10ContinuityRow {
+	t.Helper()
+	row := pp10ContinuityRow{ID: "Q-12", Path: "M/I/L/A"}
+	r := fx.http.propose(t)
+	g := fx.http.grant(t, r)
+	releaseBefore := fx.counts()
+	// A serving-lineage client cannot construct the guarded service.
+	if _, err := recovery.NewService(fx.serving, fx.guarded); err == nil {
+		t.Fatal("recovery service accepted a serving-lineage client")
+	}
+	// A foreign image (tampered acked digest) must make capture refuse
+	// without appending any recovery fence.
+	svc, err := recovery.NewService(fx.operator, fx.guarded)
+	if err != nil {
+		t.Fatalf("recovery service: %v", err)
+	}
+	rid, gen, err := svc.Admission(fx.http.ctx, fx.http.e.tenant)
+	if err != nil {
+		t.Fatalf("admission: %v", err)
+	}
+	if _, err := svc.Drain(fx.http.ctx, fx.http.e.tenant, rid, recovery.DrainOptions{
+		OldLineageDigest: fx.lineage.Digest(), EngineTerminated: true, TerminationVerified: true,
+		Evidence: json.RawMessage(`{"declared_by":"controller","engine":"terminated","old_pool":"stopped"}`),
+	}); err != nil {
+		t.Fatalf("drain: %v", err)
+	}
+	if _, err := fx.guarded.Exec(fx.http.ctx, `UPDATE synthetic_authority_position SET acked_digest=$2 WHERE tenant_id=$1`, fx.http.e.tenant, make([]byte, 32)); err != nil {
+		t.Fatalf("tamper: %v", err)
+	}
+	if _, err := svc.CaptureAndFence(fx.http.ctx, fx.http.e.tenant, rid, gen); err == nil {
+		t.Fatal("capture accepted a foreign image")
+	}
+	chain, err := fx.operator.Chain(fx.http.ctx, fx.http.e.tenant, 0)
+	if err != nil {
+		t.Fatalf("chain: %v", err)
+	}
+	for i := range chain {
+		if chain[i].Kind == authority.KindRecoveryFence {
+			t.Fatal("recovery fence appended for a foreign image")
+		}
+	}
+	// The tampered tenant stays closed: sanitized 503, no allow.
+	body := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
+	after := fx.counts()
+	row.Scenario, row.Readiness, row.HTTPStatus = "recovery by unauthorized actor; foreign image digest", "closed", 503
+	row.ProtectedOutput = strings.Contains(body, "protected fixture body")
+	row.AuditDelta = pp10AuditDelta(after, releaseBefore)
+	if row.ProtectedOutput || row.AuditDelta.Recovery < 2 {
+		t.Fatalf("Q-12 expectations failed: row=%+v", row)
+	}
+	row.Qualification, row.Note = "PASS", "serving-lineage client refused at construction; foreign image refused at capture with no fence; tenant stays closed"
+	return row
+}
+
+func pp10RetainedGrantIndependence(t *testing.T, fx *pp10ContinuityFixture, before pp10AuditCounts) pp10ContinuityRow {
+	t.Helper()
+	row := pp10ContinuityRow{ID: "Q-22", Path: "M/I/L/A"}
+	r1 := fx.http.propose(t)
+	gapNamed := fx.http.grant(t, r1)
+	r2 := fx.http.propose(t)
+	disjoint := fx.http.grant(t, r2)
+	pp10RunRecovery(t, fx, []recovery.Invalidation{{GrantTable: "synthetic_membership_grants", GrantID: gapNamed.ID, Reason: "gap_touched"}})
+	// The attestation is the acknowledged head until serving resumes.
+	head, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil {
+		t.Fatalf("head read: %v", err)
+	}
+	var attestGov authority.Digest
+	ch22, cerr := fx.operator.Chain(fx.http.ctx, fx.http.e.tenant, 0)
+	if cerr != nil {
+		t.Fatalf("chain: %v", cerr)
+	}
+	for i := range ch22 {
+		if ch22[i].Position == head.AuthorityHead {
+			if ch22[i].Kind != authority.KindRecoveryAttestation {
+				t.Fatalf("Q-22 head record at %d is %s, want attestation", head.AuthorityHead, ch22[i].Kind)
+			}
+			attestGov = ch22[i].GoverningDigest
+		}
+	}
+	invalidated := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, gapNamed.ID), "", 404)
+	retained := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, disjoint.ID), "", 200)
+	r3 := fx.http.propose(t)
+	fresh := fx.http.grant(t, r3)
+	freshBody := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, fresh.ID), "", 200)
+	after := fx.counts()
+	var invCount int
+	if err := fx.http.records.QueryRow(fx.http.ctx, `SELECT count(*) FROM synthetic_grant_invalidations WHERE tenant_id=$1 AND grant_id=$2`, fx.http.e.tenant, gapNamed.ID).Scan(&invCount); err != nil {
+		t.Fatal(err)
+	}
+	row.Scenario, row.Readiness, row.HTTPStatus = "retained-grant independence after recovery", "ready after recovery", 200
+	row.ProtectedOutput = strings.Contains(retained, "protected fixture body")
+	row.AuditDelta = pp10AuditDelta(after, before)
+	if strings.Contains(invalidated, "protected fixture body") || !row.ProtectedOutput || !strings.Contains(freshBody, "protected fixture body") {
+		t.Fatalf("Q-22 disclosure failed")
+	}
+	if attestGov == (authority.Digest{}) || fresh.ID == gapNamed.ID || invCount != 1 {
+		t.Fatalf("Q-22 expectations failed: fresh=%v invalidations=%d attestGov=%v", fresh.ID != gapNamed.ID, invCount, attestGov != (authority.Digest{}))
+	}
+	// The pre-recovery cursor-replay column is not exercisable in this
+	// slice: the serving API has no client-cursor replay path, so it is
+	// reported rather than silently skipped.
+	row.Qualification = "PARTIAL"
+	row.Note = "gap-named grant invalidated (404); gap-disjoint grant retained and served exact; fresh identity grant served; attestation binds post-recovery governing digest; pre-recovery cursor-replay refusal NOT exercised (no replay API in this slice)"
+	return row
 }

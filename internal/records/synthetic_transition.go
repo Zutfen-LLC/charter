@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/Zutfen-LLC/charter/internal/authority"
@@ -98,6 +99,16 @@ func captureRowState(ctx context.Context, q interface {
 // any PostgreSQL commit, Phase 1 fenced apply + pending row, Phase 2
 // authority record resolving the intent, Phase 3 acknowledgment. The caller
 // sees success only after Phase 3 (O4).
+// TransitionFault is a test-only crash-injection seam: when non-nil it is
+// consulted after each numbered phase; a true return simulates the process
+// dying at that boundary, so the transition aborts before the later phases
+// exactly as a crash would. It is never set outside tests.
+var TransitionFault func(afterPhase int) bool
+
+func faultAfter(phase int) bool {
+	return TransitionFault != nil && TransitionFault(phase)
+}
+
 func (s *SyntheticInspection) transition(ctx context.Context, actor store.Principal, plan authorityPlan) error {
 	p, ok := canonP(actor)
 	if !ok {
@@ -109,6 +120,7 @@ func (s *SyntheticInspection) transition(ctx context.Context, actor store.Princi
 
 	// §6.1 step 5: on the next refused request, resolve an outstanding
 	// fence first (best-effort; failures surface in the gate below).
+	fmt.Printf("RESOLVE-DEBUG call=transition-entry\n") // TEMPORARY
 	s.resolveOutstanding(ctx, tenant)
 
 	tx, err := s.service.Store.DB.Begin(ctx)
@@ -156,15 +168,19 @@ func (s *SyntheticInspection) transition(ctx context.Context, actor store.Princi
 
 	operr := plan.op(ctx, tx, p)
 	var audited syntheticAuditedRefusal
-	if operr != nil && errors.As(operr, &audited) {
+	if operr != nil && (errors.As(operr, &audited) || errors.Is(operr, ErrNotFound)) {
 		// Governance refused after the fence was written: keep today's
-		// audited-refusal behavior (the audit row commits) and resolve the
-		// intent by an explicit cancel (§7.1.1, Q-19).
+		// refusal behavior exactly (the audited row commits; a definitive
+		// not-found keeps its sanitized 404) and resolve the intent by an
+		// explicit cancel (§7.1.1, Q-19) — never a silently open fence.
 		if tx.Commit(ctx) != nil {
 			return ErrSyntheticUnavailable
 		}
 		s.appendCancel(ctx, tenant, intentID, "governance_refused", p.UserID)
-		return audited.response
+		if errors.As(operr, &audited) {
+			return audited.response
+		}
+		return operr
 	}
 	if operr != nil {
 		// The intent stays unresolved: the tenant closes until resolution
@@ -197,6 +213,9 @@ func (s *SyntheticInspection) transition(ctx context.Context, actor store.Princi
 	if err := tx.Commit(ctx); err != nil {
 		return ErrSyntheticUnavailable
 	}
+	if faultAfter(1) {
+		return ErrSyntheticUnavailable
+	}
 
 	// Phase 2: the authority record resolves the fence, binding the exact
 	// applied state read back from the committed rows. An exact retry
@@ -208,6 +227,9 @@ func (s *SyntheticInspection) transition(ctx context.Context, actor store.Princi
 	after := captureRowState(ctx, s.service.Store.DB, tenant, afterTable, afterID)
 	rec, p2err := s.appendAuthorityRecord(ctx, tenant, plan, intentID, position, gov, after, intent.Slot, snap)
 	if p2err != nil {
+		return ErrSyntheticUnavailable
+	}
+	if faultAfter(2) {
 		return ErrSyntheticUnavailable
 	}
 
@@ -335,10 +357,11 @@ func (s *SyntheticInspection) resolveOutstanding(ctx context.Context, tenant str
 		return
 	}
 	// Forward Phase 2 for pending rows (crash between Phase 1 and 2).
-	rows, err := s.service.Store.DB.Query(ctx, `SELECT position, kind, sub_kind, grant_table, coalesce(grant_id::text,''), actor_id,
+	rows, err := s.service.Store.DB.Query(ctx, `SELECT position, kind, coalesce(sub_kind,''), grant_table, coalesce(grant_id::text,''), coalesce(actor_id::text,''),
 		coalesce(project_id::text,''), coalesce(matter_id::text,''), governing_digest, intent_id
 		FROM synthetic_authority_pending WHERE tenant_id=$1 ORDER BY position`, tenant)
 	if err != nil {
+		fmt.Printf("RESOLVE-DEBUG pending query: %v\n", err) // TEMPORARY
 		return
 	}
 	type pendingRow struct {
@@ -359,15 +382,19 @@ func (s *SyntheticInspection) resolveOutstanding(ctx context.Context, tenant str
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
+		fmt.Printf("RESOLVE-DEBUG rows err: %v\n", err) // TEMPORARY
 		return
 	}
+	fmt.Printf("RESOLVE-DEBUG pending=%d\n", len(pending)) // TEMPORARY
 	for _, pr := range pending {
 		plan := authorityPlan{kind: pr.kind, subKind: pr.subKind, grantTable: pr.table, grantID: pr.grantID, actorID: pr.actorID}
 		rec, err := s.appendAuthorityRecord(ctx, tenant, plan, pr.intentID, pr.position, pr.gov, nil, head.SlotHead, &gateSnapshot{head: head})
 		if err != nil {
-			continue // stays pending: CLOSED_TRANSITION (C1)
+			fmt.Printf("RESOLVE-DEBUG phase2: %v\n", err) // TEMPORARY
+			continue                                      // stays pending: CLOSED_TRANSITION (C1)
 		}
 		if err := s.acknowledge(ctx, tenant, pr.position, rec.Digest); err != nil {
+			fmt.Printf("RESOLVE-DEBUG phase3: %v\n", err) // TEMPORARY
 			continue
 		}
 		head, _ = s.gate.client.Head(ctx, tenant)

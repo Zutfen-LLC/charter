@@ -626,8 +626,16 @@ func (s *Server) ingest(st *tenantState, r *Record) error {
 		}
 		st.completionRoot = p.NewRoot
 		st.completionCount++
-		st.activeLineage = st.pendingGrant
-		st.pendingGrant = ZeroDigest
+		switch {
+		case st.pendingGrant != ZeroDigest:
+			st.activeLineage = st.pendingGrant
+			st.pendingGrant = ZeroDigest
+		case st.priorLineage != ZeroDigest:
+			// No new lineage was granted by the attestation: the old
+			// lineage returns to active (D-9 "zero = keep old lineage").
+			st.activeLineage = st.priorLineage
+			st.priorLineage = ZeroDigest
+		}
 		st.slot = ControlSlot{}
 	default:
 		return illegalf("unknown kind %q", r.Kind)

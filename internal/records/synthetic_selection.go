@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -100,7 +101,6 @@ func (s *SyntheticInspection) transaction(ctx context.Context, p store.Principal
 		return ErrNotFound
 	}
 	if s.gate != nil {
-		s.resolveOutstanding(ctx, p.TenantID)
 		snap, gerr := s.gate.evaluate(ctx, tx, p.TenantID)
 		if gerr != nil {
 			// Every closed gate state refuses with the sanitized body, no
@@ -110,6 +110,11 @@ func (s *SyntheticInspection) transaction(ctx context.Context, p store.Principal
 			if tx.Commit(ctx) != nil {
 				return ErrSyntheticUnavailable
 			}
+			// §6.1 step 5: the refused release itself triggers the §7.1.1
+			// auto-resolution pass, so the NEXT request finds the tenant
+			// resolved (Q-02 refuses, Q-03 serves).
+			fmt.Printf("RESOLVE-DEBUG call=refusal-path\n") // TEMPORARY
+			s.resolveOutstanding(ctx, p.TenantID)
 			return ErrGateClosed
 		}
 	}

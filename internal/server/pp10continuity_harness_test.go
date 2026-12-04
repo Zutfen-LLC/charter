@@ -6,6 +6,7 @@ package server
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -69,6 +70,8 @@ type pp10ContinuityFixture struct {
 	guarded  *pgxpool.Pool
 	listener net.Listener
 	acServer *http.Server
+	genesis  authority.Genesis
+	vk       ed25519.PublicKey
 	counts   func() pp10AuditCounts
 }
 
@@ -134,7 +137,7 @@ func newPP10ContinuityFixture(t *testing.T) *pp10ContinuityFixture {
 		t.Fatalf("gated composition: %v", err)
 	}
 	f.h = gated
-	ff := &pp10ContinuityFixture{http: f, serving: serving, operator: operator, lineage: lineage, handoff: handoffService, pool: f.records, guarded: guarded, listener: ln, acServer: acServer}
+	ff := &pp10ContinuityFixture{http: f, serving: serving, operator: operator, lineage: lineage, handoff: handoffService, pool: f.records, guarded: guarded, listener: ln, acServer: acServer, genesis: genesis, vk: vk}
 	ff.counts = func() pp10AuditCounts {
 		var c pp10AuditCounts
 		q := func(table, predicate string) int {
