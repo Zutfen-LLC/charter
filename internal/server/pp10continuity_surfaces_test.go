@@ -4,9 +4,10 @@
 package server
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"net/http"
-	"reflect"
 	"testing"
 
 	"github.com/Zutfen-LLC/charter/internal/records"
@@ -101,8 +102,18 @@ func pp10SurfaceRead(t *testing.T, fx *pp10ContinuityFixture, s pp10Surface, sta
 		}
 	case "L", "A":
 		got := decodeMembership[records.SyntheticReadPage](t, body)
-		if !reflect.DeepEqual(got, expected) {
-			t.Fatalf("%s projection differs from scoped durable source", s.ID)
+		gotJSON, err := json.Marshal(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expectedJSON, err := json.Marshal(expected)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The HTTP contract compares serialized timestamps, not Go's private
+		// timezone-location pointers from the PostgreSQL and JSON decoders.
+		if !bytes.Equal(gotJSON, expectedJSON) {
+			t.Fatalf("%s projection differs from scoped durable source: got=%s expected=%s", s.ID, gotJSON, expectedJSON)
 		}
 	}
 	return body
