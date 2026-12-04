@@ -204,6 +204,10 @@ func (s *SyntheticProtectedReads) Read(ctx context.Context, p store.Principal, q
 		if err != nil {
 			return err
 		}
+		binding, err = cursorAuthorityBinding(ctx, binding)
+		if err != nil {
+			return err
+		}
 		last, err := s.readCursor(q.Projection, q.Cursor, binding)
 		if err != nil {
 			return r.audit(ctx, tx, p, "read", "cursor", nil)

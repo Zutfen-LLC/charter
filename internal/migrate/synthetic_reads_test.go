@@ -70,7 +70,7 @@ func TestSyntheticProtectedReadsExactPredecessor(t *testing.T) {
    (SELECT to_jsonb(u) FROM users u WHERE id=$1),
    (SELECT to_jsonb(p) FROM projects p WHERE id=$2),
    (SELECT to_jsonb(m) FROM project_members m WHERE project_id=$2 AND user_id=$1),
-   (SELECT to_jsonb(a) FROM synthetic_inspection_audit a WHERE actor_id=$1),
+   (SELECT to_jsonb(a)-'authority_position'-'authority_digest' FROM synthetic_inspection_audit a WHERE actor_id=$1),
    (SELECT to_jsonb(d) FROM synthetic_membership_documents d WHERE project_id=$2),
    (SELECT jsonb_agg(to_jsonb(m) ORDER BY version) FROM schema_migrations m WHERE version<$3),
    (SELECT jsonb_agg(jsonb_build_array(relname,relacl::text) ORDER BY relname) FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname NOT LIKE 'synthetic_%' AND relname NOT IN ('users','projects','tenants','instance'))
@@ -80,7 +80,7 @@ func TestSyntheticProtectedReadsExactPredecessor(t *testing.T) {
 	before := snapshot()
 	applied, err := migrate.Up(ctx, pool)
 	must(err)
-	if !slices.Equal(applied, []string{next, "0018_authority_continuity.sql"}) {
+	if !slices.Equal(applied, []string{next, "0018_authority_continuity.sql", "0019_release_authority_binding.sql"}) {
 		t.Fatalf("unexpected migration delta: %v", applied)
 	}
 	if got := snapshot(); got != before {

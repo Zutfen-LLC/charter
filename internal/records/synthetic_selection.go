@@ -115,6 +115,7 @@ func (s *SyntheticInspection) transaction(ctx context.Context, p store.Principal
 			s.resolveOutstanding(ctx, p.TenantID)
 			return ErrGateClosed
 		}
+		ctx = withCursorAuthority(ctx, snap.head)
 	}
 	var refusal syntheticAuditedRefusal
 	if err := op(ctx, tx, p); err != nil && !errors.As(err, &refusal) {
