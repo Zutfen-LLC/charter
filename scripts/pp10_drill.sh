@@ -18,6 +18,12 @@ NET=charter74drill
 PGPW=${PP10_DRILL_PG_PASSWORD:-test}
 E=${PP10_DRILL_EVIDENCE:-/home/zutfen/charter-74-evidence}
 ROWS=${*:-}
+for row in "$@"; do
+  if [[ ! "$row" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]; then
+    printf '[drill] invalid literal row id\n' >&2
+    exit 2
+  fi
+done
 HEAD=$(git -C "$REPO" rev-parse HEAD)
 EXPECTED=${PP10_EXPECT_HEAD:-}
 if [ -z "$EXPECTED" ] || [ "$HEAD" != "$EXPECTED" ]; then
@@ -52,6 +58,35 @@ SOURCE="$BASE_W/source-$RUN_ID"
 verify_source_snapshot() {
   python3 "$SOURCE/scripts/pp10_snapshot.py" verify \
     --source "$SOURCE" --manifest "$W/out/source-manifest.json"
+}
+verify_selected_rows() {
+  python3 - "$W/out/drill-results.json" "$HEAD" "$@" <<'PY'
+import json
+import sys
+from collections import Counter
+
+def refuse(reason):
+    raise SystemExit("row coverage refused: " + reason)
+
+try:
+    with open(sys.argv[1]) as handle:
+        rows = json.load(handle)
+except (OSError, ValueError):
+    refuse("missing or malformed result file")
+if not isinstance(rows, list) or not rows:
+    refuse("no executed rows")
+if any(not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"] for row in rows):
+    refuse("invalid row identities")
+actual = Counter(row["id"] for row in rows)
+if any(count != 1 for count in actual.values()):
+    refuse("duplicate execution identities")
+wanted = sys.argv[3:]
+if wanted and actual != Counter(wanted):
+    refuse("requested and executed populations differ")
+if any(row.get("producer_sha") != sys.argv[2] or row.get("execution_status") != "assertions_passed" for row in rows):
+    refuse("stale, failed or skipped row")
+print("verified executed row population: " + ", ".join(actual))
+PY
 }
 # The AC store must start empty each run: the rig provisions it with fresh
 # operator keys (root-owned leftovers from prior runs are removed in-container).
@@ -268,9 +303,9 @@ log "charter-ac binary built"
 
 # Only the drill test runs by default; the in-process matrix is executed
 # separately against its own fixture PostgreSQL.
-RUNARGS="-run TestPP10ContinuityDrill"
+RUNARGS=(-run '^TestPP10ContinuityDrill$')
 if [ -n "$ROWS" ]; then
-  RUNARGS="$RUNARGS/$(echo "$ROWS" | tr ' ' '|')"
+  RUNARGS=(-run "^TestPP10ContinuityDrill$/^($(printf '%s' "$ROWS" | tr ' ' '|'))$")
 fi
 
 verify_source_snapshot
@@ -288,7 +323,7 @@ docker run --rm --user "$CONTROLLER_UID:$CONTROLLER_GID" --name drill-go --label
   -e "PP10_EXPECT_SOURCE_HEAD=$HEAD" \
   -e "PP10_DRILL_RESULTS=/work/out/drill-results.json" \
   golang:1.26-bookworm \
-  go test -json -tags "pp10continuity pp10drill" -count=1 -timeout 30m $RUNARGS ./internal/server/ \
+  go test -json -tags "pp10continuity pp10drill" -count=1 -timeout 30m "${RUNARGS[@]}" ./internal/server/ \
   >"$W/out/drill-test.log" 2>&1 &
 TESTPID=$!
 
@@ -309,5 +344,6 @@ if ! wait "$TESTPID"; then
   log "drill test FAILED; attempt retained at $ATTEMPT_E"
   exit 1
 fi
+verify_selected_rows "$@"
 preserve_attempt
 log "drill test completed; attempt retained at $ATTEMPT_E"
