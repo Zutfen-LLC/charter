@@ -134,7 +134,15 @@ func (s *Service) Drain(ctx context.Context, tenant, recoveryID string, opts Dra
 	if err = s.PG.QueryRow(ctx, `SELECT count(*) FROM pg_prepared_xacts`).Scan(&prepared); err != nil {
 		return deny(err)
 	}
-	if err = s.PG.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE state='idle in transaction' AND pid<>pg_backend_pid() AND application_name NOT LIKE 'charter_test_%'`).Scan(&idle); err != nil {
+	// The idle census is strict in production: no session is excluded by
+	// a client-settable application_name. Harness fixtures opt into the
+	// charter_test_ exclusion explicitly via DrainIdleExcludePrefix
+	// (test-only; the zero value excludes nothing).
+	excl := "'-'" // matches no application_name
+	if DrainIdleExcludePrefix != "" {
+		excl = "'" + DrainIdleExcludePrefix + "%'"
+	}
+	if err = s.PG.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE state='idle in transaction' AND pid<>pg_backend_pid() AND application_name NOT LIKE `+excl).Scan(&idle); err != nil {
 		return deny(err)
 	}
 	if err = s.PG.QueryRow(ctx, `SELECT system_identifier::text FROM pg_control_system()`).Scan(&sysid); err != nil {
@@ -272,7 +280,8 @@ func (s *Service) Step(ctx context.Context, tenant, recoveryID, fenceID string, 
 		return err
 	}
 	var prep *authority.Record
-	var progress bool
+	var prepPayloadFound *authority.ReplayPreparePayload
+	var progress *authority.ReplayProgressPayload
 	for i := range chain {
 		r := chain[i]
 		if r.Kind == authority.KindReplayPrepare {
@@ -281,17 +290,32 @@ func (s *Service) Step(ctx context.Context, tenant, recoveryID, fenceID string, 
 			if p.RecoveryID == recoveryID && p.StepID == step.ID {
 				x := r
 				prep = &x
+				y := p
+				prepPayloadFound = &y
 			}
 		}
 		if r.Kind == authority.KindReplayProgress {
 			var p authority.ReplayProgressPayload
 			_ = json.Unmarshal(r.Payload, &p)
 			if p.RecoveryID == recoveryID && p.StepID == step.ID {
-				progress = true
+				x := p
+				progress = &x
 			}
 		}
 	}
-	if progress {
+	if progress != nil {
+		// Idempotent success only when the recorded prepare binds the
+		// exact step being retried: same generation, fence, operation and
+		// projected digests. A different step reusing the ID is refused,
+		// never reported as complete.
+		if prepPayloadFound == nil {
+			return errors.New("recovery: replay progress without a matching prepare")
+		}
+		if prepPayloadFound.Generation != bind.Generation || prepPayloadFound.FenceID != fenceID || progress.FenceID != fenceID ||
+			prepPayloadFound.Operation != step.Operation || prepPayloadFound.BeforeDigest != step.BeforeDigest || prepPayloadFound.AfterDigest != step.AfterDigest ||
+			prepPayloadFound.StepIndex != step.Index {
+			return errors.New("recovery: replayed step id does not bind the requested step")
+		}
 		return nil
 	}
 	// The tenant fence serializes replay mutation: writer exclusion is held
@@ -671,3 +695,10 @@ func (s *Service) resumeCompletionAppend(ctx context.Context, tenant, recoveryID
 	_, _, err = s.append(ctx, tenant, authority.KindRecoveryComplete, 0, authority.Digest{}, cp, bind)
 	return err
 }
+
+// DrainIdleExcludePrefix is a test-only seam: harness fixtures whose pools
+// carry a charter_test_ application name set it so their housekeeping
+// sessions are not counted as outstanding operator work. The production
+// zero value excludes nothing — a live backend cannot dodge the census by
+// setting its own application_name.
+var DrainIdleExcludePrefix string

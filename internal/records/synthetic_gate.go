@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"github.com/Zutfen-LLC/charter/internal/authority"
 	"github.com/jackc/pgx/v5"
@@ -314,7 +315,18 @@ func (g *AuthorityGate) evaluate(ctx context.Context, tx pgx.Tx, tenant string) 
 // recovery in the chain has an exact control acknowledgment row in this
 // image, and the cumulative root agrees (no unchecked >=, §9.4).
 func verifyCompletionLedger(ctx context.Context, tx pgx.Tx, tenant string, chain []authority.Record, head authority.HeadInfo, m authorityMarkers) error {
-	want := map[uint64]authority.Digest{}
+	// want binds each completion to its EXACT tuple: the recovery_complete
+	// payload (receipt digest, audit identity, roots, serialization) at
+	// the acknowledged position.
+	type wantTuple struct {
+		attest   authority.Digest
+		payload  authority.RecoveryCompletePayload
+		raw      json.RawMessage
+		root     authority.Digest
+		foldRoot authority.Digest
+	}
+	want := map[uint64]*wantTuple{}
+	prior := authority.Digest{}
 	for i := range chain {
 		r := &chain[i]
 		if r.Kind != authority.KindRecoveryComplete {
@@ -324,14 +336,20 @@ func verifyCompletionLedger(ctx context.Context, tx pgx.Tx, tenant string, chain
 		if err := json.Unmarshal(r.Payload, &p); err != nil {
 			return err
 		}
-		want[p.AttestationPosition] = p.AttestationDigest
+		tuple := authority.CompletionTuple{RecoveryID: p.RecoveryID, AttestationPosition: p.AttestationPosition, AttestationDigest: p.AttestationDigest, CompletionID: p.CompletionID, ReceiptDigest: p.ReceiptDigest, AuditID: p.AuditID}
+		root := authority.FoldRoot(prior, tuple)
+		want[p.AttestationPosition] = &wantTuple{attest: p.AttestationDigest, payload: p, raw: r.Payload, root: p.NewRoot, foldRoot: root}
+		if p.PriorRoot != prior {
+			return errors.New("completion root chain disagrees with the prior completion")
+		}
+		prior = p.NewRoot
 	}
 	if uint64(len(want)) != head.CompletionCount {
 		return errors.New("completion count disagrees with the chain")
 	}
 	// Only recovery acknowledgments belong to the completion ledger;
 	// lineage-grant acknowledgments prove C7's grant binding instead.
-	rows, err := tx.Query(ctx, `SELECT position, record_digest, completion_root FROM synthetic_control_acknowledgments WHERE tenant_id=$1 AND kind='recovery_attestation'`, tenant)
+	rows, err := tx.Query(ctx, `SELECT position, record_digest, receipt_digest, audit_id, completion_root, completion_payload FROM synthetic_control_acknowledgments WHERE tenant_id=$1 AND kind='recovery_attestation'`, tenant)
 	if err != nil {
 		return err
 	}
@@ -339,8 +357,9 @@ func verifyCompletionLedger(ctx context.Context, tx pgx.Tx, tenant string, chain
 	got := map[uint64]authority.Digest{}
 	for rows.Next() {
 		var pos uint64
-		var digest, root []byte
-		if err := rows.Scan(&pos, &digest, &root); err != nil {
+		var digest, receipt, root, cpJSON []byte
+		var auditID int64
+		if err := rows.Scan(&pos, &digest, &receipt, &auditID, &root, &cpJSON); err != nil {
 			return err
 		}
 		if len(digest) != 32 {
@@ -349,6 +368,27 @@ func verifyCompletionLedger(ctx context.Context, tx pgx.Tx, tenant string, chain
 		var d authority.Digest
 		copy(d[:], digest)
 		got[pos] = d
+		w, ok := want[pos]
+		if !ok {
+			continue
+		}
+		// C8 is exact completion-history agreement, never numeric: each
+		// durable receipt must bind the exact recovery_complete tuple —
+		// receipt digest, audit identity, roots and the serialized
+		// payload — and the folded root must equal the recorded root.
+		if len(receipt) != 32 || !bytesEqual(receipt, w.payload.ReceiptDigest[:]) {
+			return errors.New("completion receipt digest disagrees with the chain")
+		}
+		if fmt.Sprint(auditID) != w.payload.AuditID {
+			return errors.New("completion audit identity disagrees with the chain")
+		}
+		if len(root) != 32 || !bytesEqual(root, w.payload.NewRoot[:]) || w.foldRoot != w.payload.NewRoot || w.root != w.foldRoot {
+			return errors.New("completion root disagrees with the chain")
+		}
+		var cp authority.RecoveryCompletePayload
+		if json.Unmarshal(cpJSON, &cp) != nil || cp != w.payload {
+			return errors.New("durable completion payload disagrees with the chain")
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return err
@@ -357,11 +397,11 @@ func verifyCompletionLedger(ctx context.Context, tx pgx.Tx, tenant string, chain
 		return errors.New("control acknowledgment ledger disagrees with the chain")
 	}
 	for pos, digest := range want {
-		if got[pos] != digest {
+		if got[pos] == (authority.Digest{}) || got[pos] != digest.attest {
 			return errors.New("control acknowledgment mismatch")
 		}
 	}
-	if m.completionRoot != head.CompletionRoot {
+	if m.completionRoot != head.CompletionRoot || prior != head.CompletionRoot {
 		return errors.New("completion root disagrees with the head")
 	}
 	return nil
@@ -407,4 +447,16 @@ func (g *AuthorityGate) GateStateFor(ctx context.Context, pool *pgxpool.Pool, te
 	defer tx.Rollback(context.Background()) //nolint:errcheck
 	snap, _ := g.evaluate(ctx, tx, tenant)
 	return snap.state
+}
+
+func bytesEqual(a []byte, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }

@@ -81,14 +81,15 @@ type proofFrame struct {
 	Deployment string `json:"deployment"`
 	Tenant     string `json:"tenant"`
 	Op         string `json:"op"`
+	Request    Digest `json:"request"`
 	Lineage    Digest `json:"lineage"`
 	Nonce      uint64 `json:"nonce"`
 }
 
-func (p *LineageProof) frame(deployment, tenant, op string) []byte {
+func (p *LineageProof) frame(deployment, tenant, op string, request Digest) []byte {
 	encoded, _ := json.Marshal(proofFrame{
 		Domain: "pp10-ac-proof-v1", Deployment: deployment, Tenant: tenant, Op: op,
-		Lineage: p.Lineage(), Nonce: p.Nonce,
+		Lineage: p.Lineage(), Nonce: p.Nonce, Request: request,
 	})
 	return encoded
 }
@@ -102,21 +103,24 @@ func (p *LineageProof) Lineage() Digest {
 	return hash([]byte("pp10-lineage-v1"), ed25519.PublicKey(raw), p.BootNonce[:])
 }
 
-// SignLineageProof signs the (deployment, tenant, op, nonce) frame.
-func SignLineageProof(k *LineageKey, deployment, tenant, op string, nonce uint64) LineageProof {
+// SignLineageProof signs the (deployment, tenant, op, request, nonce)
+// frame. The request digest binds the proof to the exact mutation being
+// submitted: a captured proof cannot be substituted into a different
+// request for the same tenant.
+func SignLineageProof(k *LineageKey, deployment, tenant, op string, request Digest, nonce uint64) LineageProof {
 	p := LineageProof{PublicKey: hex.EncodeToString(k.Public), BootNonce: k.BootNonce, Nonce: nonce}
-	p.Sig = ed25519.Sign(k.Private, p.frame(deployment, tenant, op))
+	p.Sig = ed25519.Sign(k.Private, p.frame(deployment, tenant, op, request))
 	return p
 }
 
 // verify checks the proof: the presented key must hash to the lineage
 // digest in the frame, and the signature must verify under that key.
-func (p *LineageProof) verify(deployment, tenant, op string) bool {
+func (p *LineageProof) verify(deployment, tenant, op string, request Digest) bool {
 	raw, err := hex.DecodeString(p.PublicKey)
 	if err != nil || len(raw) != ed25519.PublicKeySize || len(p.Sig) != ed25519.SignatureSize {
 		return false
 	}
-	return ed25519.Verify(ed25519.PublicKey(raw), p.frame(deployment, tenant, op), p.Sig)
+	return ed25519.Verify(ed25519.PublicKey(raw), p.frame(deployment, tenant, op, request), p.Sig)
 }
 
 // OperatorKey is the guarded operator channel credential (D-8): a distinct
@@ -147,28 +151,30 @@ type operatorFrame struct {
 	Deployment string `json:"deployment"`
 	Tenant     string `json:"tenant"`
 	Op         string `json:"op"`
+	Request    Digest `json:"request"`
 	Nonce      uint64 `json:"nonce"`
 }
 
-func (p *OperatorProof) frame(deployment, tenant, op string) []byte {
+func (p *OperatorProof) frame(deployment, tenant, op string, request Digest) []byte {
 	encoded, _ := json.Marshal(operatorFrame{
-		Domain: "pp10-ac-operator-v1", Deployment: deployment, Tenant: tenant, Op: op, Nonce: p.Nonce,
+		Domain: "pp10-ac-operator-v1", Deployment: deployment, Tenant: tenant, Op: op, Nonce: p.Nonce, Request: request,
 	})
 	return encoded
 }
 
-// Sign produces the guarded-channel proof for one request.
-func (k *OperatorKey) Sign(deployment, tenant, op string, nonce uint64) OperatorProof {
+// Sign produces the guarded-channel proof for one request, binding the
+// request digest like the lineage proof.
+func (k *OperatorKey) Sign(deployment, tenant, op string, request Digest, nonce uint64) OperatorProof {
 	p := OperatorProof{Nonce: nonce}
-	p.Sig = ed25519.Sign(k.Private, p.frame(deployment, tenant, op))
+	p.Sig = ed25519.Sign(k.Private, p.frame(deployment, tenant, op, request))
 	return p
 }
 
-func (p *OperatorProof) verify(pub ed25519.PublicKey, deployment, tenant, op string) bool {
+func (p *OperatorProof) verify(pub ed25519.PublicKey, deployment, tenant, op string, request Digest) bool {
 	if pub == nil || len(p.Sig) != ed25519.SignatureSize {
 		return false
 	}
-	return ed25519.Verify(pub, p.frame(deployment, tenant, op), p.Sig)
+	return ed25519.Verify(pub, p.frame(deployment, tenant, op, request), p.Sig)
 }
 
 // ParseKey decodes a hex ed25519 public key.

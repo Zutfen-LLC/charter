@@ -65,12 +65,17 @@ func UnixTransport(path string) http.RoundTripper {
 	}
 }
 
-func (c *Client) peer(tenant, op string) (PeerAuth, error) {
+// peer signs the request-bound proof. The request is the exact content
+// about to be submitted (Peer is ignored by the digest); head and chain
+// reads pass the same stub the server reconstructs.
+func (c *Client) peer(req *AppendRequest, op string) (PeerAuth, error) {
+	request := bindRequest(op, req)
+	tenant := req.TenantID
 	switch {
 	case c.lineage != nil && c.operator == nil:
-		return PeerAuth{Lineage: sigPtr(SignLineageProof(c.lineage, c.deployment, tenant, op, c.nonce.Add(1)))}, nil
+		return PeerAuth{Lineage: sigPtr(SignLineageProof(c.lineage, c.deployment, tenant, op, request, c.nonce.Add(1)))}, nil
 	case c.operator != nil && c.lineage == nil:
-		return PeerAuth{Operator: sigPtr(c.operator.Sign(c.deployment, tenant, op, c.nonce.Add(1)))}, nil
+		return PeerAuth{Operator: sigPtr(c.operator.Sign(c.deployment, tenant, op, request, c.nonce.Add(1)))}, nil
 	}
 	return PeerAuth{}, fmt.Errorf("authority: client has no exactly-one peer credential")
 }
@@ -108,7 +113,7 @@ func (c *Client) post(ctx context.Context, path string, body, into any) error {
 // Append submits one conditional append. ExpectedSlot and
 // ExpectedAuthorityHead are the caller's CAS view.
 func (c *Client) Append(ctx context.Context, req *AppendRequest) (*Record, HeadInfo, error) {
-	peer, err := c.peer(req.TenantID, "append")
+	peer, err := c.peer(req, "append")
 	if err != nil {
 		return nil, HeadInfo{}, err
 	}
@@ -125,7 +130,7 @@ func (c *Client) Append(ctx context.Context, req *AppendRequest) (*Record, HeadI
 
 // Head reads the gated head snapshot (C7 enforcing on the AC side).
 func (c *Client) Head(ctx context.Context, tenant string) (HeadInfo, error) {
-	peer, err := c.peer(tenant, "head")
+	peer, err := c.peer(&AppendRequest{TenantID: tenant, Kind: KindIntent}, "head")
 	if err != nil {
 		return HeadInfo{}, err
 	}
@@ -149,7 +154,9 @@ func (c *Client) Head(ctx context.Context, tenant string) (HeadInfo, error) {
 
 // Chain reads the records above sinceSlot (read-only).
 func (c *Client) Chain(ctx context.Context, tenant string, sinceSlot uint64) ([]Record, error) {
-	peer, err := c.peer(tenant, "record")
+	// The stub mirrors the server's chain authentication (SinceSlot is
+	// carried in Position) so the request digests agree.
+	peer, err := c.peer(&AppendRequest{TenantID: tenant, Kind: KindIntent, Position: sinceSlot}, "record")
 	if err != nil {
 		return nil, err
 	}

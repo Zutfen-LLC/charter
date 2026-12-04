@@ -271,15 +271,17 @@ func (s *SyntheticInspection) appendAuthorityRecord(ctx context.Context, tenant 
 		// Exact-retry classification: the position may already be held —
 		// a re-drive after a completed Phase 2 surfaces as "position is
 		// not head+1" (the AC's forward-only position rule), not only as
-		// cas_stale. Either way an exact (position, intent, digest) match
-		// is the completed Phase 2; anything else is a fork.
+		// cas_stale. An exact match binds record kind, the transition
+		// identity (intent, targets, actor — the recorded after-image
+		// Applied is excluded: the re-drive reconstructs it, and the
+		// governing digest already binds the applied rows) and the
+		// governing digest; any other record at the position is a fork.
 		chain, cerr := s.gate.client.Chain(ctx, tenant, 0)
 		if cerr == nil {
 			for i := range chain {
 				r := &chain[i]
 				if r.Position == position {
-					var tp authority.TransitionPayload
-					if json.Unmarshal(r.Payload, &tp) == nil && tp.IntentID == intentID && r.GoverningDigest == gov {
+					if r.Kind == authorityKindOf(plan.kind) && transitionIdentity(r.Payload) == transitionIdentity(payload) && r.GoverningDigest == gov {
 						return r, nil
 					}
 					return nil, errors.New("synthetic authority: fork at pending position")
@@ -526,21 +528,38 @@ func (s *SyntheticInspection) classifyIntent(ctx context.Context, tx pgx.Tx, ten
 		}
 		return "drive", "", reDriveDisable(tr.GrantID)
 	case tr.Kind == "epoch_advance" && tr.SubKind == "remap":
+		// The intent's Applied is the BEFORE image (matter and epoch at
+		// issue time); the recorded target is tr.MatterID. A re-drive is
+		// legal only when the live project still matches the before image
+		// exactly: a drifted project is never blindly re-mapped (that
+		// could carry it onto a matter holding grants issued for it), and
+		// an already-applied remap stays closed.
 		var matter string
-		err := tx.QueryRow(ctx, `SELECT matter_id::text FROM projects WHERE tenant_id=$1 AND id=$2`, tenant, tr.GrantID).Scan(&matter)
+		err := tx.QueryRow(ctx, `SELECT matter_id::text, coalesce(extract(epoch from protected_membership_epoch),-1) FROM projects WHERE tenant_id=$1 AND id=$2`, tenant, tr.GrantID).Scan(&matter, new(float64))
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "cancel", "subject_absent", nil
 		}
 		if err != nil {
 			return "stay_closed", "", nil
 		}
-		var applied struct {
-			MatterID string `json:"matter_id"`
-		}
-		if json.Unmarshal(tr.Applied, &applied) != nil || applied.MatterID == "" || applied.MatterID == matter {
+		if tr.MatterID == "" || matter == tr.MatterID {
 			return "stay_closed", "", nil
 		}
-		return "drive", "", reDriveRemap(tr.GrantID, applied.MatterID)
+		var before struct {
+			MatterID string  `json:"matter_id"`
+			Epoch    float64 `json:"protected_membership_epoch"`
+		}
+		if json.Unmarshal(tr.Applied, &before) != nil {
+			return "stay_closed", "", nil
+		}
+		var epoch float64
+		if qerr := tx.QueryRow(ctx, `SELECT coalesce(extract(epoch from protected_membership_epoch),-1) FROM projects WHERE tenant_id=$1 AND id=$2`, tenant, tr.GrantID).Scan(&epoch); qerr == nil && epoch != before.Epoch {
+			return "stay_closed", "remap_before_state_drifted", nil
+		}
+		if before.MatterID == "" || matter != before.MatterID {
+			return "stay_closed", "remap_before_state_drifted", nil
+		}
+		return "drive", "", reDriveRemap(tr.GrantID, tr.MatterID)
 	}
 	return "stay_closed", "", nil
 }
@@ -595,4 +614,17 @@ func reDriveRemap(projectID, matter string) func(string, pgx.Tx) (json.RawMessag
 		}
 		return nil, nil
 	}
+}
+
+// transitionIdentity digests a transition payload's binding identity —
+// everything except the after-image (Applied), which a re-drive
+// reconstructs while the governing digest binds the applied rows.
+func transitionIdentity(payload json.RawMessage) string {
+	var tp authority.TransitionPayload
+	if json.Unmarshal(payload, &tp) != nil {
+		return "malformed:" + string(payload)
+	}
+	tp.Applied = nil
+	b, _ := json.Marshal(tp)
+	return string(b)
 }

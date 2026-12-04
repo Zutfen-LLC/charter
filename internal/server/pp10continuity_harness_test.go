@@ -21,6 +21,7 @@ import (
 	"github.com/Zutfen-LLC/charter/internal/authority"
 	"github.com/Zutfen-LLC/charter/internal/handoff"
 	"github.com/Zutfen-LLC/charter/internal/records"
+	"github.com/Zutfen-LLC/charter/internal/recovery"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -84,6 +85,11 @@ type pp10AuditCounts struct {
 }
 
 func newPP10ContinuityFixture(t *testing.T) *pp10ContinuityFixture {
+	// Harness pools carry a charter_test_<schema> application name; the
+	// drain's idle census excludes them explicitly (production excludes
+	// nothing — see recovery.DrainIdleExcludePrefix).
+	recovery.DrainIdleExcludePrefix = "charter_test_"
+	t.Cleanup(func() { recovery.DrainIdleExcludePrefix = "" })
 	t.Helper()
 	f := newReadsHTTP(t)
 	dir := t.TempDir()

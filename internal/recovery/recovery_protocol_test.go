@@ -19,6 +19,11 @@ import (
 // recoveryProtocolFixture provisions an operator AC, activates a bootstrap
 // lineage through the guarded handoff service, and binds its PG image marker.
 func recoveryProtocolFixture(t *testing.T) (*Service, *authority.Client, string) {
+	// Harness pools carry a charter_test_<schema> application name; the
+	// drain's idle census excludes them explicitly (production excludes
+	// nothing — see DrainIdleExcludePrefix).
+	DrainIdleExcludePrefix = "charter_test_"
+	t.Cleanup(func() { DrainIdleExcludePrefix = "" })
 	t.Helper()
 	ctx := context.Background()
 	pool := testdb.New(t)

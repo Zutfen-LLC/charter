@@ -78,6 +78,32 @@ type AppendRequest struct {
 	Admission             *AdmissionBinding `json:"admission,omitempty"`
 }
 
+// bindRequest digests the append request's authenticated content: every
+// field a proof must be bound to, excluding the peer proofs themselves.
+// Head and chain reads bind the same shape through a stub request so the
+// client and server compute identical digests (the chain stub carries
+// SinceSlot in Position).
+func bindRequest(op string, req *AppendRequest) Digest {
+	encoded, _ := json.Marshal(struct {
+		Op       string            `json:"op"`
+		Kind     Kind              `json:"kind"`
+		TenantID string            `json:"tenant"`
+		Payload  json.RawMessage   `json:"payload,omitempty"`
+		Position uint64            `json:"position"`
+		Gov      Digest            `json:"gov"`
+		Slot     uint64            `json:"slot"`
+		Head     uint64            `json:"head"`
+		Adm      *AdmissionBinding `json:"adm,omitempty"`
+		DBBind   string            `json:"db,omitempty"`
+	}{op, req.Kind, req.TenantID, req.Payload, req.Position, req.GoverningDigest, req.ExpectedSlot, req.ExpectedAuthorityHead, req.Admission, req.DBBinding})
+	return hash(encoded)
+}
+
+// keyDigest digests an operator public key for nonce-replay tracking.
+func keyDigest(pub ed25519.PublicKey) Digest {
+	return hash([]byte("pp10-operator-key-v1"), pub)
+}
+
 // AppendResponse returns the durable, signed, read-back record.
 type AppendResponse struct {
 	Record Record   `json:"record"`
@@ -737,22 +763,35 @@ func (s *Server) authenticate(req *AppendRequest, op string) (Digest, error) {
 	if (req.Peer.Lineage != nil) == (req.Peer.Operator != nil) {
 		return ZeroDigest, &APIError{Code: "unauthorized", Detail: "exactly one peer class required"}
 	}
+	// The proof is bound to the exact request content (kind, payload,
+	// position, CAS view, admission): a captured proof cannot be
+	// substituted into a different request for the same tenant.
+	request := bindRequest(op, req)
+	st := s.tenant(req.TenantID)
 	if req.Peer.Lineage != nil {
 		p := req.Peer.Lineage
-		if !p.verify(s.genesis.DeploymentID, req.TenantID, op) {
+		if !p.verify(s.genesis.DeploymentID, req.TenantID, op, request) {
 			return ZeroDigest, &APIError{Code: "unauthorized", Detail: "lineage proof does not verify"}
 		}
 		d := p.Lineage()
-		st := s.tenant(req.TenantID)
 		if last, seen := st.lastNonce[d]; seen && p.Nonce <= last {
 			return ZeroDigest, &APIError{Code: "unauthorized", Detail: "lineage proof nonce not increasing"}
 		}
 		st.lastNonce[d] = p.Nonce
 		return d, nil
 	}
-	if !req.Peer.Operator.verify(s.operator, s.genesis.DeploymentID, req.TenantID, op) {
+	p := req.Peer.Operator
+	if !p.verify(s.operator, s.genesis.DeploymentID, req.TenantID, op, request) {
 		return ZeroDigest, &APIError{Code: "unauthorized", Detail: "operator proof does not verify"}
 	}
+	// Operator proofs are replay-checked with the same per-tenant
+	// high-water as lineage proofs (the digest of the pinned operator key
+	// is the tracking identity).
+	d := keyDigest(s.operator)
+	if last, seen := st.lastNonce[d]; seen && p.Nonce <= last {
+		return ZeroDigest, &APIError{Code: "unauthorized", Detail: "operator proof nonce not increasing"}
+	}
+	st.lastNonce[d] = p.Nonce
 	return ZeroDigest, nil
 }
 
@@ -784,7 +823,7 @@ func (s *Server) Records(req *ChainRequest) ([]Record, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := s.tenant(req.TenantID)
-	if _, err := s.authenticate(&AppendRequest{Peer: req.Peer, TenantID: req.TenantID, Kind: KindIntent}, "record"); err != nil {
+	if _, err := s.authenticate(&AppendRequest{Peer: req.Peer, TenantID: req.TenantID, Kind: KindIntent, Position: req.SinceSlot}, "record"); err != nil {
 		return nil, err
 	}
 	var out []Record
