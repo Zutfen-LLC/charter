@@ -4,10 +4,16 @@
 package server
 
 import (
+	"encoding/json"
 	"fmt"
+	"io/fs"
+	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/Zutfen-LLC/charter/internal/authority"
 	"github.com/Zutfen-LLC/charter/internal/records"
 )
 
@@ -18,7 +24,10 @@ func init() {
 	}{
 		{"Q-01-surfaces", pp10SurfaceRowQ01},
 		{"Q-02-surfaces", pp10SurfaceRowQ02},
+		{"Q-03-surfaces", pp10SurfaceRowQ03},
 		{"Q-04-surfaces", pp10SurfaceRowQ04},
+		{"Q-05-surfaces", pp10SurfaceRowQ05},
+		{"Q-10-surfaces", pp10SurfaceRowQ10},
 		{"Q-09-surfaces", pp10SurfaceRowQ09},
 		{"Q-14-surfaces", pp10SurfaceRowQ14},
 	} {
@@ -100,6 +109,264 @@ func pp10SurfaceCrashRow(t *testing.T, r *drillRig, id string, phase int) string
 		})
 	}
 	return fmt.Sprintf("M/I/L/A each independently refused with exact sanitized 503 and no release allow after a Phase %d interruption; each path used a separate fresh tenant", phase)
+}
+
+func pp10SurfaceRowQ03(t *testing.T, r *drillRig) string {
+	for _, pathID := range []string{"M", "I", "L", "A"} {
+		t.Run(pathID, func(t *testing.T) {
+			fx := pp10SupplementFixture(t, r)
+			surfaces := pp10AllSurfaces(t, fx)
+			member := pp10SurfaceByID(t, surfaces, "M")
+			target := pp10SurfaceByID(t, surfaces, pathID)
+			records.TransitionFault = func(after int) bool { return after == 1 }
+			fx.http.call(t, "erin", http.MethodPost, membershipRevokePath(member.Grant), "", http.StatusServiceUnavailable)
+			records.TransitionFault = nil
+			t.Cleanup(func() { records.TransitionFault = nil })
+			unknownBefore := pp10RefusalUnknowns(t, fx)
+			first := pp10SurfaceRead(t, fx, target, http.StatusServiceUnavailable)
+			if first != "{\"error\":\"unavailable\"}\n" || pp10RefusalUnknowns(t, fx) != unknownBefore+1 {
+				t.Fatalf("%s first post-crash refusal body=%q unknown=%d want=%d", pathID, first, pp10RefusalUnknowns(t, fx), unknownBefore+1)
+			}
+			for _, s := range surfaces {
+				if s.ID == "M" {
+					denyBefore := pp10SurfaceOutcomes(t, fx, s, "deny")
+					body := pp10SurfaceRead(t, fx, s, http.StatusNotFound)
+					if body != "{\"error\":\"not found\"}\n" || pp10SurfaceOutcomes(t, fx, s, "deny") != denyBefore+1 {
+						t.Fatalf("revoked M did not produce exact 404 and one deny row: %q", body)
+					}
+					continue
+				}
+				pp10SurfaceRead(t, fx, s, http.StatusOK)
+			}
+			head, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var position, acked uint64
+			if err := fx.http.records.QueryRow(fx.http.ctx, `SELECT position,acked_position FROM synthetic_authority_position WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&position, &acked); err != nil {
+				t.Fatal(err)
+			}
+			if head.AuthorityHead != position || position != acked {
+				t.Fatalf("replayed head/position/acked=%d/%d/%d", head.AuthorityHead, position, acked)
+			}
+		})
+	}
+	return "for each M/I/L/A release path the first post-crash read returned exact 503/+1 unknown; replay converged, revoked M returned exact 404/+1 deny, and I/L/A unrelated grants returned exact projection/+1 scoped allow"
+}
+
+func pp10SurfaceRowQ05(t *testing.T, r *drillRig) string {
+	for _, pathID := range []string{"M", "I", "L", "A"} {
+		t.Run(pathID, func(t *testing.T) {
+			fx := pp10SupplementFixture(t, r)
+			surfaces := pp10AllSurfaces(t, fx)
+			member := pp10SurfaceByID(t, surfaces, "M")
+			h0, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var position, acked uint64
+			if err := fx.http.records.QueryRow(fx.http.ctx, `SELECT position,acked_position FROM synthetic_authority_position WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&position, &acked); err != nil {
+				t.Fatal(err)
+			}
+			if h0.AuthorityHead != position || position != acked {
+				t.Fatalf("setup markers disagree: head/position/acked=%d/%d/%d", h0.AuthorityHead, position, acked)
+			}
+			records.TransitionFault = func(after int) bool { return after == 1 }
+			fx.http.call(t, "erin", http.MethodPost, membershipRevokePath(member.Grant), "", http.StatusServiceUnavailable)
+			records.TransitionFault = nil
+			t.Cleanup(func() { records.TransitionFault = nil })
+			var intent string
+			if err := fx.http.records.QueryRow(fx.http.ctx, `SELECT intent_id FROM synthetic_authority_pending WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&intent); err != nil {
+				t.Fatal(err)
+			}
+			payload, err := json.Marshal(authority.TransitionPayload{Kind: "revoke", GrantTable: "synthetic_membership_grants", GrantID: member.Grant, ActorID: fx.http.e.users["erin"], RequestedBy: fx.http.e.users["erin"], IntentID: intent, Applied: json.RawMessage(`{"fork":true}`)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := fx.serving.Append(fx.http.ctx, &authority.AppendRequest{Kind: authority.KindRevoke, TenantID: fx.http.e.tenant, Position: position + 1, GoverningDigest: authority.Digest{0x5a}, ExpectedSlot: h0.SlotHead + 2, ExpectedAuthorityHead: h0.AuthorityHead, Payload: payload}); err != nil {
+				t.Fatal(err)
+			}
+			var pendingDigest []byte
+			if err := fx.http.records.QueryRow(fx.http.ctx, `SELECT governing_digest FROM synthetic_authority_pending WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&pendingDigest); err != nil {
+				t.Fatal(err)
+			}
+			unknownBefore := pp10RefusalUnknowns(t, fx)
+			target := pp10SurfaceByID(t, surfaces, pathID)
+			body := pp10SurfaceRead(t, fx, target, http.StatusServiceUnavailable)
+			if body != "{\"error\":\"unavailable\"}\n" || pp10RefusalUnknowns(t, fx) != unknownBefore+1 {
+				t.Fatalf("%s fork refusal body=%q unknown=%d before=%d", pathID, body, pp10RefusalUnknowns(t, fx), unknownBefore)
+			}
+			h1, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+			if err != nil {
+				t.Fatal(err)
+			}
+			chain, err := fx.serving.Chain(fx.http.ctx, fx.http.e.tenant, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fork authority.Record
+			for _, rec := range chain {
+				if rec.Position == position+1 {
+					fork = rec
+				}
+			}
+			if h1.AuthorityHead != position+1 || fork.Position != position+1 || fork.GoverningDigest == (authority.Digest{}) || string(fork.GoverningDigest[:]) == string(pendingDigest) {
+				t.Fatalf("fork proof missing: head=%d fork=%d", h1.AuthorityHead, fork.Position)
+			}
+			var currentPosition, currentAcked uint64
+			if err := fx.http.records.QueryRow(fx.http.ctx, `SELECT position,acked_position FROM synthetic_authority_position WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&currentPosition, &currentAcked); err != nil {
+				t.Fatal(err)
+			}
+			if currentPosition != position || currentAcked != acked {
+				t.Fatalf("fork refusal changed markers: %d/%d want %d/%d", currentPosition, currentAcked, position, acked)
+			}
+		})
+	}
+	return "for each M/I/L/A forked N+1 refusal returned exact 503/+1 unknown/zero protected allow; AC head is N+1 with governing digest different from PostgreSQL pending digest; PostgreSQL position/acked remain N"
+}
+
+func pp10SurfaceByID(t *testing.T, surfaces []pp10Surface, id string) pp10Surface {
+	t.Helper()
+	for _, s := range surfaces {
+		if s.ID == id {
+			return s
+		}
+	}
+	t.Fatalf("missing surface %s", id)
+	return pp10Surface{}
+}
+
+func pp10RefusalUnknowns(t *testing.T, fx *pp10ContinuityFixture) int {
+	t.Helper()
+	var n int
+	if err := fx.http.records.QueryRow(fx.http.ctx, `SELECT count(*) FROM synthetic_recovery_audit WHERE tenant_id=$1 AND action='refusal' AND outcome='unknown'`, fx.http.e.tenant).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func pp10SurfaceOutcomes(t *testing.T, fx *pp10ContinuityFixture, s pp10Surface, outcome string) int {
+	t.Helper()
+	var n int
+	if err := fx.http.records.QueryRow(fx.http.ctx, "SELECT count(*) FROM "+s.AuditTable+" WHERE tenant_id=$1 AND actor_id=$2 AND grant_id=$3 AND action=$4 AND outcome=$5", fx.http.e.tenant, fx.http.e.users["alice"], s.Grant, s.Action, outcome).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func pp10SurfaceRowQ10(t *testing.T, r *drillRig) string {
+	for _, pathID := range []string{"M", "I", "L", "A"} {
+		t.Run(pathID, func(t *testing.T) {
+			fx := pp10SupplementFixture(t, r)
+			var acBackup string
+			if r == nil {
+				acBackup = filepath.Join(t.TempDir(), "ac-before-ack")
+				pp10CopyAuthorityStore(t, filepath.Dir(fx.listener.Addr().String()), acBackup)
+			} else {
+				drillSignal(t, r, "q10-ac-snapshot", fmt.Sprintf(`{"tenant_id":%q}`, fx.http.e.tenant))
+				drillWait(t, r, "q10-ac-snapshot")
+			}
+			surfaces := pp10AllSurfaces(t, fx)
+			target := pp10SurfaceByID(t, surfaces, pathID)
+			var beforePosition, beforeAcked uint64
+			if err := fx.http.records.QueryRow(fx.http.ctx, `SELECT position,acked_position FROM synthetic_authority_position WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&beforePosition, &beforeAcked); err != nil {
+				t.Fatal(err)
+			}
+			if beforePosition != beforeAcked || beforeAcked == 0 {
+				t.Fatalf("Q-10 setup markers=%d/%d", beforePosition, beforeAcked)
+			}
+			if r == nil {
+				if err := fx.acServer.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if err := fx.listener.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.RemoveAll(filepath.Dir(fx.listener.Addr().String())); err != nil {
+					t.Fatal(err)
+				}
+				pp10CopyAuthorityStore(t, acBackup, filepath.Dir(fx.listener.Addr().String()))
+				srv, err := authority.NewServer(filepath.Dir(fx.listener.Addr().String()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				sock := fx.listener.Addr().String()
+				ln, err := net.Listen("unix", sock)
+				if err != nil {
+					t.Fatal(err)
+				}
+				server := &http.Server{Handler: srv.Handler()}
+				go func() { _ = server.Serve(ln) }()
+				t.Cleanup(func() { _ = server.Close(); _ = ln.Close() })
+			} else {
+				drillSignal(t, r, "q10-ac-restore", fmt.Sprintf(`{"tenant_id":%q,"acked_position":%d}`, fx.http.e.tenant, beforeAcked))
+				drillWait(t, r, "q10-ac-restore")
+			}
+			head, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if head.AuthorityHead >= beforeAcked {
+				t.Fatalf("AC rollback not behind acknowledged PostgreSQL image: head=%d acked=%d", head.AuthorityHead, beforeAcked)
+			}
+			unknownBefore := pp10RefusalUnknowns(t, fx)
+			body := pp10SurfaceRead(t, fx, target, http.StatusServiceUnavailable)
+			if body != "{\"error\":\"unavailable\"}\n" || pp10RefusalUnknowns(t, fx) != unknownBefore+1 {
+				t.Fatalf("%s lost-head refusal body=%q unknown=%d", pathID, body, pp10RefusalUnknowns(t, fx))
+			}
+			var afterPosition, afterAcked uint64
+			if err := fx.http.records.QueryRow(fx.http.ctx, `SELECT position,acked_position FROM synthetic_authority_position WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&afterPosition, &afterAcked); err != nil {
+				t.Fatal(err)
+			}
+			if afterPosition != beforePosition || afterAcked != beforeAcked {
+				t.Fatalf("Q-10 refusal rewrote markers: %d/%d -> %d/%d", beforePosition, beforeAcked, afterPosition, afterAcked)
+			}
+		})
+	}
+	return "for each M/I/L/A an AC data-directory rollback restored head below PostgreSQL ack; release returned exact 503/+1 unknown with no allow and unchanged position/acked (local store replay or controller q10-ac-snapshot/q10-ac-restore markers)"
+}
+
+func pp10CopyAuthorityStore(t *testing.T, source, destination string) {
+	t.Helper()
+	if err := os.MkdirAll(destination, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := filepath.WalkDir(source, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(source, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() && !entry.IsDir() {
+			return nil
+		}
+		dst := filepath.Join(destination, rel)
+		if entry.IsDir() {
+			return os.MkdirAll(dst, info.Mode().Perm())
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+			return err
+		}
+		body, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(dst, body, info.Mode().Perm()); err != nil {
+			return err
+		}
+		return os.Chmod(dst, info.Mode().Perm())
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func pp10SurfaceRowQ09(t *testing.T, r *drillRig) string {
@@ -223,7 +490,10 @@ func TestPP10SurfaceSupplementsLocal(t *testing.T) {
 	}{
 		{"Q-01", pp10SurfaceRowQ01},
 		{"Q-02", pp10SurfaceRowQ02},
+		{"Q-03", pp10SurfaceRowQ03},
 		{"Q-04", pp10SurfaceRowQ04},
+		{"Q-05", pp10SurfaceRowQ05},
+		{"Q-10", pp10SurfaceRowQ10},
 		{"Q-09", pp10SurfaceRowQ09},
 		{"Q-14", pp10SurfaceRowQ14},
 	} {
