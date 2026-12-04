@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: Apache-2.0
+package recovery
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"path/filepath"
+	"testing"
+
+	"github.com/Zutfen-LLC/charter/internal/authority"
+	"github.com/Zutfen-LLC/charter/internal/store"
+	"github.com/Zutfen-LLC/charter/internal/testdb"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func startRecoveryAC(t *testing.T, tenant string) (*authority.Client, *authority.Client, authority.Digest) {
+	t.Helper()
+	dir := t.TempDir()
+	op, err := authority.GenerateOperatorKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := authority.Provision(dir, "recovery-test", op.Public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := authority.NewServer(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(dir, "ac.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() { _ = srv.Serve(ln) }()
+	pub, err := authority.ParseKey(g.VerifyingKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	operator := authority.NewClient("http://ac/", g.DeploymentID, g.GenesisDigest, pub, authority.UnixTransport(sock)).WithOperator(op)
+	lineageKey, err := authority.GenerateLineageKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lineage := authority.NewClient("http://ac/", g.DeploymentID, g.GenesisDigest, pub, authority.UnixTransport(sock)).WithLineage(lineageKey)
+	// Bootstrap the required active lineage through the existing guarded handoff protocol.
+	_, _, err = operator.Append(context.Background(), &authority.AppendRequest{Kind: authority.KindLineageFence, TenantID: tenant, ExpectedSlot: 1, ExpectedAuthorityHead: 0, Payload: []byte(`{"handoff_id":"boot","generation":1,"prior_lineage":"0000000000000000000000000000000000000000000000000000000000000000"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant, _, err := operator.Append(context.Background(), &authority.AppendRequest{Kind: authority.KindLineageGrant, TenantID: tenant, Position: 1, GoverningDigest: authority.Digest{1}, ExpectedSlot: 2, ExpectedAuthorityHead: 0, Admission: &authority.AdmissionBinding{Kind: "handoff", ID: "boot", Generation: 1}, Payload: mustJSON(t, authority.LineageGrantPayload{HandoffID: "boot", Generation: 1, NewLineage: lineageKey.Digest(), FencedLineage: authority.ZeroDigest})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = operator.Append(context.Background(), &authority.AppendRequest{Kind: authority.KindLineageHandoffComplete, TenantID: tenant, ExpectedSlot: 3, ExpectedAuthorityHead: 1, Admission: &authority.AdmissionBinding{Kind: "handoff", ID: "boot", Generation: 1}, Payload: mustJSON(t, authority.LineageHandoffCompletePayload{HandoffID: "boot", Generation: 1, GrantPosition: 1, GrantDigest: grant.Digest})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return operator, lineage, lineageKey.Digest()
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, e := json.Marshal(v)
+	if e != nil {
+		t.Fatal(e)
+	}
+	return b
+}
+
+func TestConstructorRequiresOperatorPeer(t *testing.T) {
+	pool := testdb.New(t)
+	tenant, err := (&store.Store{DB: pool}).CreateTenant(context.Background(), "https://fixture.invalid", "recovery-test", "recovery fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	operator, lineage, _ := startRecoveryAC(t, tenant)
+	if _, err := NewService(lineage, pool); err == nil {
+		t.Fatal("lineage client accepted")
+	}
+	if _, err := NewService(operator, pool); err != nil {
+		t.Fatalf("operator rejected: %v", err)
+	}
+}
+
+func TestDrainRefusesUnprovenTermination(t *testing.T) {
+	pool := testdb.New(t)
+	tenant, err := (&store.Store{DB: pool}).CreateTenant(context.Background(), "https://fixture.invalid", "recovery-test", "recovery fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	operator, _, lineage := startRecoveryAC(t, tenant)
+	svc, err := NewService(operator, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _, err := svc.Admission(context.Background(), tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.Drain(context.Background(), tenant, id, DrainOptions{OldLineageDigest: lineage, EngineTerminated: true})
+	if err == nil {
+		t.Fatal("unverified engine termination was accepted")
+	}
+	var n int
+	if err = pool.QueryRow(context.Background(), `SELECT count(*) FROM synthetic_recovery_audit WHERE action='drain' AND outcome='deny'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("expected deny audit, got %d", n)
+	}
+}
+
+// The unit suite uses the owner pool; guarded-login privilege separation is
+// exercised only by the tagged qualification harness.
+var _ *pgxpool.Pool

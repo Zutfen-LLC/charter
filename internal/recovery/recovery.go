@@ -1,0 +1,628 @@
+// SPDX-License-Identifier: Apache-2.0
+// Package recovery implements the guarded operator-side PP10 recovery protocol.
+package recovery
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"sort"
+	"strings"
+
+	"github.com/Zutfen-LLC/charter/internal/authority"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// Service is the operator-only recovery surface. NewService rejects a serving
+// lineage client; PostgreSQL privileges must independently enforce D-8.
+type Service struct {
+	AC *authority.Client
+	PG *pgxpool.Pool
+}
+
+func NewService(ac *authority.Client, pg *pgxpool.Pool) (*Service, error) {
+	if ac == nil {
+		return nil, errors.New("recovery requires operator-class authority client")
+	}
+	// Client deliberately keeps peer credentials private; this narrow reflective
+	// assertion checks credential presence without extracting the key material.
+	v := reflect.ValueOf(ac).Elem()
+	operator := v.FieldByName("operator")
+	lineage := v.FieldByName("lineage")
+	if !operator.IsValid() || operator.IsNil() || !lineage.IsValid() || !lineage.IsNil() {
+		return nil, errors.New("recovery requires operator-class authority client")
+	}
+	if pg == nil {
+		return nil, errors.New("recovery requires PostgreSQL pool")
+	}
+	return &Service{AC: ac, PG: pg}, nil
+}
+
+func randomID() (string, error) {
+	var b [16]byte
+	if _, e := rand.Read(b[:]); e != nil {
+		return "", e
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	x := hex.EncodeToString(b[:])
+	return x[:8] + "-" + x[8:12] + "-" + x[12:16] + "-" + x[16:20] + "-" + x[20:], nil
+}
+func digest(b []byte) authority.Digest { return authority.Digest(sha256.Sum256(b)) }
+func raw(v any) json.RawMessage        { b, _ := json.Marshal(v); return b }
+func (s *Service) append(ctx context.Context, tenant string, kind authority.Kind, pos uint64, gov authority.Digest, payload any, bind *authority.AdmissionBinding) (*authority.Record, authority.HeadInfo, error) {
+	h, err := s.AC.Head(ctx, tenant)
+	if err != nil {
+		return nil, h, err
+	}
+	r, head, err := s.AC.Append(ctx, &authority.AppendRequest{Kind: kind, TenantID: tenant, Position: pos, GoverningDigest: gov, ExpectedSlot: h.SlotHead + 1, ExpectedAuthorityHead: h.AuthorityHead, Admission: bind, Payload: raw(payload)})
+	return r, head, err
+}
+func binding(id string, generation uint64) *authority.AdmissionBinding {
+	return &authority.AdmissionBinding{Kind: "recovery", ID: id, Generation: generation}
+}
+func (s *Service) audit(ctx context.Context, tenant, action, outcome string, d []byte) error {
+	dg := digest(d)
+	_, e := s.PG.Exec(ctx, `INSERT INTO synthetic_recovery_audit(tenant_id,action,outcome,detail_digest) VALUES($1,$2,$3,$4)`, tenant, action, outcome, dg[:])
+	return e
+}
+
+// Admission allocates the next generation from the durable AC completion
+// frontier. The AC control-slot CAS remains the ultimate uniqueness authority.
+func (s *Service) Admission(ctx context.Context, tenant string) (string, uint64, error) {
+	h, err := s.AC.Head(ctx, tenant)
+	if err != nil {
+		return "", 0, err
+	}
+	id, err := randomID()
+	if err != nil {
+		return "", 0, err
+	}
+	gen := h.CompletionCount + 1
+	_, _, err = s.append(ctx, tenant, authority.KindRecoveryAdmission, 0, authority.Digest{}, authority.RecoveryAdmissionPayload{RecoveryID: id, Generation: gen, PriorLineage: h.ActiveLineage}, nil)
+	if err != nil {
+		_ = s.audit(ctx, tenant, "refusal", "deny", []byte("admission"))
+		return "", 0, err
+	}
+	if err = s.audit(ctx, tenant, "admission", "allow", []byte(id)); err != nil {
+		return "", 0, err
+	}
+	return id, gen, nil
+}
+
+// DrainOptions carries the operator's signed declaration. This library has no
+// operator-identity verification key for this declaration; callers must only
+// set TerminationVerified after verifying the custody-signed external proof.
+type DrainOptions struct {
+	OldLineageDigest    authority.Digest `json:"old_lineage_digest"`
+	EngineTerminated    bool             `json:"engine_terminated"`
+	TerminationVerified bool             `json:"termination_verified"`
+	Evidence            json.RawMessage  `json:"evidence,omitempty"`
+}
+type drainEvidence struct {
+	Lineage           authority.Digest `json:"lineage"`
+	DatabaseID        string           `json:"database_system_identifier"`
+	Generation        uint64           `json:"generation"`
+	Prepared          int              `json:"prepared_transactions"`
+	IdleInTransaction int              `json:"idle_in_transaction"`
+	Declaration       DrainOptions     `json:"declaration"`
+}
+
+// Drain refuses absent a verified termination/isolation declaration and fresh
+// empty PostgreSQL evidence. It makes no timeout or reachability-based claim.
+func (s *Service) Drain(ctx context.Context, tenant, recoveryID string, opts DrainOptions) (json.RawMessage, error) {
+	h, err := s.AC.Head(ctx, tenant)
+	if err != nil {
+		return nil, err
+	}
+	slot := h.ControlSlot
+	deny := func(e error) (json.RawMessage, error) {
+		_ = s.audit(ctx, tenant, "drain", "deny", []byte("proof unavailable"))
+		return nil, e
+	}
+	if !h.RecoveryActive || slot.ID != recoveryID || slot.Kind != "recovery" || opts.OldLineageDigest == authority.ZeroDigest || !opts.EngineTerminated || !opts.TerminationVerified || len(opts.Evidence) == 0 {
+		return deny(errors.New("positive drain proof unavailable; recovery remains closed"))
+	}
+	var prepared, idle int
+	var sysid string
+	if err = s.PG.QueryRow(ctx, `SELECT count(*) FROM pg_prepared_xacts`).Scan(&prepared); err != nil {
+		return deny(err)
+	}
+	if err = s.PG.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE state='idle in transaction' AND pid<>pg_backend_pid() AND application_name NOT LIKE 'charter_test_%'`).Scan(&idle); err != nil {
+		return deny(err)
+	}
+	if err = s.PG.QueryRow(ctx, `SELECT system_identifier::text FROM pg_control_system()`).Scan(&sysid); err != nil {
+		return deny(err)
+	}
+	if prepared != 0 || idle != 0 {
+		return deny(errors.New("database reports outstanding transaction state; recovery remains closed"))
+	}
+	e := drainEvidence{Lineage: opts.OldLineageDigest, DatabaseID: sysid, Generation: slot.Generation, Prepared: prepared, IdleInTransaction: idle, Declaration: opts}
+	b, _ := json.Marshal(e)
+	if err = s.audit(ctx, tenant, "drain", "allow", b); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+type Capture struct {
+	RecoveryID        string
+	FenceID           string
+	Generation        uint64
+	ImagePosition     uint64
+	ImageDigest       authority.Digest
+	BaselineDigest    authority.Digest
+	Gap               []authority.Record
+	UnresolvedIntents []string
+	Chain             []authority.Record
+}
+
+// TEMPORARY-DUPLICATE: replace with records.GoverningDigest(ctx, tx, tenant)
+// when that canonical export is integrated. This implements the specified row
+// sets and field ordering, with deterministic JSON aggregation per set.
+func governingDigest(ctx context.Context, tx pgx.Tx, tenant string) (authority.Digest, error) {
+	sets := []struct{ name, query string }{
+		{"inspection", `SELECT coalesce(jsonb_agg(jsonb_build_array(id::text,coalesce((extract(epoch from revoked_at)*1000000)::bigint::text,'')) ORDER BY id)::text,'[]') FROM synthetic_inspection_requests WHERE tenant_id=$1`},
+		{"membership", `SELECT coalesce(jsonb_agg(jsonb_build_array(id::text,coalesce((extract(epoch from revoked_at)*1000000)::bigint::text,'')) ORDER BY id)::text,'[]') FROM synthetic_membership_grants WHERE tenant_id=$1`},
+		{"reads", `SELECT coalesce(jsonb_agg(jsonb_build_array(id::text,coalesce((extract(epoch from revoked_at)*1000000)::bigint::text,'')) ORDER BY id)::text,'[]') FROM synthetic_read_grants WHERE tenant_id=$1`},
+		{"invalidations", `SELECT coalesce(jsonb_agg(jsonb_build_array(grant_table,grant_id::text,recovery_id,reason) ORDER BY grant_table,grant_id,recovery_id,reason)::text,'[]') FROM synthetic_grant_invalidations WHERE tenant_id=$1`},
+		{"users", `SELECT coalesce(jsonb_agg(jsonb_build_array(id::text,protected_membership_epoch) ORDER BY id)::text,'[]') FROM users WHERE tenant_id=$1`},
+		{"projects", `SELECT coalesce(jsonb_agg(jsonb_build_array(id::text,protected_membership_epoch,matter_id::text) ORDER BY id)::text,'[]') FROM projects WHERE tenant_id=$1`},
+	}
+	var b strings.Builder
+	b.WriteString("pp10-governing-v1")
+	b.WriteString(tenant)
+	for _, q := range sets {
+		var v string
+		if err := tx.QueryRow(ctx, q.query, tenant).Scan(&v); err != nil {
+			return authority.Digest{}, err
+		}
+		b.WriteString(v)
+	}
+	return digest([]byte(b.String())), nil
+}
+
+func (s *Service) CaptureAndFence(ctx context.Context, tenant, recoveryID string, generation uint64) (*Capture, error) {
+	bind := binding(recoveryID, generation)
+	tx, err := s.PG.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	var locked bool
+	if err = tx.QueryRow(ctx, `SELECT true FROM tenants WHERE id=$1 FOR NO KEY UPDATE`, tenant).Scan(&locked); err != nil {
+		return nil, err
+	}
+	var position, acked uint64
+	var ackBytes []byte
+	if err = tx.QueryRow(ctx, `SELECT position,acked_position,acked_digest FROM synthetic_authority_position WHERE tenant_id=$1 FOR UPDATE`, tenant).Scan(&position, &acked, &ackBytes); err != nil {
+		return nil, err
+	}
+	h, err := s.AC.Head(ctx, tenant)
+	if err != nil {
+		return nil, err
+	}
+	chain, err := s.AC.Chain(ctx, tenant, 0)
+	if err != nil {
+		return nil, err
+	}
+	if err = s.AC.VerifyChain(chain, h); err != nil {
+		return nil, err
+	}
+	var ackRec *authority.Record
+	gap := make([]authority.Record, 0)
+	for i := range chain {
+		r := chain[i]
+		if r.Position == acked {
+			rr := r
+			ackRec = &rr
+		}
+		if r.Position > acked && r.Position <= h.AuthorityHead {
+			gap = append(gap, r)
+		}
+	}
+	if ackRec == nil || !equalBytes(ackBytes, ackRec.Digest[:]) {
+		return nil, errors.New("R2 refused: PostgreSQL acknowledged digest does not match verified AC record")
+	}
+	baseline, err := governingDigest(ctx, tx, tenant)
+	if err != nil {
+		return nil, err
+	}
+	if ackRec.GoverningDigest != baseline {
+		return nil, errors.New("R3 refused: live governing rows differ from acknowledged AC record")
+	}
+	var fid string
+	fid, err = randomID()
+	if err != nil {
+		return nil, err
+	}
+	cap := &Capture{RecoveryID: recoveryID, FenceID: fid, Generation: generation, ImagePosition: acked, ImageDigest: ackRec.Digest, BaselineDigest: baseline, Gap: gap, Chain: chain, UnresolvedIntents: h.UnresolvedIntents}
+	payload := authority.RecoveryFencePayload{RecoveryID: recoveryID, FenceID: fid, Generation: generation, ImagePosition: acked, ImageDigest: ackRec.Digest, BaselineDigest: baseline, GapFrom: acked + 1, GapTo: h.AuthorityHead, UnresolvedIntents: h.UnresolvedIntents}
+	_, _, err = s.append(ctx, tenant, authority.KindRecoveryFence, 0, authority.Digest{}, payload, bind)
+	if err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	b, _ := json.Marshal(payload)
+	if err = s.audit(ctx, tenant, "fence", "allow", b); err != nil {
+		return nil, err
+	}
+	return cap, nil
+}
+func equalBytes(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+type StepPlan struct {
+	ID                        string
+	Index                     uint64
+	Predecessor               string
+	Operation                 string
+	BeforeDigest, AfterDigest authority.Digest
+	Affected                  json.RawMessage
+	Rationale                 string
+	IntentID, Disposition     string
+	Apply                     func(context.Context, pgx.Tx) error
+}
+
+func (s *Service) Step(ctx context.Context, tenant, recoveryID, fenceID string, step StepPlan) error {
+	if step.ID == "" || step.Operation == "" {
+		return errors.New("step identity and operation required")
+	}
+	bind := binding(recoveryID, 0)
+	h, err := s.AC.Head(ctx, tenant)
+	if err != nil {
+		return err
+	}
+	bind.Generation = h.ControlSlot.Generation
+	prepPayload := authority.ReplayPreparePayload{RecoveryID: recoveryID, Generation: bind.Generation, FenceID: fenceID, StepID: step.ID, StepIndex: step.Index, Predecessor: step.Predecessor, Operation: step.Operation, BeforeDigest: step.BeforeDigest, AfterDigest: step.AfterDigest, Affected: step.Affected, Rationale: step.Rationale, SourceIntentID: step.IntentID}
+	chain, err := s.AC.Chain(ctx, tenant, 0)
+	if err != nil {
+		return err
+	}
+	var prep *authority.Record
+	var progress bool
+	for i := range chain {
+		r := chain[i]
+		if r.Kind == authority.KindReplayPrepare {
+			var p authority.ReplayPreparePayload
+			_ = json.Unmarshal(r.Payload, &p)
+			if p.RecoveryID == recoveryID && p.StepID == step.ID {
+				x := r
+				prep = &x
+			}
+		}
+		if r.Kind == authority.KindReplayProgress {
+			var p authority.ReplayProgressPayload
+			_ = json.Unmarshal(r.Payload, &p)
+			if p.RecoveryID == recoveryID && p.StepID == step.ID {
+				progress = true
+			}
+		}
+	}
+	if progress {
+		return nil
+	}
+	if prep == nil {
+		p, _, e := s.append(ctx, tenant, authority.KindReplayPrepare, 0, authority.Digest{}, prepPayload, bind)
+		if e != nil {
+			return e
+		}
+		prep = p
+	} else {
+		var old authority.ReplayPreparePayload
+		if json.Unmarshal(prep.Payload, &old) != nil || !equalJSON(old, prepPayload) {
+			return errors.New("existing prepare differs from requested step")
+		}
+	}
+	prepDigest := prep.Digest
+	// The tenant fence serializes replay mutation. Receipt and operation commit atomically.
+	tx, err := s.PG.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var locked bool
+	if err = tx.QueryRow(ctx, `SELECT true FROM tenants WHERE id=$1 FOR NO KEY UPDATE`, tenant).Scan(&locked); err != nil {
+		return err
+	}
+	var receiptPrepare, receiptAfter []byte
+	err = tx.QueryRow(ctx, `SELECT prepare_digest,after_digest FROM synthetic_recovery_steps WHERE tenant_id=$1 AND recovery_id=$2 AND step_id=$3`, tenant, recoveryID, step.ID).Scan(&receiptPrepare, &receiptAfter)
+	if err == nil {
+		if !equalBytes(receiptPrepare, prepDigest[:]) || !equalBytes(receiptAfter, step.AfterDigest[:]) {
+			return errors.New("step receipt binding mismatch")
+		}
+		live, ge := governingDigest(ctx, tx, tenant)
+		if ge != nil {
+			return ge
+		}
+		if live != step.AfterDigest {
+			return errors.New("receipt exists but live rows are not its exact after-state")
+		}
+	} else if errors.Is(err, pgx.ErrNoRows) {
+		before, ge := governingDigest(ctx, tx, tenant)
+		if ge != nil {
+			return ge
+		}
+		if before != step.BeforeDigest {
+			return errors.New("prepared step before-state mismatch")
+		}
+		if step.Predecessor != "" {
+			var predecessor string
+			if err = tx.QueryRow(ctx, `SELECT step_id FROM synthetic_recovery_steps WHERE tenant_id=$1 AND recovery_id=$2 AND step_id=$3`, tenant, recoveryID, step.Predecessor).Scan(&predecessor); err != nil {
+				return errors.New("prepared step predecessor receipt missing")
+			}
+		}
+		if step.Apply != nil {
+			if err = step.Apply(ctx, tx); err != nil {
+				return err
+			}
+		}
+		after, ge := governingDigest(ctx, tx, tenant)
+		if ge != nil {
+			return ge
+		}
+		if after != step.AfterDigest {
+			return errors.New("step after digest mismatch")
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO synthetic_recovery_steps(tenant_id,recovery_id,step_id,step_index,prepare_digest,after_digest) VALUES($1,$2,$3,$4,$5,$6)`, tenant, recoveryID, step.ID, step.Index, prepDigest[:], step.AfterDigest[:])
+		if err != nil {
+			return err
+		}
+	} else {
+		return err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return err
+	}
+	// Fresh transaction readback is required before progress.
+	var gotPrepare, gotAfter []byte
+	if err = s.PG.QueryRow(ctx, `SELECT prepare_digest,after_digest FROM synthetic_recovery_steps WHERE tenant_id=$1 AND recovery_id=$2 AND step_id=$3`, tenant, recoveryID, step.ID).Scan(&gotPrepare, &gotAfter); err != nil {
+		return err
+	}
+	if !equalBytes(gotPrepare, prepDigest[:]) || !equalBytes(gotAfter, step.AfterDigest[:]) {
+		return errors.New("fresh receipt readback mismatch")
+	}
+	pd := authority.ReplayProgressPayload{RecoveryID: recoveryID, Generation: bind.Generation, FenceID: fenceID, StepID: step.ID, PrepareDigest: prepDigest, ReceiptDigest: digest(append(append([]byte(nil), gotPrepare...), gotAfter...)), AfterDigest: step.AfterDigest, IntentID: step.IntentID, Disposition: step.Disposition}
+	_, _, err = s.append(ctx, tenant, authority.KindReplayProgress, 0, authority.Digest{}, pd, bind)
+	if err != nil {
+		return err
+	}
+	return s.audit(ctx, tenant, "replay", "allow", []byte(step.ID))
+}
+func equalJSON(a, b any) bool {
+	x, _ := json.Marshal(a)
+	y, _ := json.Marshal(b)
+	return string(x) == string(y)
+}
+
+type Invalidation struct {
+	GrantTable string `json:"grant_table"`
+	GrantID    string `json:"grant_id"`
+	Reason     string `json:"reason,omitempty"`
+}
+
+func (s *Service) Invalidate(ctx context.Context, tenant, recoveryID, fenceID string, grants []Invalidation) error {
+	sort.Slice(grants, func(i, j int) bool {
+		if grants[i].GrantTable != grants[j].GrantTable {
+			return grants[i].GrantTable < grants[j].GrantTable
+		}
+		return grants[i].GrantID < grants[j].GrantID
+	})
+	for i, g := range grants {
+		reason := g.Reason
+		if reason != "gap_touched" {
+			reason = "uncertain"
+		}
+		plan := StepPlan{ID: fmt.Sprintf("invalidate-%06d-%s", i, g.GrantID), Index: uint64(i), Operation: "invalidate_stale", Affected: raw(g), Rationale: reason, Apply: func(ctx context.Context, tx pgx.Tx) error {
+			_, e := tx.Exec(ctx, `INSERT INTO synthetic_grant_invalidations(tenant_id,grant_table,grant_id,recovery_id,reason) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, tenant, g.GrantTable, g.GrantID, recoveryID, reason)
+			return e
+		}}
+		dry, e := s.PG.Begin(ctx)
+		if e != nil {
+			return e
+		}
+		var locked bool
+		if e = dry.QueryRow(ctx, `SELECT true FROM tenants WHERE id=$1 FOR NO KEY UPDATE`, tenant).Scan(&locked); e != nil {
+			_ = dry.Rollback(ctx)
+			return e
+		}
+		before, e := governingDigest(ctx, dry, tenant)
+		if e == nil {
+			_, e = dry.Exec(ctx, `INSERT INTO synthetic_grant_invalidations(tenant_id,grant_table,grant_id,recovery_id,reason) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, tenant, g.GrantTable, g.GrantID, recoveryID, reason)
+		}
+		var after authority.Digest
+		if e == nil {
+			after, e = governingDigest(ctx, dry, tenant)
+		}
+		_ = dry.Rollback(ctx)
+		if e != nil {
+			return e
+		}
+		plan.BeforeDigest, plan.AfterDigest = before, after
+		if e = s.Step(ctx, tenant, recoveryID, fenceID, plan); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
+type AttestOptions struct{ NewLineage authority.Digest }
+
+func (s *Service) Attest(ctx context.Context, tenant, recoveryID string, generation uint64, options ...AttestOptions) error {
+	bind := binding(recoveryID, generation)
+	h, err := s.AC.Head(ctx, tenant)
+	if err != nil {
+		return err
+	}
+	chain, err := s.AC.Chain(ctx, tenant, 0)
+	if err != nil {
+		return err
+	}
+	if err = s.AC.VerifyChain(chain, h); err != nil {
+		return err
+	}
+	var fence *authority.RecoveryFencePayload
+	dispositions := [][]byte{}
+	for _, r := range chain {
+		switch r.Kind {
+		case authority.KindRecoveryFence:
+			var p authority.RecoveryFencePayload
+			_ = json.Unmarshal(r.Payload, &p)
+			if p.RecoveryID == recoveryID {
+				fence = &p
+			}
+		case authority.KindReplayProgress:
+			var p authority.ReplayProgressPayload
+			_ = json.Unmarshal(r.Payload, &p)
+			if p.RecoveryID == recoveryID {
+				dispositions = append(dispositions, []byte(p.Disposition))
+			}
+		}
+	}
+	if fence == nil {
+		return errors.New("recovery fence not found")
+	}
+	tx, err := s.PG.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	post, err := governingDigest(ctx, tx, tenant)
+	if err != nil {
+		return err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return err
+	}
+	var disp bytesJoin
+	for _, b := range dispositions {
+		disp = append(disp, b...)
+		disp = append(disp, 0)
+	}
+	var gbuf bytesJoin
+	for _, r := range fenceGapRecords(chain, fence.GapFrom, fence.GapTo) {
+		gbuf = append(gbuf, r.Digest[:]...)
+	}
+	var newid authority.Digest
+	if len(options) > 0 {
+		newid = options[0].NewLineage
+	}
+	p := authority.RecoveryAttestationPayload{RecoveryID: recoveryID, FenceID: fence.FenceID, Generation: generation, GapFrom: fence.GapFrom, GapTo: fence.GapTo, DispositionDigest: digest(disp), PostRecoveryDigest: post, AuditGapDigest: digest(gbuf), RetainedDigest: digest(nil), InvalidatedDigest: digest(nil), NewLineage: newid}
+	_, _, err = s.append(ctx, tenant, authority.KindRecoveryAttestation, h.AuthorityHead+1, post, p, bind)
+	if err != nil {
+		return err
+	}
+	return s.audit(ctx, tenant, "attestation", "allow", p.PostRecoveryDigest[:])
+}
+
+type bytesJoin []byte
+
+func fenceGapRecords(chain []authority.Record, from, to uint64) []authority.Record {
+	out := []authority.Record{}
+	for _, r := range chain {
+		if r.Position >= from && r.Position <= to {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func (s *Service) Complete(ctx context.Context, tenant, recoveryID string, generation uint64) error {
+	bind := binding(recoveryID, generation)
+	h, err := s.AC.Head(ctx, tenant)
+	if err != nil {
+		return err
+	}
+	chain, err := s.AC.Chain(ctx, tenant, 0)
+	if err != nil {
+		return err
+	}
+	var att *authority.Record
+	for i := range chain {
+		if chain[i].Kind == authority.KindRecoveryAttestation {
+			var p authority.RecoveryAttestationPayload
+			_ = json.Unmarshal(chain[i].Payload, &p)
+			if p.RecoveryID == recoveryID {
+				x := chain[i]
+				att = &x
+			}
+		}
+	}
+	if att == nil {
+		return errors.New("recovery attestation not found")
+	}
+	completionID, err := randomID()
+	if err != nil {
+		return err
+	}
+	prior := h.CompletionRoot
+	tx, err := s.PG.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var locked bool
+	if err = tx.QueryRow(ctx, `SELECT true FROM tenants WHERE id=$1 FOR NO KEY UPDATE`, tenant).Scan(&locked); err != nil {
+		return err
+	}
+	var receipt []byte
+	var pos, acked uint64
+	if err = tx.QueryRow(ctx, `SELECT position,acked_position,acked_digest FROM synthetic_authority_position WHERE tenant_id=$1 FOR UPDATE`, tenant).Scan(&pos, &acked, &receipt); err != nil {
+		return err
+	}
+	if pos != h.AuthorityHead || acked >= att.Position {
+		return errors.New("authority position does not match pre-attestation image")
+	}
+	attDigest := att.Digest
+	tuple := authority.CompletionTuple{RecoveryID: recoveryID, AttestationPosition: att.Position, AttestationDigest: attDigest, CompletionID: completionID}
+	payloadBytes, _ := json.Marshal(tuple)
+	receiptDigest := digest(payloadBytes)
+	var auditID int64
+	if err = tx.QueryRow(ctx, `INSERT INTO synthetic_recovery_audit(tenant_id,action,outcome,detail_digest) VALUES($1,'completion','allow',$2) RETURNING id`, tenant, receiptDigest[:]).Scan(&auditID); err != nil {
+		return err
+	}
+	tuple.FenceID = ""
+	tuple.ReceiptDigest = receiptDigest
+	tuple.AuditID = fmt.Sprint(auditID)
+	newRoot := authority.FoldRoot(prior, tuple)
+	_, err = tx.Exec(ctx, `UPDATE synthetic_authority_position SET position=$2,acked_position=$2,acked_digest=$3,completion_root=$4 WHERE tenant_id=$1`, tenant, att.Position, attDigest[:], newRoot[:])
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO synthetic_control_acknowledgments(tenant_id,kind,position,record_digest,receipt_digest,audit_id,completion_root) VALUES($1,'recovery_attestation',$2,$3,$4,$5,$6)`, tenant, att.Position, attDigest[:], receiptDigest[:], auditID, newRoot[:])
+	if err != nil {
+		return err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return err
+	}
+	var readPos uint64
+	var readDigest, readReceipt, readRoot []byte
+	var readAudit int64
+	if err = s.PG.QueryRow(ctx, `SELECT position,record_digest,receipt_digest,audit_id,completion_root FROM synthetic_control_acknowledgments WHERE tenant_id=$1 AND position=$2`, tenant, att.Position).Scan(&readPos, &readDigest, &readReceipt, &readAudit, &readRoot); err != nil {
+		return err
+	}
+	if readPos != att.Position || !equalBytes(readDigest, attDigest[:]) || !equalBytes(readReceipt, receiptDigest[:]) || readAudit != auditID || !equalBytes(readRoot, newRoot[:]) {
+		return errors.New("completion receipt readback mismatch")
+	}
+	cp := authority.RecoveryCompletePayload{RecoveryID: recoveryID, Generation: generation, AttestationPosition: att.Position, AttestationDigest: attDigest, CompletionID: completionID, ReceiptDigest: receiptDigest, AuditID: fmt.Sprint(auditID), PriorRoot: prior, NewRoot: newRoot}
+	_, _, err = s.append(ctx, tenant, authority.KindRecoveryComplete, 0, authority.Digest{}, cp, bind)
+	return err
+}
