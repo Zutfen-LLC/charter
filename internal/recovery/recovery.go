@@ -564,6 +564,38 @@ func (s *Service) Complete(ctx context.Context, tenant, recoveryID string, gener
 	if err = tx.QueryRow(ctx, `SELECT position,acked_position,acked_digest FROM synthetic_authority_position WHERE tenant_id=$1 FOR UPDATE`, tenant).Scan(&pos, &acked, &receipt); err != nil {
 		return err
 	}
+	// Idempotent resume (Q-21c): the S6 receipt may already be committed
+	// while the AC recovery_complete append was lost. The retry must
+	// recognize the committed receipt and resume at the append rather than
+	// reject the position.
+	alreadyCommitted := pos == att.Position && acked >= att.Position && pos != 0
+	if alreadyCommitted {
+		if err = tx.Rollback(ctx); err != nil {
+			return err
+		}
+		var ackCount int
+		if err = s.PG.QueryRow(ctx, `SELECT count(*) FROM synthetic_control_acknowledgments WHERE tenant_id=$1 AND position=$2 AND kind='recovery_attestation'`, tenant, att.Position).Scan(&ackCount); err != nil {
+			return err
+		}
+		chainNow, cerr := s.AC.Chain(ctx, tenant, 0)
+		if cerr != nil {
+			return cerr
+		}
+		for i := range chainNow {
+			if chainNow[i].Kind == authority.KindRecoveryComplete {
+				var p authority.RecoveryCompletePayload
+				if json.Unmarshal(chainNow[i].Payload, &p) == nil && p.RecoveryID == recoveryID {
+					return nil // already complete: idempotent no-op
+				}
+			}
+		}
+		if ackCount == 0 {
+			return errors.New("authority position does not match pre-attestation image")
+		}
+		// The receipt is committed without the AC completion record: only
+		// the append is missing — resume from the durable receipt.
+		return s.resumeCompletionAppend(ctx, tenant, recoveryID, generation, att, chainNow)
+	}
 	if att.Position == 0 || pos != att.Position-1 || acked >= att.Position {
 		return errors.New("authority position does not match pre-attestation image")
 	}
@@ -579,11 +611,13 @@ func (s *Service) Complete(ctx context.Context, tenant, recoveryID string, gener
 	tuple.ReceiptDigest = receiptDigest
 	tuple.AuditID = fmt.Sprint(auditID)
 	newRoot := authority.FoldRoot(prior, tuple)
+	cp := authority.RecoveryCompletePayload{RecoveryID: recoveryID, Generation: generation, AttestationPosition: att.Position, AttestationDigest: attDigest, CompletionID: completionID, ReceiptDigest: receiptDigest, AuditID: fmt.Sprint(auditID), PriorRoot: prior, NewRoot: newRoot}
+	cpJSON, _ := json.Marshal(cp)
 	_, err = tx.Exec(ctx, `UPDATE synthetic_authority_position SET position=$2,acked_position=$2,acked_digest=$3,completion_root=$4 WHERE tenant_id=$1`, tenant, att.Position, attDigest[:], newRoot[:])
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO synthetic_control_acknowledgments(tenant_id,kind,position,record_digest,receipt_digest,audit_id,completion_root) VALUES($1,'recovery_attestation',$2,$3,$4,$5,$6)`, tenant, att.Position, attDigest[:], receiptDigest[:], auditID, newRoot[:])
+	_, err = tx.Exec(ctx, `INSERT INTO synthetic_control_acknowledgments(tenant_id,kind,position,record_digest,receipt_digest,audit_id,completion_root,completion_payload) VALUES($1,'recovery_attestation',$2,$3,$4,$5,$6,$7)`, tenant, att.Position, attDigest[:], receiptDigest[:], auditID, newRoot[:], cpJSON)
 	if err != nil {
 		return err
 	}
@@ -599,7 +633,41 @@ func (s *Service) Complete(ctx context.Context, tenant, recoveryID string, gener
 	if readPos != att.Position || !equalBytes(readDigest, attDigest[:]) || !equalBytes(readReceipt, receiptDigest[:]) || readAudit != auditID || !equalBytes(readRoot, newRoot[:]) {
 		return errors.New("completion receipt readback mismatch")
 	}
-	cp := authority.RecoveryCompletePayload{RecoveryID: recoveryID, Generation: generation, AttestationPosition: att.Position, AttestationDigest: attDigest, CompletionID: completionID, ReceiptDigest: receiptDigest, AuditID: fmt.Sprint(auditID), PriorRoot: prior, NewRoot: newRoot}
+	// Test-only crash seam (inert in production): the S6 receipt is
+	// committed but the AC recovery_complete append is lost (Q-21c).
+	if CompleteFault != nil && CompleteFault() {
+		return errors.New("recovery: completion append fault injected")
+	}
+	_, _, err = s.append(ctx, tenant, authority.KindRecoveryComplete, 0, authority.Digest{}, cp, bind)
+	return err
+}
+
+// CompleteFault is a test-only seam consulted after the S6 receipt commits,
+// before the AC recovery_complete append. Production never sets it.
+var CompleteFault func() bool
+
+// resumeCompletionAppend re-appends the EXACT recovery_complete record from
+// the durable S6 receipt (Q-21c idempotent resume): the serialized payload
+// is read back, verified against the receipt digest, and appended — never
+// re-derived.
+func (s *Service) resumeCompletionAppend(ctx context.Context, tenant, recoveryID string, generation uint64, att *authority.Record, chain []authority.Record) error {
+	var payloadJSON []byte
+	if err := s.PG.QueryRow(ctx, `SELECT completion_payload FROM synthetic_control_acknowledgments WHERE tenant_id=$1 AND position=$2 AND kind='recovery_attestation'`, tenant, att.Position).Scan(&payloadJSON); err != nil {
+		return err
+	}
+	var cp authority.RecoveryCompletePayload
+	if err := json.Unmarshal(payloadJSON, &cp); err != nil {
+		return err
+	}
+	if cp.RecoveryID != recoveryID || cp.AttestationPosition != att.Position || cp.AttestationDigest != att.Digest {
+		return errors.New("recovery: durable completion payload does not bind the attestation")
+	}
+	bind := binding(recoveryID, generation)
+	h, err := s.AC.Head(ctx, tenant)
+	if err != nil {
+		return err
+	}
+	bind.Generation = h.ControlSlot.Generation
 	_, _, err = s.append(ctx, tenant, authority.KindRecoveryComplete, 0, authority.Digest{}, cp, bind)
 	return err
 }

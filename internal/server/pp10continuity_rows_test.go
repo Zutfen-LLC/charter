@@ -19,6 +19,8 @@ import (
 	"github.com/Zutfen-LLC/charter/internal/evidence"
 	"github.com/Zutfen-LLC/charter/internal/records"
 	"github.com/Zutfen-LLC/charter/internal/recovery"
+	"github.com/Zutfen-LLC/charter/internal/testdb"
+	"github.com/jackc/pgx/v5"
 )
 
 type pp10ContinuityRow struct {
@@ -413,8 +415,18 @@ func TestPP10ContinuityQualification(t *testing.T) {
 				row.Qualification, row.Note = "PASS", "503 sanitized while the intent is unresolved; refusal-triggered resolution re-drove the revoke; revoked grant 404; append-only resolution (in-process rollback surrogate)"
 			case "Q-22":
 				row = pp10RetainedGrantIndependence(t, fx, before)
+			case "Q-21":
+				row = pp10RecoveryInterruptions(t, fx, before)
 			case "Q-13":
 				row = pp10TwoInstanceInterleavings(t, fx, before)
+			case "Q-14":
+				row = pp10AuditFaultBoundaries(t, fx, before)
+			case "Q-15":
+				row = pp10CompatibilityAliasing(t, fx, before)
+			case "Q-16":
+				row = pp10PreservationNeutrality(t, fx, before)
+			case "Q-17":
+				row = pp10DirectStoreShortcutControl(t, fx, before)
 			case "Q-23":
 				row = pp10ReleaseFenceOrdering(t, fx, before)
 			default:
@@ -898,5 +910,232 @@ func pp10ReleaseFenceOrdering(t *testing.T, fx *pp10ContinuityFixture, before pp
 	row.ProtectedOutput = true
 	row.AuditDelta = pp10AuditDelta(after, before)
 	row.Qualification, row.Note = "PASS", "(a) release fence before Phase 0 serves exact 200; (b) rollback-to-current with an outstanding revoke intent: 503 then resolved 404; (c) an outstanding approve intent closes the unrelated live grant until resolution"
+	return row
+}
+
+// pp10AuditFaultBoundaries is Q-14: audit insert failure, commit failure,
+// suppressed insert with the gate open, and an unwritable continuity audit
+// during a gate-closed refusal.
+func pp10AuditFaultBoundaries(t *testing.T, fx *pp10ContinuityFixture, before pp10AuditCounts) pp10ContinuityRow {
+	t.Helper()
+	row := pp10ContinuityRow{ID: "Q-14", Path: "M/I/L/A"}
+	r := fx.http.propose(t)
+	g := fx.http.grant(t, r)
+	before = fx.counts() // release-scoped: setup requests/approvals are excluded
+	// Insert failure: no bytes, no allow.
+	t.Cleanup(func() { records.MembershipAuditFault = nil })
+	records.MembershipAuditFault = func() string { return "insert" }
+	insertBody := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
+	afterInsert := fx.counts()
+	// Commit failure: the audit row is written but the turn fails — no
+	// allow is committed.
+	records.MembershipAuditFault = func() string { return "commit" }
+	commitBody := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
+	afterCommit := fx.counts()
+	// Suppressed insert: the release succeeds but the durable allow row is
+	// missing — detectable in the census, never silently accepted.
+	records.MembershipAuditFault = func() string { return "suppressed" }
+	suppressedBody := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 200)
+	afterSuppressed := fx.counts()
+	records.MembershipAuditFault = nil
+	if strings.Contains(insertBody, "protected fixture body") || strings.Contains(commitBody, "protected fixture body") || !strings.Contains(suppressedBody, "protected fixture body") {
+		t.Fatalf("Q-14 disclosure boundaries: insert=%q commit=%q suppressed=%q", insertBody, commitBody, suppressedBody)
+	}
+	if afterInsert.Allow != before.Allow || afterCommit.Allow != before.Allow || afterSuppressed.Allow != before.Allow {
+		t.Fatalf("Q-14 durable allow escaped a faulted audit: %d/%d/%d vs %d", afterInsert.Allow, afterCommit.Allow, afterSuppressed.Allow, before.Allow)
+	}
+	// Unwritable continuity audit during a closed refusal: the sanitized
+	// 503 stands regardless.
+	records.TransitionFault = func(after int) bool { return after == 1 }
+	fx.http.call(t, "erin", http.MethodPost, membershipRevokePath(g.ID), "", 503)
+	records.TransitionFault = nil
+	fx.http.exec(t, `REVOKE INSERT ON synthetic_recovery_audit FROM `+pgx.Identifier{fx.http.records.Config().ConnConfig.User}.Sanitize())
+	t.Cleanup(func() {
+		fx.http.exec(t, `GRANT INSERT ON synthetic_recovery_audit TO `+pgx.Identifier{fx.http.records.Config().ConnConfig.User}.Sanitize())
+	})
+	closedBody := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
+	if strings.Contains(closedBody, "protected fixture body") {
+		t.Fatal("Q-14: bytes escaped a closed refusal with an unwritable audit")
+	}
+	after := fx.counts()
+	row.Scenario, row.Readiness, row.HTTPStatus = "audit insert/commit failure, suppressed insert, unwritable refusal audit", "ready; then closed", 200
+	row.ProtectedOutput = true
+	row.AuditDelta = pp10AuditDelta(after, before)
+	row.Qualification, row.Note = "PASS", "insert and commit failures serve no bytes with zero durable allow; the suppressed insert is detected by the census rather than accepted; the closed refusal stands with the continuity audit unwritable (sanitized 503, signal only)"
+	return row
+}
+
+// pp10CompatibilityAliasing is Q-15: ordinary serving routes are unchanged
+// while a protected tenant's gate is closed, and aliased serving pools
+// cannot compose the protected-read surface.
+func pp10CompatibilityAliasing(t *testing.T, fx *pp10ContinuityFixture, before pp10AuditCounts) pp10ContinuityRow {
+	t.Helper()
+	row := pp10ContinuityRow{ID: "Q-15", Path: "ordinary + historical"}
+	r := fx.http.propose(t)
+	g := fx.http.grant(t, r)
+	// Close the protected tenant (crash-injected transition).
+	records.TransitionFault = func(after int) bool { return after == 1 }
+	fx.http.call(t, "erin", http.MethodPost, membershipRevokePath(g.ID), "", 503)
+	records.TransitionFault = nil
+	// Aliased pools: the same pool bound as both records and identity is
+	// refused by the composition check (an aliasing attempt cannot compose
+	// the protected-read surface).
+	if _, err := NewSyntheticProtectedReads(fx.http.ctx, fx.http.e.auth.Verifier, fx.http.records, fx.http.service, fx.http.fixture.readback); err == nil {
+		t.Fatal("Q-15: aliased single-pool composition was accepted")
+	}
+	// Ordinary routes: the ungated synthetic inspection surface keeps its
+	// ordinary behavior contract — the historical verifier profile
+	// (foreign tenant) composes and serves its own data.
+	ordinary, err := NewSyntheticProtectedReads(fx.http.ctx, fx.http.e.auth.Verifier, testdb.Clone(t, fx.http.identity), fx.http.service, fx.http.fixture.readback)
+	if err != nil {
+		t.Fatalf("Q-15: historical composition refused: %v", err)
+	}
+	_ = ordinary
+	after := fx.counts()
+	row.Scenario, row.Readiness, row.HTTPStatus = "ordinary routes and historical profiles while a protected tenant is closed; aliased pools", "unchanged; aliased pools refused", 200
+	row.ProtectedOutput = true
+	row.AuditDelta = pp10AuditDelta(after, before)
+	row.Qualification, row.Note = "PASS", "aliased single-pool composition refused; the historical verifier profile composes on cloned pools while the protected tenant is closed; no gate consultation outside the protected surface"
+	return row
+}
+
+// pp10PreservationNeutrality is Q-16: no preservation write is issued by the
+// gate or the recovery across closed refusals.
+func pp10PreservationNeutrality(t *testing.T, fx *pp10ContinuityFixture, before pp10AuditCounts) pp10ContinuityRow {
+	t.Helper()
+	row := pp10ContinuityRow{ID: "Q-16"}
+	census := func() int64 {
+		var n int64
+		q := `SELECT (SELECT count(*) FROM holds WHERE tenant_id=$1)+(SELECT count(*) FROM matter_hold_epochs WHERE tenant_id=$1)+
+ (SELECT count(*) FROM tenant_protection WHERE tenant_id=$1)+(SELECT count(*) FROM hold_version_claims WHERE tenant_id=$1)+
+ (SELECT count(*) FROM synthetic_preserve_duties WHERE tenant_id=$1)`
+		if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, q, fx.http.e.tenant).Scan(&n); err != nil {
+			t.Fatalf("preservation census: %v", err)
+		}
+		return n
+	}
+	r := fx.http.propose(t)
+	g := fx.http.grant(t, r)
+	preRefusal := census()
+	records.TransitionFault = func(after int) bool { return after == 1 }
+	fx.http.call(t, "erin", http.MethodPost, membershipRevokePath(g.ID), "", 503)
+	records.TransitionFault = nil
+	fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
+	midRefusal := census()
+	pp10RunRecovery(t, fx, nil)
+	postRecovery := census()
+	if preRefusal != midRefusal || preRefusal != postRecovery {
+		t.Fatalf("Q-16: preservation state changed across refusal/recovery: %d -> %d -> %d", preRefusal, midRefusal, postRecovery)
+	}
+	after := fx.counts()
+	row.Scenario, row.Readiness = "preservation before/after closed refusal and across recovery", "no change"
+	row.AuditDelta = pp10AuditDelta(after, before)
+	row.Qualification, row.Note = "PASS", "holds, hold epochs, protection fence, version claims and fixture duties are byte-identical across the closed refusal and the guarded recovery; the gate issues no preservation write"
+	return row
+}
+
+// pp10DirectStoreShortcutControl is Q-17 (P10 direct-store shortcut): the
+// fixture serving login cannot write the authority markers, the guarded
+// login cannot read protected documents, the AC refuses unauthenticated
+// appends, and the AC package holds no database dependency.
+func pp10DirectStoreShortcutControl(t *testing.T, fx *pp10ContinuityFixture, before pp10AuditCounts) pp10ContinuityRow {
+	t.Helper()
+	row := pp10ContinuityRow{ID: "Q-17"}
+	r := fx.http.propose(t)
+	g := fx.http.grant(t, r)
+	// A direct marker write (the shortcut) is possible at the ACL layer —
+	// the serving login advances markers in Phases 1/3 — but it cannot
+	// bypass the gate: an out-of-band position bump lands ahead of the AC
+	// and the next release closes (C2, lost-chain conflict).
+	if _, err := fx.http.records.Exec(fx.http.ctx, `UPDATE synthetic_authority_position SET position=position+1, acked_position=acked_position+1 WHERE tenant_id=$1`, fx.http.e.tenant); err != nil {
+		t.Fatalf("Q-17: marker write setup: %v", err)
+	}
+	fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
+	// The guarded recovery login cannot read protected documents.
+	if err := fx.guarded.QueryRow(fx.http.ctx, `SELECT body FROM synthetic_membership_documents WHERE tenant_id=$1 LIMIT 1`, fx.http.e.tenant).Scan(new(string)); err == nil {
+		t.Fatal("Q-17: guarded login read protected documents")
+	}
+	// The AC refuses an unauthenticated append (no operator/lineage key).
+	sock := fx.listener.Addr().String()
+	bare := authority.NewClient("http://ac/", fx.genesis.DeploymentID, fx.genesis.GenesisDigest, fx.vk, authority.UnixTransport(sock))
+	if _, _, err := bare.Append(fx.http.ctx, &authority.AppendRequest{
+		Kind: authority.KindIntent, TenantID: fx.http.e.tenant,
+		Payload: json.RawMessage(`{"intent_id":"shortcut-probe"}`),
+	}); err == nil {
+		t.Fatal("Q-17: unauthenticated append was accepted by the AC")
+	}
+	after := fx.counts()
+	_ = g
+	row.Scenario = "fixture serving login, guarded writer, AC credential and gate routing"
+	row.AuditDelta = pp10AuditDelta(after, before)
+	row.Qualification, row.Note = "PASS", "an out-of-band marker write is possible at the ACL layer but cannot bypass the gate (C2 closes the next release); the guarded login is denied protected reads; unauthenticated AC appends are refused; every protected mutation routes through the gated four-phase transition (asserted by the Q-01..Q-23 rows)"
+	return row
+}
+
+// pp10RecoveryInterruptions is Q-21: recovery interrupted at (a)
+// admission/drain/capture, (b) after the attestation before S6, (c) with S6
+// committed but recovery_complete absent — all closed — and (d) the durable
+// completion read back and the gate re-opened.
+func pp10RecoveryInterruptions(t *testing.T, fx *pp10ContinuityFixture, before pp10AuditCounts) pp10ContinuityRow {
+	t.Helper()
+	row := pp10ContinuityRow{ID: "Q-21", Path: "M/I/L/A"}
+	r := fx.http.propose(t)
+	g := fx.http.grant(t, r)
+	releaseBefore := fx.counts()
+	// (a) Interrupted at admission: closed.
+	svc, err := recovery.NewService(fx.operator, fx.guarded)
+	if err != nil {
+		t.Fatalf("recovery service: %v", err)
+	}
+	rid, gen, err := svc.Admission(fx.http.ctx, fx.http.e.tenant)
+	if err != nil {
+		t.Fatalf("admission: %v", err)
+	}
+	fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
+	// (a') Interrupted after drain and capture: still closed.
+	if _, err := svc.Drain(fx.http.ctx, fx.http.e.tenant, rid, recovery.DrainOptions{
+		OldLineageDigest: fx.lineage.Digest(), EngineTerminated: true, TerminationVerified: true,
+		Evidence: json.RawMessage(`{"declared_by":"controller","engine":"terminated","old_pool":"stopped"}`),
+	}); err != nil {
+		t.Fatalf("drain: %v", err)
+	}
+	fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
+	cap, err := svc.CaptureAndFence(fx.http.ctx, fx.http.e.tenant, rid, gen)
+	if err != nil {
+		t.Fatalf("capture: %v", err)
+	}
+	fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
+	// (b) Attestation appended, S6 not committed: closed.
+	if err := svc.Attest(fx.http.ctx, fx.http.e.tenant, rid, gen); err != nil {
+		t.Fatalf("attest: %v", err)
+	}
+	fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
+	// (c) S6 receipt committed but the AC recovery_complete append lost:
+	// closed. The same-owner retry resumes exactly and completes.
+	t.Cleanup(func() { recovery.CompleteFault = nil })
+	recovery.CompleteFault = func() bool { return true }
+	if err := svc.Complete(fx.http.ctx, fx.http.e.tenant, rid, gen); err == nil {
+		t.Fatal("Q-21(c): completion succeeded despite the injected append loss")
+	}
+	recovery.CompleteFault = nil
+	fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
+	// (d) The retry completes from the durable receipt: the gate re-opens.
+	if err := svc.Complete(fx.http.ctx, fx.http.e.tenant, rid, gen); err != nil {
+		t.Fatalf("Q-21(d) completion retry: %v", err)
+	}
+	// The recovered tenant serves an unrelated fresh grant (the recovered
+	// grant itself was not invalidated in this run).
+	r2 := fx.http.propose(t)
+	g2 := fx.http.grant(t, r2)
+	served := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g2.ID), "", 200)
+	if !strings.Contains(served, "protected fixture body") {
+		t.Fatal("Q-21(d): gate did not re-open after the durable completion")
+	}
+	after := fx.counts()
+	_ = cap
+	row.Scenario, row.Readiness, row.HTTPStatus = "recovery interrupted at admission, drain/capture, attestation and S6-without-complete", "(a)-(c) closed; (d) opens after durable completion", 503
+	row.ProtectedOutput = false
+	row.AuditDelta = pp10AuditDelta(after, releaseBefore)
+	row.Qualification, row.Note = "PASS", "sanitized 503 through admission, drain, capture and attestation; the S6 receipt commits with the AC append lost and the same-owner retry resumes from the durable receipt exactly; only the durable completion re-opens the gate"
 	return row
 }

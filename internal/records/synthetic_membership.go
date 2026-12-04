@@ -167,10 +167,26 @@ func lookupMembership(ctx context.Context, tx pgx.Tx, tenant, id string, byGrant
 }
 
 func membershipAudit(ctx context.Context, tx pgx.Tx, p store.Principal, scope membershipPolicy, action, outcome string, reason, req, grant *string, digest []byte) error {
+	// Test-only fault seam (inert in production): "insert" fails the audit
+	// write, "commit" lets the write succeed but fails the turn, and
+	// "suppressed" drops the row silently (Q-14).
+	if MembershipAuditFault != nil {
+		switch MembershipAuditFault() {
+		case "insert":
+			return ErrSyntheticUnavailable
+		case "suppressed":
+			return nil
+		}
+	}
 	written, err := tx.Exec(ctx, `INSERT INTO synthetic_membership_audit
  (tenant_id,project_id,matter_id,actor_id,action,outcome,reason,request_id,grant_id,intent_digest)
  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, p.TenantID, scope.project, scope.matter, p.UserID, action, outcome, reason, req, grant, digest)
 	if err != nil || written.RowsAffected() != 1 {
+		return ErrSyntheticUnavailable
+	}
+	if MembershipAuditFault != nil && MembershipAuditFault() == "commit" {
+		// The row is written but the turn fails: the rollback leaves no
+		// durable allow (Q-14).
 		return ErrSyntheticUnavailable
 	}
 	return nil
@@ -182,6 +198,10 @@ func membershipAllow(ctx context.Context, tx pgx.Tx, p store.Principal, scope me
 
 // The caller's relationship to an authoritative scope must already be known.
 // No target identifiers or request fields are recorded on refusal.
+// MembershipAuditFault is a test-only seam for the audit fault rows.
+// Production never sets it.
+var MembershipAuditFault func() string
+
 func membershipRefuse(ctx context.Context, tx pgx.Tx, p store.Principal, scope membershipPolicy, action, reason string) error {
 	outcome, response := "deny", ErrNotFound
 	if reason == "fixture_unavailable" {

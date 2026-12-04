@@ -185,6 +185,13 @@ func TestPP10ContinuityDrill(t *testing.T) {
 		{"Q-27", drillRowQ27PartitionDrain},
 		{"Q-35", drillRowQ35HandoffACKLoss},
 	}
+	rows = append(rows, struct {
+		id string
+		fn func(t *testing.T, r *drillRig) string
+	}{"MEASURE", drillRowMeasurements}, struct {
+		id string
+		fn func(t *testing.T, r *drillRig) string
+	}{"TWO-ORG", drillRowTwoOrg})
 	var out []drillRow
 	for _, row := range rows {
 		row := row
@@ -706,4 +713,77 @@ func drillRetarget(t *testing.T, r *drillRig, fx *pp10ContinuityFixture, next *a
 	fx.serving = r.servingClient(next)
 	fx.lineage = next
 	return fx
+}
+
+// drillRowMeasurements records the lab-topology timings (E-3/E-5): gated
+// release cost against the separately provisioned AC host over TCP, Head
+// cost, and the partition closure latency (E-7 observed closure).
+func drillRowMeasurements(t *testing.T, r *drillRig) string {
+	fx := newPP10DrillFixture(t, r, r.lineage)
+	req := fx.http.propose(t)
+	g := fx.http.grant(t, req)
+	path := membershipReadPath(fx.http.e.p1, g.ID)
+	const gatedN = 100
+	start := time.Now()
+	for i := 0; i < gatedN; i++ {
+		fx.http.call(t, "alice", http.MethodGet, path, "", 200)
+	}
+	gatedTotal := time.Since(start)
+	const headN = 100
+	start = time.Now()
+	for i := 0; i < headN; i++ {
+		if _, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant); err != nil {
+			t.Fatalf("head: %v", err)
+		}
+	}
+	headTotal := time.Since(start)
+	// E-7: partition closure latency — the first release after a partition
+	// is refused, and the refusal latency bounds the gate's fail-closed
+	// response.
+	drillSignal(t, r, "partition", "")
+	drillWait(t, r, "partition")
+	pStart := time.Now()
+	fx.http.call(t, "alice", http.MethodGet, path, "", 503)
+	partitionRefusal := time.Since(pStart)
+	drillSignal(t, r, "reunite", "")
+	drillWait(t, r, "reunite")
+	fx.http.call(t, "alice", http.MethodGet, path, "", 200)
+	return fmt.Sprintf("E-3 gated release mean %.2f ms (separate AC host over TCP, gate open steady state, 100 releases); E-5 Head mean %.2f ms; E-7 partition closure first-refusal %.0f ms (sustained closure evidenced by Q-27)",
+		float64(gatedTotal.Microseconds())/float64(gatedN)/1000,
+		float64(headTotal.Microseconds())/float64(headN)/1000,
+		float64(partitionRefusal.Microseconds())/1000)
+}
+
+// drillRowTwoOrg proves two distinct synthetic organizations enforce the
+// same gate on one AC: each tenant tracks its own markers, positions and
+// lineage while the chain is shared.
+func drillRowTwoOrg(t *testing.T, r *drillRig) string {
+	orgA := newPP10DrillFixture(t, r, r.lineage)
+	// A second organization on the same PostgreSQL and AC: a distinct
+	// lineage key and a distinct fixture (tenant).
+	lineageB, err := authority.GenerateLineageKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	orgB := newPP10DrillFixture(t, r, lineageB)
+	ra := orgA.http.propose(t)
+	ga := orgA.http.grant(t, ra)
+	rb := orgB.http.propose(t)
+	gb := orgB.http.grant(t, rb)
+	// Both organizations serve exactly.
+	servedA := orgA.http.call(t, "alice", http.MethodGet, membershipReadPath(orgA.http.e.p1, ga.ID), "", 200)
+	servedB := orgB.http.call(t, "alice", http.MethodGet, membershipReadPath(orgB.http.e.p1, gb.ID), "", 200)
+	if !strings.Contains(servedA, "protected fixture body") || !strings.Contains(servedB, "protected fixture body") {
+		t.Fatal("TWO-ORG: an organization did not serve exactly")
+	}
+	// Closing organization A does not close organization B.
+	records.TransitionFault = func(after int) bool { return after == 1 }
+	orgA.http.call(t, "erin", http.MethodPost, membershipRevokePath(ga.ID), "", 503)
+	records.TransitionFault = nil
+	orgA.http.call(t, "alice", http.MethodGet, membershipReadPath(orgA.http.e.p1, ga.ID), "", 503)
+	stillB := orgB.http.call(t, "alice", http.MethodGet, membershipReadPath(orgB.http.e.p1, gb.ID), "", 200)
+	if !strings.Contains(stillB, "protected fixture body") {
+		t.Fatal("TWO-ORG: organization B closed with organization A")
+	}
+	return "two organizations on one AC and one PostgreSQL: independent markers, lineages and gate state; closing A leaves B serving exactly"
 }

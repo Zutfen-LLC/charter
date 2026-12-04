@@ -71,9 +71,14 @@ CREATE TABLE synthetic_control_acknowledgments (
     receipt_digest bytea NOT NULL CHECK (octet_length(receipt_digest) = 32),
     audit_id bigint,
     completion_root bytea NOT NULL CHECK (octet_length(completion_root) = 32),
+    completion_payload jsonb,
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (tenant_id, position)
 );
+-- The serialized completion payload is retained so an interrupted completion
+-- (S6 committed, AC append lost) resumes with the EXACT record rather than a
+-- re-derived one (Q-21c idempotent resume).
+ALTER TABLE synthetic_control_acknowledgments ADD COLUMN IF NOT EXISTS completion_payload jsonb;
 
 -- Append-only recovery audit (S6's audit-before-authority row).
 CREATE TABLE synthetic_recovery_audit (
