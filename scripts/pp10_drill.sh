@@ -9,6 +9,8 @@
 # Usage: scripts/pp10_drill.sh [row-id...]   (default: all rows)
 set -euo pipefail
 umask 077
+CONTROLLER_UID=$(id -u)
+CONTROLLER_GID=$(id -g)
 
 REPO=$(cd "$(dirname "$0")/.." && git rev-parse --show-toplevel)
 BASE_W=${PP10_DRILL_WORK:-/home/zutfen/charter-74-drill}
@@ -257,7 +259,7 @@ PY
 
 # Build the AC binary first so the AC container can start on keygen.
 verify_source_snapshot
-docker run --rm -v "$SOURCE":/src:ro -v /home/zutfen/go/pkg/mod:/mods \
+docker run --rm --user "$CONTROLLER_UID:$CONTROLLER_GID" -v "$SOURCE":/src:ro -v /home/zutfen/go/pkg/mod:/mods \
   -v "$W/out":/out -w /src -e GOTOOLCHAIN=local -e GOMODCACHE=/mods \
   -e GOCACHE=/cache -e GOPROXY=off -e HOME=/cache \
   -v "$W/build-cache":/cache golang:1.26-bookworm \
@@ -273,7 +275,7 @@ fi
 
 verify_source_snapshot
 OWN_GO=1
-docker run --rm --name drill-go --label "pp10-run=$RUN_ID" --network "$NET" \
+docker run --rm --user "$CONTROLLER_UID:$CONTROLLER_GID" --name drill-go --label "pp10-run=$RUN_ID" --network "$NET" \
   -v "$SOURCE":/src:ro -v /home/zutfen/go/pkg/mod:/mods -v "$W/build-cache":/cache \
   -v "$W":/work -v "$W/client-tls":/tls:ro -w /src \
   -e GOTOOLCHAIN=local -e GOMODCACHE=/mods -e GOCACHE=/cache -e GOPROXY=off -e HOME=/cache \
@@ -295,7 +297,9 @@ while kill -0 $TESTPID 2>/dev/null; do
     [ -e "$req" ] || continue
     name=$(basename "$req" .request)
     if [ ! -e "$W/markers/$name.done" ]; then
-      handle "$name" || { log "controller action failed; EXIT cleanup will retain the attempt"; exit 1; }
+      # A conditional function invocation disables errexit inside its body.
+      # Keep dispatch unconditional: any failed stage must abort before ACK.
+      handle "$name"
     fi
   done
   sleep 0.3
