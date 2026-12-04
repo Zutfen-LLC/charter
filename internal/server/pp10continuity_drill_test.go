@@ -192,6 +192,7 @@ func TestPP10ContinuityDrill(t *testing.T) {
 		id string
 		fn func(t *testing.T, r *drillRig) string
 	}{"TWO-ORG", drillRowTwoOrg})
+	rows = append(rows, pp10DrillExtensions...)
 	var out []drillRow
 	for _, row := range rows {
 		row := row
