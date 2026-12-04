@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package authority
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+// LineageKey is the serving-lineage identity of §7.7: an ed25519 key held in
+// process custody outside both stores. Only its public digest is ever
+// registered on the AC; a proof presents the key and the AC verifies that
+// the presented key matches the registered digest. The file is 0600 under
+// restricted custody (D-14).
+type LineageKey struct {
+	Private   ed25519.PrivateKey
+	Public    ed25519.PublicKey
+	BootNonce [16]byte
+}
+
+// GenerateLineageKey mints a fresh lineage identity.
+func GenerateLineageKey() (*LineageKey, error) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	k := &LineageKey{Private: priv, Public: pub}
+	if _, err := rand.Read(k.BootNonce[:]); err != nil {
+		return nil, err
+	}
+	return k, nil
+}
+
+// Digest is the public identity registered on the AC: H(pubkey, boot nonce).
+func (k *LineageKey) Digest() Digest {
+	return hash([]byte("pp10-lineage-v1"), k.Public, k.BootNonce[:])
+}
+
+// Save persists the lineage key with 0600 custody.
+func (k *LineageKey) Save(path string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	body := append(append([]byte{}, k.Private...), k.BootNonce[:]...)
+	return os.WriteFile(path, body, 0o600)
+}
+
+// LoadLineageKey reads a persisted lineage key.
+func LoadLineageKey(path string) (*LineageKey, error) {
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(body) != ed25519.PrivateKeySize+16 {
+		return nil, errors.New("authority: lineage key file malformed")
+	}
+	priv := ed25519.PrivateKey(body[:ed25519.PrivateKeySize])
+	k := &LineageKey{Private: priv, Public: priv.Public().(ed25519.PublicKey)}
+	copy(k.BootNonce[:], body[ed25519.PrivateKeySize:])
+	return k, nil
+}
+
+// LineageProof proves possession of a lineage key for one request (C7).
+// Nonces must be strictly increasing per lineage so a captured proof cannot
+// be replayed against the AC.
+type LineageProof struct {
+	PublicKey string    `json:"public_key"` // ed25519 public key, hex
+	BootNonce [16]byte  `json:"boot_nonce"`
+	Nonce     uint64    `json:"nonce"`
+	Sig       []byte    `json:"sig"` // ed25519 over the proof frame
+}
+
+type proofFrame struct {
+	Domain     string   `json:"domain"`
+	Deployment string   `json:"deployment"`
+	Tenant     string   `json:"tenant"`
+	Op         string   `json:"op"`
+	Lineage    Digest   `json:"lineage"`
+	Nonce      uint64   `json:"nonce"`
+}
+
+func (p *LineageProof) frame(deployment, tenant, op string) []byte {
+	encoded, _ := json.Marshal(proofFrame{
+		Domain: "pp10-ac-proof-v1", Deployment: deployment, Tenant: tenant, Op: op,
+		Lineage: p.Lineage(), Nonce: p.Nonce,
+	})
+	return encoded
+}
+
+// Lineage derives the presented lineage identity digest.
+func (p *LineageProof) Lineage() Digest {
+	raw, err := hex.DecodeString(p.PublicKey)
+	if err != nil || len(raw) != ed25519.PublicKeySize {
+		return Digest{}
+	}
+	return hash([]byte("pp10-lineage-v1"), ed25519.PublicKey(raw), p.BootNonce[:])
+}
+
+// SignLineageProof signs the (deployment, tenant, op, nonce) frame.
+func SignLineageProof(k *LineageKey, deployment, tenant, op string, nonce uint64) LineageProof {
+	p := LineageProof{PublicKey: hex.EncodeToString(k.Public), BootNonce: k.BootNonce, Nonce: nonce}
+	p.Sig = ed25519.Sign(k.Private, p.frame(deployment, tenant, op))
+	return p
+}
+
+// verify checks the proof: the presented key must hash to the lineage
+// digest in the frame, and the signature must verify under that key.
+func (p *LineageProof) verify(deployment, tenant, op string) bool {
+	raw, err := hex.DecodeString(p.PublicKey)
+	if err != nil || len(raw) != ed25519.PublicKeySize || len(p.Sig) != ed25519.SignatureSize {
+		return false
+	}
+	return ed25519.Verify(ed25519.PublicKey(raw), p.frame(deployment, tenant, op), p.Sig)
+}
+
+// OperatorKey is the guarded operator channel credential (D-8): a distinct
+// authenticated principal, separate from serving, restore and AC
+// credentials. Its public key is pinned at genesis.
+type OperatorKey struct {
+	Private ed25519.PrivateKey
+	Public  ed25519.PublicKey
+}
+
+// GenerateOperatorKey mints the guarded recovery principal.
+func GenerateOperatorKey() (*OperatorKey, error) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	return &OperatorKey{Private: priv, Public: pub}, nil
+}
+
+// OperatorProof authenticates one guarded-channel request.
+type OperatorProof struct {
+	Nonce uint64 `json:"nonce"`
+	Sig   []byte `json:"sig"`
+}
+
+type operatorFrame struct {
+	Domain     string `json:"domain"`
+	Deployment string `json:"deployment"`
+	Tenant     string `json:"tenant"`
+	Op         string `json:"op"`
+	Nonce      uint64 `json:"nonce"`
+}
+
+func (p *OperatorProof) frame(deployment, tenant, op string) []byte {
+	encoded, _ := json.Marshal(operatorFrame{
+		Domain: "pp10-ac-operator-v1", Deployment: deployment, Tenant: tenant, Op: op, Nonce: p.Nonce,
+	})
+	return encoded
+}
+
+// Sign produces the guarded-channel proof for one request.
+func (k *OperatorKey) Sign(deployment, tenant, op string, nonce uint64) OperatorProof {
+	p := OperatorProof{Nonce: nonce}
+	p.Sig = ed25519.Sign(k.Private, p.frame(deployment, tenant, op))
+	return p
+}
+
+func (p *OperatorProof) verify(pub ed25519.PublicKey, deployment, tenant, op string) bool {
+	if pub == nil || len(p.Sig) != ed25519.SignatureSize {
+		return false
+	}
+	return ed25519.Verify(pub, p.frame(deployment, tenant, op), p.Sig)
+}
+
+// ParseKey decodes a hex ed25519 public key.
+func ParseKey(s string) (ed25519.PublicKey, error) {
+	raw, err := hex.DecodeString(s)
+	if err != nil || len(raw) != ed25519.PublicKeySize {
+		return nil, fmt.Errorf("authority: malformed ed25519 public key")
+	}
+	return ed25519.PublicKey(raw), nil
+}
