@@ -50,6 +50,28 @@ func pp10RequireGateState(t *testing.T, fx *pp10ContinuityFixture, want records.
 	if got != want {
 		t.Fatalf("readiness state=%s want=%s", got, want)
 	}
+	if want == records.GateOpenCurrent {
+		head, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var position, acked uint64
+		var digest []byte
+		if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT position,acked_position,acked_digest FROM synthetic_authority_position WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&position, &acked, &digest); err != nil {
+			t.Fatal(err)
+		}
+		if position != acked || acked != head.AuthorityHead || !bytes.Equal(digest, head.AuthorityHeadDigest[:]) {
+			t.Fatal("open readiness lacks exact head/position/acked/digest agreement")
+		}
+		chain, err := fx.serving.Chain(fx.http.ctx, fx.http.e.tenant, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fx.serving.VerifyChain(chain, head); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("PP10_OPEN_AGREEMENT position=%d acked=%d head=%d slots=%d digest=%s", position, acked, head.AuthorityHead, head.SlotHead, head.AuthorityHeadDigest.String())
+	}
 }
 
 func pp10SurfaceRead(t *testing.T, fx *pp10ContinuityFixture, s pp10Surface, status int) string {
