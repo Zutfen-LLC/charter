@@ -138,22 +138,7 @@ func newPP10ContinuityFixture(t *testing.T) *pp10ContinuityFixture {
 	}
 	f.h = gated
 	ff := &pp10ContinuityFixture{http: f, serving: serving, operator: operator, lineage: lineage, handoff: handoffService, pool: f.records, guarded: guarded, listener: ln, acServer: acServer, genesis: genesis, vk: vk}
-	ff.counts = func() pp10AuditCounts {
-		var c pp10AuditCounts
-		q := func(table, predicate string) int {
-			var n int
-			if err := f.e.st.DB.QueryRow(f.ctx, "SELECT count(*) FROM "+table+" WHERE tenant_id=$1"+predicate, f.e.tenant).Scan(&n); err != nil {
-				t.Fatalf("audit census: %v", err)
-			}
-			return n
-		}
-		c.Inspection = q("synthetic_inspection_audit", "")
-		c.Membership = q("synthetic_membership_audit", "")
-		c.ReadDecisions = q("synthetic_read_decisions", "")
-		c.Recovery = q("synthetic_recovery_audit", "")
-		c.Allow = q("synthetic_read_decisions", " AND outcome='allow'") + q("synthetic_inspection_audit", " AND outcome='allow'") + q("synthetic_membership_audit", " AND outcome='allow'")
-		return c
-	}
+	ff.counts = func() pp10AuditCounts { return pp10FixtureCounts(t, f) }
 	checkPP10ExpectedHead(t, serving, f.e.tenant)
 	return ff
 }
@@ -190,4 +175,23 @@ func writePP10ContinuityResults(t *testing.T, rows []pp10ContinuityRow) {
 	if err := os.WriteFile(path, append(b, '\n'), 0600); err != nil {
 		t.Fatalf("write results: %v", err)
 	}
+}
+
+// pp10FixtureCounts censuses the audit surfaces for one fixture tenant.
+func pp10FixtureCounts(t *testing.T, f *membershipHTTP) pp10AuditCounts {
+	t.Helper()
+	var c pp10AuditCounts
+	q := func(table, predicate string) int {
+		var n int
+		if err := f.e.st.DB.QueryRow(f.ctx, "SELECT count(*) FROM "+table+" WHERE tenant_id=$1"+predicate, f.e.tenant).Scan(&n); err != nil {
+			t.Fatalf("audit census: %v", err)
+		}
+		return n
+	}
+	c.Inspection = q("synthetic_inspection_audit", "")
+	c.Membership = q("synthetic_membership_audit", "")
+	c.ReadDecisions = q("synthetic_read_decisions", "")
+	c.Recovery = q("synthetic_recovery_audit", "")
+	c.Allow = q("synthetic_membership_audit", " AND outcome='allow'")
+	return c
 }

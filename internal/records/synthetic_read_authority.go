@@ -186,8 +186,11 @@ func (s *SyntheticProtectedReads) Approve(ctx context.Context, p store.Principal
 	}
 	var out SyntheticReadGrant
 	if s.fixture.inspection.gate != nil {
-		// Four-phase authority transition (§7.1).
-		return SyntheticReadGrant{}, s.fixture.inspection.transition(ctx, p, authorityPlan{
+		// Four-phase authority transition (§7.1). The grant populated by
+		// the inner approve op is the response: discarding it would return
+		// a zero-valued grant to the caller (the gated path must match the
+		// ordinary path's result contract).
+		if terr := s.fixture.inspection.transition(ctx, p, authorityPlan{
 			kind: "approve", grantTable: "synthetic_read_grants", actorID: p.UserID,
 			op: func(ctx context.Context, tx pgx.Tx, p store.Principal) error {
 				return s.approveOp(ctx, tx, p, id, presented, &out)
@@ -200,7 +203,10 @@ func (s *SyntheticProtectedReads) Approve(ctx context.Context, p store.Principal
 				}
 				return "synthetic_read_grants", grantID
 			},
-		})
+		}); terr != nil {
+			return SyntheticReadGrant{}, terr
+		}
+		return out, nil
 	}
 	err = s.transaction(ctx, p, func(ctx context.Context, tx pgx.Tx, p store.Principal) error {
 		return s.approveOp(ctx, tx, p, id, presented, &out)

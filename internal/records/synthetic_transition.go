@@ -98,6 +98,10 @@ func captureRowState(ctx context.Context, q interface {
 // any PostgreSQL commit, Phase 1 fenced apply + pending row, Phase 2
 // authority record resolving the intent, Phase 3 acknowledgment. The caller
 // sees success only after Phase 3 (O4).
+// ResolveDebug is a test-only diagnostic hook for the auto-resolution pass.
+// Production never sets it.
+var ResolveDebug func(format string, args ...any)
+
 // TransitionFault is a test-only crash-injection seam: when non-nil it is
 // consulted after each numbered phase; a true return simulates the process
 // dying at that boundary, so the transition aborts before the later phases
@@ -264,20 +268,21 @@ func (s *SyntheticInspection) appendAuthorityRecord(ctx context.Context, tenant 
 		ExpectedSlot:    intentSlot + 1, ExpectedAuthorityHead: snap.head.AuthorityHead,
 	})
 	if err != nil {
-		// Exact-retry classification: the position may already be held.
-		var api *authority.APIError
-		if errors.As(err, &api) && api.Code == "cas_stale" {
-			chain, cerr := s.gate.client.Chain(ctx, tenant, 0)
-			if cerr == nil {
-				for i := range chain {
-					r := &chain[i]
-					if r.Position == position {
-						var tp authority.TransitionPayload
-						if json.Unmarshal(r.Payload, &tp) == nil && tp.IntentID == intentID && r.GoverningDigest == gov {
-							return r, nil
-						}
-						return nil, errors.New("synthetic authority: fork at pending position")
+		// Exact-retry classification: the position may already be held —
+		// a re-drive after a completed Phase 2 surfaces as "position is
+		// not head+1" (the AC's forward-only position rule), not only as
+		// cas_stale. Either way an exact (position, intent, digest) match
+		// is the completed Phase 2; anything else is a fork.
+		chain, cerr := s.gate.client.Chain(ctx, tenant, 0)
+		if cerr == nil {
+			for i := range chain {
+				r := &chain[i]
+				if r.Position == position {
+					var tp authority.TransitionPayload
+					if json.Unmarshal(r.Payload, &tp) == nil && tp.IntentID == intentID && r.GoverningDigest == gov {
+						return r, nil
 					}
+					return nil, errors.New("synthetic authority: fork at pending position")
 				}
 			}
 		}
@@ -385,9 +390,15 @@ func (s *SyntheticInspection) resolveOutstanding(ctx context.Context, tenant str
 		plan := authorityPlan{kind: pr.kind, subKind: pr.subKind, grantTable: pr.table, grantID: pr.grantID, actorID: pr.actorID}
 		rec, err := s.appendAuthorityRecord(ctx, tenant, plan, pr.intentID, pr.position, pr.gov, nil, head.SlotHead, &gateSnapshot{head: head})
 		if err != nil {
+			if ResolveDebug != nil {
+				ResolveDebug("forward append failed at position %d: %v", pr.position, err)
+			}
 			continue // stays pending: CLOSED_TRANSITION (C1)
 		}
 		if err := s.acknowledge(ctx, tenant, pr.position, rec.Digest); err != nil {
+			if ResolveDebug != nil {
+				ResolveDebug("acknowledge failed at position %d: %v", pr.position, err)
+			}
 			continue
 		}
 		head, _ = s.gate.client.Head(ctx, tenant)

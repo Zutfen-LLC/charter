@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"time"
@@ -59,10 +60,10 @@ func newSyntheticServer(ctx context.Context, verifier *oidc.Verifier, identityDB
 		membership, err = records.CheckSyntheticComposition(ctx, service.Store.DB, identityDB)
 	}
 	if err != nil {
-		return nil, records.ErrSyntheticUnavailable
+		return nil, fmt.Errorf("%w (composition check: %v)", records.ErrSyntheticUnavailable, err)
 	}
 	if err := records.CheckSyntheticPolicySeed(ctx, service.Store.DB); err != nil {
-		return nil, records.ErrSyntheticUnavailable
+		return nil, fmt.Errorf("%w (policy seed: %v)", records.ErrSyntheticUnavailable, err)
 	}
 	a := &Auth{Verifier: verifier, Store: &store.Store{DB: identityDB}, Logf: func(string, ...any) {}}
 	return syntheticInspectionMux(a, service, inspection, membership, reads), nil
@@ -188,5 +189,12 @@ func syntheticError(w http.ResponseWriter, err error) {
 		deny(w, http.StatusNotFound, "not found")
 		return
 	}
+	if syntheticErrorDetail != nil {
+		syntheticErrorDetail(err)
+	}
 	deny(w, http.StatusServiceUnavailable, "unavailable")
 }
+
+// syntheticErrorDetail is a test-only diagnostic hook (PP10_DEBUG) that
+// surfaces the underlying error behind the sanitized 503.
+var syntheticErrorDetail func(err error)

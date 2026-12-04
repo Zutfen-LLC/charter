@@ -181,6 +181,7 @@ func (g *AuthorityGate) evaluate(ctx context.Context, tx pgx.Tx, tenant string) 
 		m, err := readAuthorityMarkers(ctx, tx, tenant)
 		if err != nil {
 			snap.state = GateClosedUnverified
+			gateStateDebug(GateClosedUnverified, tenant, "markers-read")
 			return ErrGateClosed
 		}
 		snap.position, snap.acked, snap.ackedDigest, snap.completionRoot = m.position, m.acked, m.ackedDigest, m.completionRoot
@@ -195,12 +196,14 @@ func (g *AuthorityGate) evaluate(ctx context.Context, tx pgx.Tx, tenant string) 
 		if headFailed {
 			gateStateDebug(GateClosedLineage, tenant, "lineage")
 			snap.state = GateClosedLineage
+			gateStateDebug(GateClosedLineage, tenant, "lineage-head")
 			return ErrGateClosed
 		}
 		if !m.present {
 			if head.AuthorityHead == 0 && len(head.UnresolvedIntents) == 0 && head.LineageStatus == "active" {
 				if err := g.bindGenesis(ctx, tx, tenant, head); err != nil {
 					snap.state = GateClosedUnverified
+					gateStateDebug(GateClosedUnverified, tenant, "genesis-bind")
 					return ErrGateClosed
 				}
 				snap.acked = 0
@@ -210,6 +213,7 @@ func (g *AuthorityGate) evaluate(ctx context.Context, tx pgx.Tx, tenant string) 
 				// Never bootstrapped against a non-empty chain: conflict,
 				// never re-bootstrapped from PostgreSQL rows (Q-10).
 				snap.state = GateClosedConflict
+				gateStateDebug(GateClosedConflict, tenant, "never-bootstrapped-nonempty")
 				return ErrGateClosed
 			}
 		}
@@ -222,8 +226,10 @@ func (g *AuthorityGate) evaluate(ctx context.Context, tx pgx.Tx, tenant string) 
 				(head.AuthorityHead == m.position && pending)
 			if explained {
 				snap.state = GateClosedTransition
+				gateStateDebug(GateClosedTransition, tenant, "unexplained-transition")
 			} else {
 				snap.state = GateClosedConflict
+				gateStateDebug(GateClosedConflict, tenant, "intent-unexplained")
 			}
 			return ErrGateClosed
 		}
@@ -231,6 +237,7 @@ func (g *AuthorityGate) evaluate(ctx context.Context, tx pgx.Tx, tenant string) 
 		// case), or ahead of the AC (lost chain).
 		if head.AuthorityHead != m.acked {
 			snap.state = GateClosedConflict
+			gateStateDebug(GateClosedConflict, tenant, "C2-head-vs-acked")
 			return ErrGateClosed
 		}
 		// C3: digest agreement at the acknowledged position; position 0 is
@@ -242,18 +249,21 @@ func (g *AuthorityGate) evaluate(ctx context.Context, tx pgx.Tx, tenant string) 
 		if m.ackedDigest != expected {
 			gateStateDebug(GateClosedConflict, tenant, "C3 markers digest mismatch")
 			snap.state = GateClosedConflict
+			gateStateDebug(GateClosedConflict, tenant, "C3-blank")
 			return ErrGateClosed
 		}
 		// C4: the full chain from genesis verifies under the pinned key.
 		chain, cerr := g.client.Chain(ctx, tenant, 0)
 		if cerr != nil {
 			snap.state = GateClosedUnverified
+			gateStateDebug(GateClosedUnverified, tenant, "C4-chain-fetch")
 			return ErrGateClosed
 		}
 		snap.chain = chain
 		if err := g.client.VerifyChain(chain, head); err != nil {
 			gateStateDebug(GateClosedConflict, tenant, "C4 "+err.Error())
 			snap.state = GateClosedConflict
+			gateStateDebug(GateClosedConflict, tenant, "C5-blank")
 			return ErrGateClosed
 		}
 		// C5 (per release, D-5): the live rows must be the rows that
@@ -273,12 +283,14 @@ func (g *AuthorityGate) evaluate(ctx context.Context, tx pgx.Tx, tenant string) 
 		if derr != nil || got != want {
 			gateStateDebug(GateClosedConflict, tenant, "C5 governing digest mismatch")
 			snap.state = GateClosedConflict
+			gateStateDebug(GateClosedConflict, tenant, "C8-blank")
 			return ErrGateClosed
 		}
 		// C8: exact completion-history agreement, never a numeric >=.
 		if err := verifyCompletionLedger(ctx, tx, tenant, chain, head, m); err != nil {
 			gateStateDebug(GateClosedConflict, tenant, "C8 "+err.Error())
 			snap.state = GateClosedConflict
+			gateStateDebug(GateClosedConflict, tenant, "post-C8")
 			return ErrGateClosed
 		}
 		snap.state = GateOpenCurrent
@@ -292,6 +304,7 @@ func (g *AuthorityGate) evaluate(ctx context.Context, tx pgx.Tx, tenant string) 
 			return snap, classify()
 		}
 		snap.state = GateClosedUnverified
+		gateStateDebug(GateClosedUnverified, tenant, "head-error")
 		return snap, ErrGateClosed
 	}
 	return snap, classify()

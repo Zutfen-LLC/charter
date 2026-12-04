@@ -34,6 +34,10 @@ type DrainEvidence struct {
 	OldLineageDigest authority.Digest `json:"old_lineage_digest"`
 }
 
+// AckFault is a test-only crash seam consulted after the lineage grant is
+// durable on the AC, before the PG acknowledgment. Production never sets it.
+var AckFault func() bool
+
 // NewService rejects missing dependencies and probes the guarded append class.
 // The deliberately malformed, non-mutating append succeeds at peer auth only for
 // a guarded operator; a serving-lineage client is refused before record ingest.
@@ -280,6 +284,12 @@ func (s *Service) finish(ctx context.Context, tenant string, fence authority.Lin
 }
 
 func (s *Service) ackGrant(ctx context.Context, tenant string, grant authority.Record, p authority.LineageGrantPayload) error {
+	// Test-only crash seam (inert in production): consulted after the
+	// lineage grant is durable on the AC and read back, before the PG
+	// acknowledgment commits — the Q-35 lost-ACK window.
+	if AckFault != nil && AckFault() {
+		return errors.New("handoff: acknowledgment fault injected")
+	}
 	var auditID int64
 	if _, err := fmt.Sscan(p.AuditID, &auditID); err != nil || auditID <= 0 {
 		return errors.New("handoff: grant audit identity malformed")

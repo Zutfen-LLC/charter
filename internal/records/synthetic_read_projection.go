@@ -9,6 +9,8 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -33,8 +35,8 @@ func NewSyntheticProtectedReadStore(ctx context.Context, inspection *SyntheticIn
 		return nil, ErrSyntheticUnavailable
 	}
 	var membership bool
-	if checkSyntheticComposition(ctx, inspection.service.Store.DB, identityDB, &membership, true) != nil {
-		return nil, ErrSyntheticUnavailable
+	if err := checkSyntheticComposition(ctx, inspection.service.Store.DB, identityDB, &membership, true); err != nil {
+		return nil, fmt.Errorf("%w (store composition: %v)", ErrSyntheticUnavailable, err)
 	}
 	var key [32]byte
 	if _, err := rand.Read(key[:]); err != nil {
@@ -168,6 +170,17 @@ func (s *SyntheticProtectedReads) Read(ctx context.Context, p store.Principal, q
 		}
 		if g.revoked {
 			return r.audit(ctx, tx, p, "read", "revoked", nil)
+		}
+		// A recovery invalidation is a durable negative authority decision:
+		// the gap-touched grant must not serve reads even while its row is
+		// otherwise live (D-3/D-9; the membership family enforces the same
+		// refusal at its read path).
+		var invalidated bool
+		if err := tx.QueryRow(ctx, `SELECT true FROM synthetic_grant_invalidations WHERE tenant_id=$1 AND grant_table='synthetic_read_grants' AND grant_id=$2`, p.TenantID, g.ID).Scan(&invalidated); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if invalidated {
+			return r.audit(ctx, tx, p, "read", "stale", nil)
 		}
 		stale, err := r.stale(ctx, tx, p.TenantID, scope)
 		if err != nil {
