@@ -294,6 +294,18 @@ func (s *Service) Step(ctx context.Context, tenant, recoveryID, fenceID string, 
 	if progress {
 		return nil
 	}
+	// The tenant fence serializes replay mutation: writer exclusion is held
+	// BEFORE the prepare is appended (§9.4 — same ordering as the capture),
+	// and the receipt commits atomically with the operation.
+	tx, err := s.PG.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var locked bool
+	if err = tx.QueryRow(ctx, `SELECT true FROM tenants WHERE id=$1 FOR NO KEY UPDATE`, tenant).Scan(&locked); err != nil {
+		return err
+	}
 	if prep == nil {
 		p, _, e := s.append(ctx, tenant, authority.KindReplayPrepare, 0, authority.Digest{}, prepPayload, bind)
 		if e != nil {
@@ -307,16 +319,6 @@ func (s *Service) Step(ctx context.Context, tenant, recoveryID, fenceID string, 
 		}
 	}
 	prepDigest := prep.Digest
-	// The tenant fence serializes replay mutation. Receipt and operation commit atomically.
-	tx, err := s.PG.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-	var locked bool
-	if err = tx.QueryRow(ctx, `SELECT true FROM tenants WHERE id=$1 FOR NO KEY UPDATE`, tenant).Scan(&locked); err != nil {
-		return err
-	}
 	var receiptPrepare, receiptAfter []byte
 	err = tx.QueryRow(ctx, `SELECT prepare_digest,after_digest FROM synthetic_recovery_steps WHERE tenant_id=$1 AND recovery_id=$2 AND step_id=$3`, tenant, recoveryID, step.ID).Scan(&receiptPrepare, &receiptAfter)
 	if err == nil {
