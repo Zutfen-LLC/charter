@@ -10,6 +10,7 @@ package main
 import (
 	"crypto/ed25519"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"flag"
 	"fmt"
@@ -27,6 +28,7 @@ func main() {
 	addr := flag.String("addr", "", "listen address: unix path or host:port (required)")
 	tlsCert := flag.String("tls-cert", "", "TLS server certificate (optional, private-network qualification)")
 	tlsKey := flag.String("tls-key", "", "TLS server key (optional)")
+	tlsClientCA := flag.String("tls-client-ca", "", "trusted client CA PEM (required with TLS)")
 	flag.Parse()
 	if *store == "" || *addr == "" {
 		fmt.Fprintln(os.Stderr, "charter-ac: -store and -addr are required")
@@ -69,21 +71,43 @@ func main() {
 		os.Exit(1)
 	}
 	defer ln.Close()
-	if *tlsCert != "" {
-		cert, err := tls.LoadX509KeyPair(*tlsCert, *tlsKey)
+	if *tlsCert != "" || *tlsKey != "" || *tlsClientCA != "" {
+		config, err := loadTLSConfig(*tlsCert, *tlsKey, *tlsClientCA)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "charter-ac: TLS credentials: %v\n", err)
 			os.Exit(1)
 		}
-		ln = tls.NewListener(ln, &tls.Config{
-			Certificates: []tls.Certificate{cert},
-			MinVersion:   tls.VersionTLS12,
-			ClientAuth:   tls.RequireAndVerifyClientCert,
-		})
+		ln = tls.NewListener(ln, config)
 	}
 	fmt.Printf("charter-ac listening on %s\n", *addr)
 	if err := srv.Serve(ln); err != nil {
 		fmt.Fprintf(os.Stderr, "charter-ac: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// loadTLSConfig keeps transport trust separate from the request-bound
+// lineage/operator proofs. An empty system-root default is not client trust.
+func loadTLSConfig(certFile, keyFile, clientCAFile string) (*tls.Config, error) {
+	if certFile == "" || keyFile == "" || clientCAFile == "" {
+		return nil, fmt.Errorf("TLS requires certificate, key and explicit client CA")
+	}
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, err
+	}
+	caPEM, err := os.ReadFile(clientCAFile)
+	if err != nil {
+		return nil, err
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(caPEM) {
+		return nil, fmt.Errorf("client CA contains no certificates")
+	}
+	return &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		ClientCAs:    roots,
+		MinVersion:   tls.VersionTLS12,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	}, nil
 }
