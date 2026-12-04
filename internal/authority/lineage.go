@@ -9,8 +9,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 // LineageKey is the serving-lineage identity of §7.7: an ed25519 key held in
@@ -42,18 +44,79 @@ func (k *LineageKey) Digest() Digest {
 	return hash([]byte("pp10-lineage-v1"), k.Public, k.BootNonce[:])
 }
 
-// Save persists the lineage key with 0600 custody.
+// Save persists the lineage key with 0600 custody. An existing file is
+// reusable only if it is already an owned, regular, single-link 0600 file;
+// stale loose files and symlink redirections are refused rather than followed.
 func (k *LineageKey) Save(path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
 	body := append(append([]byte{}, k.Private...), k.BootNonce[:]...)
-	return os.WriteFile(path, body, 0o600)
+	before, statErr := os.Lstat(path)
+	flags := syscall.O_WRONLY | syscall.O_CLOEXEC | syscall.O_NOFOLLOW
+	if statErr == nil {
+		if !before.Mode().IsRegular() || before.Mode().Perm() != 0o600 {
+			return errors.New("authority: existing lineage key is not a regular 0600 file")
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return statErr
+	} else {
+		flags |= syscall.O_CREAT | syscall.O_EXCL
+	}
+	fd, err := syscall.Open(path, flags, 0o600)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close() //nolint:errcheck
+	if before == nil {
+		if err := f.Chmod(0o600); err != nil {
+			return err
+		}
+	}
+	if err := verifyLineageFile(f, before != nil); err != nil {
+		return err
+	}
+	if before != nil {
+		after, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(before, after) {
+			return errors.New("authority: lineage key changed during open")
+		}
+	}
+	if err := f.Chmod(0o600); err != nil {
+		return err
+	}
+	if err := f.Truncate(0); err != nil {
+		return err
+	}
+	if _, err := f.Seek(0, 0); err != nil {
+		return err
+	}
+	if n, err := f.Write(body); err != nil {
+		return err
+	} else if n != len(body) {
+		return errors.New("authority: short lineage key write")
+	}
+	return f.Sync()
 }
 
-// LoadLineageKey reads a persisted lineage key.
+// LoadLineageKey reads only an owned, regular, single-link 0600 file and never
+// follows a symlink. This prevents restart from silently importing a key from
+// a copied/redirected store or exposing a loose existing credential.
 func LoadLineageKey(path string) (*LineageKey, error) {
-	body, err := os.ReadFile(path)
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close() //nolint:errcheck
+	if err := verifyLineageFile(f, true); err != nil {
+		return nil, err
+	}
+	body, err := io.ReadAll(f)
 	if err != nil {
 		return nil, err
 	}
@@ -64,6 +127,24 @@ func LoadLineageKey(path string) (*LineageKey, error) {
 	k := &LineageKey{Private: priv, Public: priv.Public().(ed25519.PublicKey)}
 	copy(k.BootNonce[:], body[ed25519.PrivateKeySize:])
 	return k, nil
+}
+
+func verifyLineageFile(f *os.File, mustExist bool) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+		return errors.New("authority: lineage key must be a regular 0600 file")
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid != uint32(os.Geteuid()) || st.Nlink != 1 {
+		return errors.New("authority: lineage key ownership or link count invalid")
+	}
+	if mustExist && info.Size() != int64(ed25519.PrivateKeySize+16) {
+		return errors.New("authority: lineage key file malformed")
+	}
+	return nil
 }
 
 // LineageProof proves possession of a lineage key for one request (C7).

@@ -28,10 +28,12 @@ type Service struct {
 // DrainEvidence is a positive, caller-attested drain record. Missing fields or
 // false booleans never authorize a grant; timeouts and unreachability are not evidence.
 type DrainEvidence struct {
-	EngineTerminated bool             `json:"engine_terminated"`
-	SystemIdentifier string           `json:"system_identifier"`
-	NoPreparedXacts  bool             `json:"no_prepared_xacts"`
-	OldLineageDigest authority.Digest `json:"old_lineage_digest"`
+	EngineTerminated         bool             `json:"engine_terminated"`
+	AdmissionBarrierVerified bool             `json:"admission_barrier_verified,omitempty"`
+	Evidence                 json.RawMessage  `json:"evidence,omitempty"`
+	SystemIdentifier         string           `json:"system_identifier"`
+	NoPreparedXacts          bool             `json:"no_prepared_xacts"`
+	OldLineageDigest         authority.Digest `json:"old_lineage_digest"`
 }
 
 // AckFault is a test-only crash seam consulted after the lineage grant is
@@ -443,7 +445,12 @@ func (s *Service) nextAuditID(ctx context.Context) (int64, error) {
 	return id, err
 }
 func positiveDrain(e DrainEvidence, old authority.Digest) bool {
-	return e.EngineTerminated && e.SystemIdentifier != "" && e.NoPreparedXacts && e.OldLineageDigest == old
+	barrier := false
+	if e.AdmissionBarrierVerified && len(e.Evidence) > 0 {
+		var receipt map[string]json.RawMessage
+		barrier = json.Unmarshal(e.Evidence, &receipt) == nil && len(receipt) > 0
+	}
+	return (e.EngineTerminated || barrier) && e.SystemIdentifier != "" && e.NoPreparedXacts && e.OldLineageDigest == old
 }
 func randomID() string {
 	var b [16]byte

@@ -356,7 +356,10 @@ func verifyCompletionLedger(ctx context.Context, tx pgx.Tx, tenant string, chain
 		if err := json.Unmarshal(r.Payload, &p); err != nil {
 			return err
 		}
-		tuple := authority.CompletionTuple{RecoveryID: p.RecoveryID, AttestationPosition: p.AttestationPosition, AttestationDigest: p.AttestationDigest, CompletionID: p.CompletionID, ReceiptDigest: p.ReceiptDigest, AuditID: p.AuditID}
+		tuple := authority.CompletionTuple{RecoveryID: p.RecoveryID, FenceID: p.FenceID, AttestationPosition: p.AttestationPosition, AttestationDigest: p.AttestationDigest, CompletionID: p.CompletionID, ReceiptDigest: p.ReceiptDigest, AuditID: p.AuditID, ImageGeneration: p.ImageGeneration}
+		if p.FenceID == "" || p.ImageGeneration == "" || authority.CompletionReceiptDigest(tuple) != p.ReceiptDigest {
+			return errors.New("completion receipt does not bind exact fence and image generation")
+		}
 		root := authority.FoldRoot(prior, tuple)
 		want[p.AttestationPosition] = &wantTuple{attest: p.AttestationDigest, payload: p, raw: r.Payload, root: p.NewRoot, foldRoot: root}
 		if p.PriorRoot != prior {
@@ -369,7 +372,9 @@ func verifyCompletionLedger(ctx context.Context, tx pgx.Tx, tenant string, chain
 	}
 	// Only recovery acknowledgments belong to the completion ledger;
 	// lineage-grant acknowledgments prove C7's grant binding instead.
-	rows, err := tx.Query(ctx, `SELECT position, record_digest, receipt_digest, audit_id, completion_root, completion_payload FROM synthetic_control_acknowledgments WHERE tenant_id=$1 AND kind='recovery_attestation'`, tenant)
+	rows, err := tx.Query(ctx, `SELECT a.position, a.record_digest, a.receipt_digest, a.audit_id, a.completion_root, a.completion_payload,
+        EXISTS(SELECT 1 FROM synthetic_recovery_audit r WHERE r.tenant_id=a.tenant_id AND r.id=a.audit_id AND r.action='completion' AND r.outcome='allow' AND r.detail_digest=a.receipt_digest)
+        FROM synthetic_control_acknowledgments a WHERE a.tenant_id=$1 AND a.kind='recovery_attestation'`, tenant)
 	if err != nil {
 		return err
 	}
@@ -379,7 +384,8 @@ func verifyCompletionLedger(ctx context.Context, tx pgx.Tx, tenant string, chain
 		var pos uint64
 		var digest, receipt, root, cpJSON []byte
 		var auditID int64
-		if err := rows.Scan(&pos, &digest, &receipt, &auditID, &root, &cpJSON); err != nil {
+		var auditPresent bool
+		if err := rows.Scan(&pos, &digest, &receipt, &auditID, &root, &cpJSON, &auditPresent); err != nil {
 			return err
 		}
 		if len(digest) != 32 {
@@ -398,6 +404,9 @@ func verifyCompletionLedger(ctx context.Context, tx pgx.Tx, tenant string, chain
 		// payload — and the folded root must equal the recorded root.
 		if len(receipt) != 32 || !bytesEqual(receipt, w.payload.ReceiptDigest[:]) {
 			return errors.New("completion receipt digest disagrees with the chain")
+		}
+		if !auditPresent {
+			return errors.New("completion audit row missing or disagrees with receipt")
 		}
 		if fmt.Sprint(auditID) != w.payload.AuditID {
 			return errors.New("completion audit identity disagrees with the chain")
