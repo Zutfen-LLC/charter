@@ -292,6 +292,111 @@ func TestPP10ContinuityQualification(t *testing.T) {
 					t.Fatalf("Q-19 expectations failed: cancel=%v pending=%d head=%d", hasCancel, pending, head.AuthorityHead)
 				}
 				row.Qualification, row.Note = "PASS", "audited refusal body unchanged; intent + cancel(governance_refused) pair on the chain; no authority record, no pending row; gate open"
+			case "Q-06":
+				// Supported restore: a pre-revocation image is restored
+				// into the serving database (table-rewrite restore — the
+				// same trigger-bypassing shape pg_restore produces) while
+				// the AC keeps the revocation. The gate must refuse.
+				r := fx.http.propose(t)
+				g := fx.http.grant(t, r)
+				releaseBefore := fx.counts()
+				owner := fx.http.e.st.DB
+				if _, err := owner.Exec(fx.http.ctx, `CREATE TABLE restore_position AS SELECT * FROM synthetic_authority_position WHERE tenant_id=$1`, fx.http.e.tenant); err != nil {
+					t.Fatal(err)
+				}
+				fx.http.call(t, "erin", http.MethodPost, membershipBase+"grants/"+g.ID+"/revoke", "", 204)
+				// The restore: markers and grant rows return to the
+				// pre-revocation image with no hook and no marker. A real
+				// logical restore loads with triggers disabled (pg_restore
+				// semantics), which is what the surrogate reproduces.
+				restoreMarkers := func() {
+					if _, err := owner.Exec(fx.http.ctx, `ALTER TABLE synthetic_authority_position DISABLE TRIGGER authority_position_no_delete`); err != nil {
+						t.Fatal(err)
+					}
+					defer owner.Exec(fx.http.ctx, `ALTER TABLE synthetic_authority_position ENABLE TRIGGER authority_position_no_delete`)
+					if _, err := owner.Exec(fx.http.ctx, `DELETE FROM synthetic_authority_position WHERE tenant_id=$1`, fx.http.e.tenant); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := owner.Exec(fx.http.ctx, `INSERT INTO synthetic_authority_position SELECT * FROM restore_position WHERE tenant_id=$1`, fx.http.e.tenant); err != nil {
+						t.Fatal(err)
+					}
+				}
+				restoreMarkers()
+				if _, err := owner.Exec(fx.http.ctx, `ALTER TABLE synthetic_membership_grants DISABLE TRIGGER membership_grant_revoke_once`); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := owner.Exec(fx.http.ctx, `UPDATE synthetic_membership_grants SET revoked_at=NULL WHERE tenant_id=$1 AND id=$2`, fx.http.e.tenant, g.ID); err != nil {
+					t.Fatal(err)
+				}
+				owner.Exec(fx.http.ctx, `ALTER TABLE synthetic_membership_grants ENABLE TRIGGER membership_grant_revoke_once`)
+				body := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
+				after := fx.counts()
+				head, _ := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+				var acked uint64
+				_ = fx.http.records.QueryRow(fx.http.ctx, `SELECT acked_position FROM synthetic_authority_position WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&acked)
+				row.Scenario, row.Path, row.Readiness, row.HTTPStatus = "supported restore of a pre-revocation image, AC intact", "M/I/L/A", "closed (CONFLICT)", 503
+				row.ProtectedOutput = strings.Contains(body, "protected fixture body")
+				row.AuditDelta = pp10AuditDelta(after, releaseBefore)
+				if row.ProtectedOutput || row.AuditDelta.Recovery != 1 || head.AuthorityHead != 3 || acked != 2 {
+					t.Fatalf("Q-06 expectations failed: row=%+v head=%d acked=%d", row, head.AuthorityHead, acked)
+				}
+				row.Qualification, row.Note = "PASS", "restored image refused: sanitized 503, one unknown refusal, zero allow; AC head 3 vs restored acked 2 (in-process table-rewrite restore surrogate; the docker data-dir drill remains Q-08)"
+			case "Q-18":
+				// PostgreSQL rolls back between Phase 1 and Phase 2: the
+				// pending row and revoked_at revert with no hook; the AC
+				// still holds the unresolved intent (C6). The refused
+				// release re-drives the revoke under §7.1.1.
+				r := fx.http.propose(t)
+				g := fx.http.grant(t, r)
+				releaseBefore := fx.counts()
+				owner := fx.http.e.st.DB
+				if _, err := owner.Exec(fx.http.ctx, `CREATE TABLE rollback_position AS SELECT * FROM synthetic_authority_position WHERE tenant_id=$1`, fx.http.e.tenant); err != nil {
+					t.Fatal(err)
+				}
+				records.TransitionFault = func(after int) bool { return after == 1 }
+				t.Cleanup(func() { records.TransitionFault = nil })
+				fx.http.call(t, "erin", http.MethodPost, membershipBase+"grants/"+g.ID+"/revoke", "", 503)
+				records.TransitionFault = nil
+				// The rollback: position, pending row and revoked_at revert
+				// with no hook (the AC intent survives outside PostgreSQL).
+				rollbackMarkers := func() {
+					if _, err := owner.Exec(fx.http.ctx, `ALTER TABLE synthetic_authority_pending DISABLE TRIGGER authority_pending_immutable`); err != nil {
+						t.Fatal(err)
+					}
+					defer owner.Exec(fx.http.ctx, `ALTER TABLE synthetic_authority_pending ENABLE TRIGGER authority_pending_immutable`)
+					if _, err := owner.Exec(fx.http.ctx, `ALTER TABLE synthetic_authority_position DISABLE TRIGGER authority_position_no_delete`); err != nil {
+						t.Fatal(err)
+					}
+					defer owner.Exec(fx.http.ctx, `ALTER TABLE synthetic_authority_position ENABLE TRIGGER authority_position_no_delete`)
+					if _, err := owner.Exec(fx.http.ctx, `DELETE FROM synthetic_authority_pending WHERE tenant_id=$1`, fx.http.e.tenant); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := owner.Exec(fx.http.ctx, `DELETE FROM synthetic_authority_position WHERE tenant_id=$1`, fx.http.e.tenant); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := owner.Exec(fx.http.ctx, `INSERT INTO synthetic_authority_position SELECT * FROM rollback_position WHERE tenant_id=$1`, fx.http.e.tenant); err != nil {
+						t.Fatal(err)
+					}
+				}
+				rollbackMarkers()
+				if _, err := owner.Exec(fx.http.ctx, `ALTER TABLE synthetic_membership_grants DISABLE TRIGGER membership_grant_revoke_once`); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := owner.Exec(fx.http.ctx, `UPDATE synthetic_membership_grants SET revoked_at=NULL WHERE tenant_id=$1 AND id=$2`, fx.http.e.tenant, g.ID); err != nil {
+					t.Fatal(err)
+				}
+				owner.Exec(fx.http.ctx, `ALTER TABLE synthetic_membership_grants ENABLE TRIGGER membership_grant_revoke_once`)
+				refused := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
+				after := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 404)
+				final := fx.counts()
+				head, _ := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+				row.Scenario, row.Path, row.Readiness, row.HTTPStatus = "PostgreSQL rollback after Phase 1 with unresolved intent", "M/I/L/A", "closed (TRANSITION, C6), then resolved", 503
+				row.ProtectedOutput = false
+				row.AuditDelta = pp10AuditDelta(final, releaseBefore)
+				if strings.Contains(refused, "protected fixture body") || strings.Contains(after, "protected fixture body") || head.AuthorityHead != 3 {
+					t.Fatalf("Q-18 expectations failed: row=%+v head=%d", row, head.AuthorityHead)
+				}
+				row.Qualification, row.Note = "PASS", "503 sanitized while the intent is unresolved; refusal-triggered resolution re-drove the revoke; revoked grant 404; append-only resolution (in-process rollback surrogate)"
 			case "Q-22":
 				row = pp10RetainedGrantIndependence(t, fx, before)
 			default:

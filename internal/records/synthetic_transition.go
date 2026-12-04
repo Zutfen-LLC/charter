@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/Zutfen-LLC/charter/internal/authority"
@@ -120,7 +119,6 @@ func (s *SyntheticInspection) transition(ctx context.Context, actor store.Princi
 
 	// §6.1 step 5: on the next refused request, resolve an outstanding
 	// fence first (best-effort; failures surface in the gate below).
-	fmt.Printf("RESOLVE-DEBUG call=transition-entry\n") // TEMPORARY
 	s.resolveOutstanding(ctx, tenant)
 
 	tx, err := s.service.Store.DB.Begin(ctx)
@@ -361,7 +359,6 @@ func (s *SyntheticInspection) resolveOutstanding(ctx context.Context, tenant str
 		coalesce(project_id::text,''), coalesce(matter_id::text,''), governing_digest, intent_id
 		FROM synthetic_authority_pending WHERE tenant_id=$1 ORDER BY position`, tenant)
 	if err != nil {
-		fmt.Printf("RESOLVE-DEBUG pending query: %v\n", err) // TEMPORARY
 		return
 	}
 	type pendingRow struct {
@@ -382,19 +379,15 @@ func (s *SyntheticInspection) resolveOutstanding(ctx context.Context, tenant str
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		fmt.Printf("RESOLVE-DEBUG rows err: %v\n", err) // TEMPORARY
 		return
 	}
-	fmt.Printf("RESOLVE-DEBUG pending=%d\n", len(pending)) // TEMPORARY
 	for _, pr := range pending {
 		plan := authorityPlan{kind: pr.kind, subKind: pr.subKind, grantTable: pr.table, grantID: pr.grantID, actorID: pr.actorID}
 		rec, err := s.appendAuthorityRecord(ctx, tenant, plan, pr.intentID, pr.position, pr.gov, nil, head.SlotHead, &gateSnapshot{head: head})
 		if err != nil {
-			fmt.Printf("RESOLVE-DEBUG phase2: %v\n", err) // TEMPORARY
-			continue                                      // stays pending: CLOSED_TRANSITION (C1)
+			continue // stays pending: CLOSED_TRANSITION (C1)
 		}
 		if err := s.acknowledge(ctx, tenant, pr.position, rec.Digest); err != nil {
-			fmt.Printf("RESOLVE-DEBUG phase3: %v\n", err) // TEMPORARY
 			continue
 		}
 		head, _ = s.gate.client.Head(ctx, tenant)
@@ -546,17 +539,29 @@ func reDriveRevoke(tr authority.TransitionPayload) func(string, pgx.Tx) (json.Ra
 	var applied struct {
 		RevokedAt float64 `json:"revoked_at"`
 	}
-	if json.Unmarshal(tr.Applied, &applied) != nil || applied.RevokedAt == 0 {
-		return nil
-	}
+	hasRecorded := json.Unmarshal(tr.Applied, &applied) == nil && applied.RevokedAt != 0
+	// Without a recorded applied value (PostgreSQL rolled back between
+	// Phase 1 and Phase 2), §6.1 step 5 re-drives the revocation as
+	// ordinary protocol operation — a fresh first-revocation timestamp,
+	// never an inferred non-occurrence.
 	at := time.UnixMicro(int64(applied.RevokedAt * 1e6)).UTC()
 	return func(tenant string, tx pgx.Tx) (json.RawMessage, error) {
+		value := at
+		if !hasRecorded {
+			value = time.Now().UTC()
+		}
 		tag, err := tx.Exec(context.Background(), `UPDATE `+pgx.Identifier{tr.GrantTable}.Sanitize()+
-			` SET revoked_at=$3 WHERE tenant_id=$1 AND id=$2 AND revoked_at IS NULL`, tenant, tr.GrantID, at)
+			` SET revoked_at=$3 WHERE tenant_id=$1 AND id=$2 AND revoked_at IS NULL`, tenant, tr.GrantID, value)
 		if err != nil || tag.RowsAffected() != 1 {
 			return nil, errors.New("synthetic authority: revocation re-drive did not apply")
 		}
-		return tr.Applied, nil
+		if hasRecorded {
+			return tr.Applied, nil
+		}
+		out, _ := json.Marshal(struct {
+			RevokedAt float64 `json:"revoked_at"`
+		}{float64(value.UnixMicro()) / 1e6})
+		return out, nil
 	}
 }
 
