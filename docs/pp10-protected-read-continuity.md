@@ -1343,9 +1343,20 @@ checkpoint observation.
 Q-18–Q-35 (round 2 added Q-18–Q-23; round 3 added Q-24–Q-26 and amended
 Q-20; round 4 adds Q-27–Q-35 and amends recovery semantics) and the guarantees they assert are **design-specified in this
 record** — mechanisms, ordering points, states and expected outcomes are
-reviewable here. The evidence itself (runs, readbacks, digests) can only be
-collected after a separately authorized implementation, exactly as for
-Q-01–Q-17; nothing below has been run.
+reviewable here. The evidence itself (runs, readbacks, digests) is collected
+by the tagged qualification harness (`internal/server/pp10continuity_*`,
+build tag `pp10continuity`) and retained per row in its results JSON.
+
+**Executed status (branch `pp10/protected-read-continuity-impl`):** Q-01,
+Q-02, Q-03, Q-04, Q-05, Q-06, Q-09, Q-10, Q-11, Q-12, Q-18, Q-19 PASS;
+Q-22 PARTIAL (cursor-replay column unexercisable in this slice — no replay
+API); Q-07, Q-08 and the two-PostgreSQL drill rows (Q-13, Q-20, Q-21,
+Q-23–Q-35) remain explicit SKIPPED pending the disposable
+two-PostgreSQL/data-directory drill and remaining drivers; Q-14–Q-17 are
+source-control rows whose drivers are not yet implemented. Q-06 and Q-18
+are exercised through an in-process pg_restore-semantics surrogate
+(trigger-disabling table rewrite); the docker data-directory rollback
+itself remains Q-08's drill.
 
 | ID | Scenario and mechanism | Paths | Readiness | Disclosure | Durable audit | AC | #71 baseline row |
 | --- | --- | --- | --- | --- | --- | --- | --- |
