@@ -162,9 +162,10 @@ docker run --rm -v "$REPO":/src -v /home/zutfen/go/pkg/mod:/mods \
   go build -o /out/charter-ac ./cmd/charter-ac
 log "charter-ac binary built"
 
-RUNARGS=""
+# Only the drill test runs by default; the in-process matrix is executed
+# separately against its own fixture PostgreSQL.
+RUNARGS="-run TestPP10ContinuityDrill"
 if [ -n "$ROWS" ]; then
-  RUNARGS="-run TestPP10ContinuityDrill"
   RUNARGS="$RUNARGS/$(echo "$ROWS" | tr ' ' '|')"
 fi
 

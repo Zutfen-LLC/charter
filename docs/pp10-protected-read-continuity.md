@@ -1347,16 +1347,22 @@ reviewable here. The evidence itself (runs, readbacks, digests) is collected
 by the tagged qualification harness (`internal/server/pp10continuity_*`,
 build tag `pp10continuity`) and retained per row in its results JSON.
 
-**Executed status (branch `pp10/protected-read-continuity-impl`):** Q-01,
-Q-02, Q-03, Q-04, Q-05, Q-06, Q-09, Q-10, Q-11, Q-12, Q-18, Q-19 PASS;
-Q-22 PARTIAL (cursor-replay column unexercisable in this slice — no replay
-API); Q-07, Q-08 and the two-PostgreSQL drill rows (Q-13, Q-20, Q-21,
-Q-23–Q-35) remain explicit SKIPPED pending the disposable
-two-PostgreSQL/data-directory drill and remaining drivers; Q-14–Q-17 are
-source-control rows whose drivers are not yet implemented. Q-06 and Q-18
-are exercised through an in-process pg_restore-semantics surrogate
-(trigger-disabling table rewrite); the docker data-directory rollback
-itself remains Q-08's drill.
+**Executed status (branch `pp10/protected-read-continuity-impl`):** the
+tagged in-process matrix reports Q-01..Q-06, Q-09..Q-23 PASS (including the
+full Q-22 cursor column and the two-instance Q-13/Q-23 ordering rows). The
+`pp10drill` runner (two PostgreSQL instances, a separately provisioned
+`charter-ac` host, network partition and prepared transactions) executes
+Q-06 (dump/restore copy), Q-07 (cursor ordering on a rolled-back image),
+Q-08 (real data-directory rollback with guarded reconciliation), Q-27
+(partition + in-doubt prepared transaction + positive drain) and Q-35
+(lost-ACK handoff across an AC restart) with real infrastructure, plus
+lab-topology E-3/E-5/E-7 measurements and a two-organization row on one AC.
+Q-06 and Q-18 retain their in-process pg_restore-semantics surrogate
+evidence; the drill rows are the acceptance basis. Remaining explicit
+SKIPPED: Q-20, Q-24, Q-25, Q-26, Q-28, Q-29, Q-30, Q-31, Q-32, Q-33, Q-34 —
+the overlapping-lineage, O1-versus-allow and replay-boundary/crash-matrix
+rows whose drivers are not yet implemented; their mechanisms are partially
+covered by the recovery/handoff protocol tests and the drill rows.
 
 | ID | Scenario and mechanism | Paths | Readiness | Disclosure | Durable audit | AC | #71 baseline row |
 | --- | --- | --- | --- | --- | --- | --- | --- |
