@@ -26,7 +26,7 @@ if [ -n "$(git -C "$REPO" status --porcelain=v1)" ]; then
   printf '[drill] refusing dirty worktree: %s\\n' "$REPO" >&2
   exit 2
 fi
-RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$-$(openssl rand -hex 8)"
 W="$BASE_W/attempt-$RUN_ID"
 ACSTORE="$BASE_W/acstore-$RUN_ID"
 PRIVATE="$BASE_W/private-$RUN_ID"
@@ -42,9 +42,15 @@ OWN_PGB=0
 OWN_AC=0
 OWN_GO=0
 
-mkdir -p "$W"/{markers,public,out,snaps,build-cache,client-tls}
-mkdir -m 700 "$ACSTORE" "$PRIVATE"
-mkdir -m 700 "$PRIVATE/tls"
+# Stream the helper from the immutable Git object, not the mutable checkout.
+git -C "$REPO" show "$HEAD:scripts/pp10_snapshot.py" | \
+  PP10_PRIVATE_PG_PASSWORD="$PGPW" python3 - prepare \
+    --repo "$REPO" --head "$HEAD" --base "$BASE_W" --run-id "$RUN_ID"
+SOURCE="$BASE_W/source-$RUN_ID"
+verify_source_snapshot() {
+  python3 "$SOURCE/scripts/pp10_snapshot.py" verify \
+    --source "$SOURCE" --manifest "$W/out/source-manifest.json"
+}
 # The AC store must start empty each run: the rig provisions it with fresh
 # operator keys (root-owned leftovers from prior runs are removed in-container).
 test -z "$(docker ps -q --filter name=^/drill-ac$)"
@@ -114,15 +120,35 @@ cp "$PRIVATE/tls/ca.pem" "$PRIVATE/tls/client.pem" "$PRIVATE/tls/client-key.pem"
 chmod 600 "$W/client-tls/"*
 
 docker run -d --name drill-pgA --label "pp10-run=$RUN_ID" --network "$NET" --network-alias pgA \
-  -e POSTGRES_PASSWORD="$PGPW" -e POSTGRES_USER=charter -e POSTGRES_DB=charter \
+  --env-file "$PRIVATE/postgres.env" \
   postgres:16 -c max_prepared_transactions=10 >/dev/null
 OWN_PGA=1
 docker run -d --name drill-pgB --label "pp10-run=$RUN_ID" --network "$NET" --network-alias pgB \
-  -e POSTGRES_PASSWORD="$PGPW" -e POSTGRES_USER=charter -e POSTGRES_DB=charter \
+  --env-file "$PRIVATE/postgres.env" \
   postgres:16 -c max_prepared_transactions=10 >/dev/null
 OWN_PGB=1
 wait_pg drill-pgA
 wait_pg drill-pgB
+# Authenticate over TCP with the actual private credential before any row.
+for endpoint in pgA pgB; do
+  docker run --rm --network "$NET" --env-file "$PRIVATE/postgres.env" \
+    -e "PGHOST=$endpoint" postgres:16 psql -XAt -v ON_ERROR_STOP=1 \
+    -c 'SELECT current_database(),system_identifier::text FROM pg_control_system()' \
+    > "$W/out/database-preflight-$endpoint.txt"
+done
+python3 - "$W/out" <<'PY'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+identities = {}
+for name in ('pgA', 'pgB'):
+    fields = (root / ('database-preflight-' + name + '.txt')).read_text().strip().split('|')
+    if len(fields) != 2 or fields[0] != 'charter' or not fields[1].isdigit():
+        raise SystemExit('database identity/authentication preflight refused')
+    identities[name] = {'database': fields[0], 'system_identifier': fields[1]}
+if identities['pgA']['system_identifier'] == identities['pgB']['system_identifier']:
+    raise SystemExit('independent PostgreSQL rollback-domain identity preflight refused')
+(root / 'database-preflight.json').write_text(json.dumps(identities, indent=2) + '\n')
+PY
 
 # The fixture migrates its own per-test schema on pgA; pgA's public schema
 # must stay empty (the composition ACL check requires it). pgB needs only the
@@ -230,7 +256,8 @@ PY
 }
 
 # Build the AC binary first so the AC container can start on keygen.
-docker run --rm -v "$REPO":/src -v /home/zutfen/go/pkg/mod:/mods \
+verify_source_snapshot
+docker run --rm -v "$SOURCE":/src:ro -v /home/zutfen/go/pkg/mod:/mods \
   -v "$W/out":/out -w /src -e GOTOOLCHAIN=local -e GOMODCACHE=/mods \
   -e GOCACHE=/cache -e GOPROXY=off -e HOME=/cache \
   -v "$W/build-cache":/cache golang:1.26-bookworm \
@@ -244,12 +271,13 @@ if [ -n "$ROWS" ]; then
   RUNARGS="$RUNARGS/$(echo "$ROWS" | tr ' ' '|')"
 fi
 
+verify_source_snapshot
 OWN_GO=1
 docker run --rm --name drill-go --label "pp10-run=$RUN_ID" --network "$NET" \
-  -v "$REPO":/src -v /home/zutfen/go/pkg/mod:/mods -v "$W/build-cache":/cache \
+  -v "$SOURCE":/src:ro -v /home/zutfen/go/pkg/mod:/mods -v "$W/build-cache":/cache \
   -v "$W":/work -v "$W/client-tls":/tls:ro -w /src \
   -e GOTOOLCHAIN=local -e GOMODCACHE=/mods -e GOCACHE=/cache -e GOPROXY=off -e HOME=/cache \
-  -e "CHARTER_TEST_DATABASE_URL=postgres://charter:***@pgA:5432/charter?sslmode=disable" \
+  --env-file "$W/test.env" \
   -e "PP10_DRILL_AC_URL=https://ac:9091" \
   -e "PP10_DRILL_STORE=/work/public" \
   -e "PP10_DRILL_MARKERS=/work/markers" \
@@ -257,7 +285,6 @@ docker run --rm --name drill-go --label "pp10-run=$RUN_ID" --network "$NET" \
   -e "PP10_PRODUCER_SHA=$HEAD" \
   -e "PP10_EXPECT_SOURCE_HEAD=$HEAD" \
   -e "PP10_DRILL_RESULTS=/work/out/drill-results.json" \
-  -e "PP10_DRILL_COPY_URL=postgres://charter:***@pgB:5432/charter_copy?sslmode=disable" \
   golang:1.26-bookworm \
   go test -json -tags "pp10continuity pp10drill" -count=1 -timeout 30m $RUNARGS ./internal/server/ \
   >"$W/out/drill-test.log" 2>&1 &
