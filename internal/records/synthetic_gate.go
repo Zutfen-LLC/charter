@@ -89,18 +89,38 @@ func readAuthorityMarkers(ctx context.Context, tx pgx.Tx, tenant string) (author
 const governingDomain = "pp10-governing-v1"
 
 var governingQueries = []string{
-	`SELECT id::text||'|'||COALESCE((floor(extract(epoch from revoked_at)*1000000))::text,'')
-	 FROM synthetic_inspection_requests WHERE tenant_id=$1 ORDER BY id`,
-	`SELECT id::text||'|'||COALESCE((floor(extract(epoch from revoked_at)*1000000))::text,'')
-	 FROM synthetic_membership_grants WHERE tenant_id=$1 ORDER BY id`,
-	`SELECT id::text||'|'||COALESCE((floor(extract(epoch from revoked_at)*1000000))::text,'')
-	 FROM synthetic_read_grants WHERE tenant_id=$1 ORDER BY id`,
-	`SELECT grant_table||'|'||grant_id::text||'|'||recovery_id||'|'||reason
-	 FROM synthetic_grant_invalidations WHERE tenant_id=$1 ORDER BY grant_table, grant_id`,
-	`SELECT id::text||'|'||protected_membership_epoch::text
-	 FROM users WHERE tenant_id=$1 ORDER BY id`,
-	`SELECT id::text||'|'||protected_membership_epoch::text||'|'||matter_id::text
-	 FROM projects WHERE tenant_id=$1 ORDER BY id`,
+	// Full metadata records are encoded by synthetic_governing_row, a stable
+	// SQL serializer pinned to UTC. Table tags plus deterministic primary-key
+	// ordering frame every row; pending requests are excluded until a grant
+	// makes them part of the governing authority set.
+	`SELECT 'inspection_preserve_duty:'||synthetic_governing_row(r)
+	 FROM synthetic_preserve_duties r WHERE tenant_id=$1 ORDER BY matter_id,actor_id`,
+	`SELECT 'inspection_policy_revision:'||synthetic_governing_row(r)
+	 FROM synthetic_inspection_policy_revisions r WHERE tenant_id=$1 ORDER BY matter_id,revision`,
+	`SELECT 'inspection_approved_request:'||synthetic_governing_row(r)
+	 FROM synthetic_inspection_requests r WHERE tenant_id=$1 AND grant_id IS NOT NULL ORDER BY id`,
+	`SELECT 'membership_policy:'||synthetic_governing_row(r)
+	 FROM synthetic_membership_policies r WHERE tenant_id=$1 ORDER BY project_id`,
+	`SELECT 'membership_approved_request:'||synthetic_governing_row(r)
+	 FROM synthetic_membership_requests r WHERE tenant_id=$1 AND EXISTS
+	   (SELECT 1 FROM synthetic_membership_grants g WHERE g.tenant_id=r.tenant_id AND g.request_id=r.id) ORDER BY id`,
+	`SELECT 'membership_grant:'||synthetic_governing_row(r)
+	 FROM synthetic_membership_grants r WHERE tenant_id=$1 ORDER BY id`,
+	`SELECT 'read_policy:'||synthetic_governing_row(r)
+	 FROM synthetic_read_policies r WHERE tenant_id=$1 ORDER BY project_id,matter_id`,
+	`SELECT 'read_approved_request:'||synthetic_governing_row(r)
+	 FROM synthetic_read_requests r WHERE tenant_id=$1 AND EXISTS
+	   (SELECT 1 FROM synthetic_read_grants g WHERE g.tenant_id=r.tenant_id AND g.request_id=r.id) ORDER BY id`,
+	`SELECT 'read_grant:'||synthetic_governing_row(r)
+	 FROM synthetic_read_grants r WHERE tenant_id=$1 ORDER BY id`,
+	`SELECT 'tenant_role:'||synthetic_governing_row(r)
+	 FROM tenant_roles r WHERE tenant_id=$1 ORDER BY user_id,role`,
+	`SELECT 'grant_invalidation:'||synthetic_governing_row(r)
+	 FROM synthetic_grant_invalidations r WHERE tenant_id=$1 ORDER BY grant_table,grant_id`,
+	`SELECT 'user_authority:'||synthetic_governing_row(r)
+	 FROM users r WHERE tenant_id=$1 ORDER BY id`,
+	`SELECT 'project_authority:'||synthetic_governing_row(r)
+	 FROM projects r WHERE tenant_id=$1 ORDER BY id`,
 }
 
 // GoverningDigest computes the canonical governing digest of the tenant's
