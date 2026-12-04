@@ -315,6 +315,55 @@ func TestRecoveryProgressDoesNotAcceptRestoredEarlierCursor(t *testing.T) {
 	}
 }
 
+func TestRecoverySamePositionWithUnresolvedIntentCompletesByPreparedDisposition(t *testing.T) {
+	ctx := context.Background()
+	svc, ac, tenant := recoveryProtocolFixture(t)
+	head, err := ac.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intentID := "same-position-unresolved-intent"
+	_, _, err = ac.Append(ctx, &authority.AppendRequest{Kind: authority.KindIntent, TenantID: tenant, ExpectedSlot: head.SlotHead + 1, ExpectedAuthorityHead: head.AuthorityHead, Payload: mustJSON(t, authority.IntentPayload{IntentID: intentID, Transition: authority.TransitionPayload{Kind: "revoke", GrantTable: "synthetic_read_grants", GrantID: "absent-grant", ActorID: "fixture-actor"}})})
+	if err != nil {
+		t.Fatalf("append unresolved intent: %v", err)
+	}
+	id, generation, err := svc.Admission(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = svc.Drain(ctx, tenant, id, DrainOptions{OldLineageDigest: head.ActiveLineage, EngineTerminated: true, TerminationVerified: true, Evidence: json.RawMessage(`{"custody_receipt":"same-position-control"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	capture, err := svc.CaptureAndFence(ctx, tenant, id, generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if capture.ImagePosition != head.AuthorityHead || len(capture.UnresolvedIntents) != 1 || capture.UnresolvedIntents[0] != intentID {
+		t.Fatalf("capture did not preserve same-position unresolved-intent shape: position=%d intents=%v", capture.ImagePosition, capture.UnresolvedIntents)
+	}
+	before, err := records.GoverningDigest(ctx, svc.PG, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	step := StepPlan{ID: "resolve-absent-intent", Index: 0, Operation: "resolve_intent", BeforeDigest: before, AfterDigest: before, Affected: raw(map[string]any{"intent_id": intentID, "target": "absent-grant"}), Rationale: "target absent in exact image", IntentID: intentID, Disposition: "not_carried_forward"}
+	if err = svc.Step(ctx, tenant, id, capture.FenceID, step); err != nil {
+		t.Fatalf("prepared intent disposition: %v", err)
+	}
+	if err = svc.Attest(ctx, tenant, id, generation); err != nil {
+		t.Fatalf("attest same-position recovery: %v", err)
+	}
+	if err = svc.Complete(ctx, tenant, id, generation); err != nil {
+		t.Fatalf("complete same-position recovery: %v", err)
+	}
+	completed, err := ac.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if completed.ControlSlot.Kind != "" || len(completed.UnresolvedIntents) != 0 || completed.CompletionCount != head.CompletionCount+1 {
+		t.Fatalf("same-position recovery did not resolve/complete exactly: slot=%+v intents=%v completions=%d", completed.ControlSlot, completed.UnresolvedIntents, completed.CompletionCount)
+	}
+}
+
 func TestRecoveryNoOpStepsUseDistinctReceiptsAtIdenticalDigest(t *testing.T) {
 	ctx := context.Background()
 	svc, ac, tenant := recoveryProtocolFixture(t)
