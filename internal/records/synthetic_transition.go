@@ -597,7 +597,7 @@ func reDriveRevoke(tr authority.TransitionPayload) func(string, pgx.Tx) (json.Ra
 
 func reDriveDisable(userID string) func(string, pgx.Tx) (json.RawMessage, error) {
 	return func(tenant string, tx pgx.Tx) (json.RawMessage, error) {
-		tag, err := tx.Exec(context.Background(), `UPDATE users SET disabled_at=clock_timestamp()
+		tag, err := tx.Exec(context.Background(), `UPDATE users SET disabled_at=clock_timestamp(), protected_membership_epoch=protected_membership_epoch+1
 			WHERE tenant_id=$1 AND id=$2 AND disabled_at IS NULL`, tenant, userID)
 		if err != nil || tag.RowsAffected() != 1 {
 			return nil, errors.New("synthetic authority: disable re-drive did not apply")

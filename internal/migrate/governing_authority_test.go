@@ -14,14 +14,17 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Normalize exactly the accepted new tenant-role SELECT, never the table's
-// other grants or another principal's ACL. Older predecessor tests still pin
-// every other ordinary privilege byte-for-byte and assert this delta below.
-const continuityOrdinaryACL = `CASE WHEN relname='tenant_roles' THEN (
+// Normalize only the accepted recovery-role tenant-role SELECT and 0022's
+// audit INSERT/sequence USAGE, never another principal, privilege or grant
+// option. Older predecessor tests retain the rest of every ordinary ACL.
+const continuityOrdinaryACL = `CASE WHEN relname IN ('tenant_roles','audit_log','audit_log_id_seq') THEN (
  SELECT coalesce(jsonb_agg(jsonb_build_array(a.grantor::regrole::text,coalesce(g.rolname,'PUBLIC'),a.privilege_type,a.is_grantable)
  ORDER BY a.grantor,coalesce(g.rolname,'PUBLIC'),a.privilege_type,a.is_grantable),'[]'::jsonb)::text
- FROM aclexplode(coalesce(relacl,acldefault('r',relowner))) a LEFT JOIN pg_roles g ON g.oid=a.grantee
- WHERE NOT (coalesce(g.rolname,'PUBLIC')='charter_synthetic_recovery' AND a.privilege_type='SELECT')
+ FROM aclexplode(coalesce(relacl,acldefault(CASE WHEN relkind='S' THEN 'S'::"char" ELSE 'r'::"char" END,relowner))) a LEFT JOIN pg_roles g ON g.oid=a.grantee
+ WHERE NOT (coalesce(g.rolname,'PUBLIC')='charter_synthetic_recovery' AND NOT a.is_grantable AND (
+   (relname='tenant_roles' AND a.privilege_type='SELECT') OR
+   (relname='audit_log' AND a.privilege_type='INSERT') OR
+   (relname='audit_log_id_seq' AND a.privilege_type='USAGE')))
  ) ELSE relacl::text END`
 
 func assertGoverningTenantRoleReadOnly(t *testing.T, db *pgxpool.Pool) {
@@ -98,8 +101,10 @@ func TestGoverningAuthorityExactPredecessorAndRerun(t *testing.T) {
       ORDER BY a.grantor,coalesce(g.rolname,'PUBLIC'),a.privilege_type,a.is_grantable),'[]'::jsonb)
     FROM aclexplode(coalesce(c.relacl,acldefault(CASE WHEN c.relkind='S' THEN 'S'::"char" ELSE 'r'::"char" END,c.relowner))) a
     LEFT JOIN pg_roles g ON g.oid=a.grantee
-    WHERE NOT(coalesce(g.rolname,'PUBLIC')='charter_synthetic_recovery' AND a.privilege_type='SELECT'
-      AND c.relname IN ('synthetic_preserve_duties','synthetic_inspection_policy_revisions','synthetic_inspection_requests','synthetic_membership_policies','synthetic_membership_requests','synthetic_membership_grants','synthetic_read_policies','synthetic_read_requests','synthetic_read_grants','synthetic_grant_invalidations','tenant_roles'))
+    WHERE NOT(coalesce(g.rolname,'PUBLIC')='charter_synthetic_recovery' AND NOT a.is_grantable AND (
+      (a.privilege_type='SELECT' AND c.relname IN ('synthetic_preserve_duties','synthetic_inspection_policy_revisions','synthetic_inspection_requests','synthetic_membership_policies','synthetic_membership_requests','synthetic_membership_grants','synthetic_read_policies','synthetic_read_requests','synthetic_read_grants','synthetic_grant_invalidations','tenant_roles')) OR
+      (c.relname='audit_log' AND a.privilege_type='INSERT') OR
+      (c.relname='audit_log_id_seq' AND a.privilege_type='USAGE')))
    )) ORDER BY c.relname) FROM pg_class c WHERE c.relnamespace=current_schema()::regnamespace AND c.relkind IN ('r','S','v'))
   )::text`, next).Scan(&result))
 		return result
@@ -107,7 +112,7 @@ func TestGoverningAuthorityExactPredecessorAndRerun(t *testing.T) {
 	before := snapshot()
 	applied, err := migrate.Up(ctx, db)
 	must(err)
-	if !slices.Equal(applied, []string{next}) {
+	if !slices.Equal(applied, []string{next, "0022_guarded_epoch_writer.sql"}) {
 		t.Fatalf("successor delta=%v", applied)
 	}
 	if snapshot() != before {
