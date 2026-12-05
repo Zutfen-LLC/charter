@@ -478,6 +478,16 @@ func (s *SyntheticInspection) resolveIntent(ctx context.Context, tenant string, 
 	action, reason, apply := s.classifyIntent(ctx, tx, tenant, tr)
 	switch action {
 	case "cancel":
+		// The cancel append is AC-only (no DB writes): run it OUTSIDE the
+		// tenant-locked transaction so the boundary is never held across
+		// an AC round trip (a concurrent control-owner admission holding
+		// the boundary during its own fence append must not deadlock
+		// against the resolver), and so the AC's CAS and ownership checks
+		// remain the sole arbiter of the append. The classification above
+		// ran under the lock and is a consistent decision.
+		if err := tx.Rollback(ctx); err != nil {
+			return
+		}
 		s.appendCancel(ctx, tenant, ip.IntentID, reason, tr.ActorID)
 		return
 	case "stay_closed":
@@ -490,6 +500,16 @@ func (s *SyntheticInspection) resolveIntent(ctx context.Context, tenant string, 
 	// re-drive stays closed and the guarded recovery resolution owns the
 	// intent; only the classification and the cancel attempt above run.
 	if fencedLineage {
+		return
+	}
+	// Re-validate the lineage INSIDE the tenant-locked transaction: the
+	// recovery admission takes the same row lock across its fence append,
+	// so the state observed here cannot change before this transaction
+	// commits — a fence that wants to land must wait for this lock. Any
+	// refusal (fence, supersession, unauthenticated or transient) aborts
+	// the re-drive fail-closed; the pending row left by a legitimate
+	// earlier commit is dispositioned by the guarded recovery resolution.
+	if _, err := s.gate.client.Head(ctx, tenant); err != nil {
 		return
 	}
 	position := m.position + 1

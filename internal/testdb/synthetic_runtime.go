@@ -83,6 +83,12 @@ func SyntheticRuntime(t *testing.T, owner *pgxpool.Pool) (recordsDB, identityDB 
 			t.Fatalf("synthetic fixture login configuration failed: %v", err)
 		}
 		cfg.ConnConfig.RuntimeParams["search_path"] = schema
+		// Harness housekeeping for this fixture's role login: the
+		// application name carries the drain census's test-only exclusion
+		// prefix (unique per role) so a concurrently-running package's
+		// drain never counts this fixture's own sessions as outstanding
+		// production transaction state.
+		cfg.ConnConfig.RuntimeParams["application_name"] = "charter_test_role_" + role
 		pool, err := pgxpool.NewWithConfig(ctx, cfg)
 		if err != nil {
 			t.Fatalf("synthetic fixture login connection failed: %v", err)

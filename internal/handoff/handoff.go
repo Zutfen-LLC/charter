@@ -199,7 +199,18 @@ func (s *Service) run(ctx context.Context, tenant string, prior, next authority.
 			fence.Generation = head.AuthorityHead + 1
 		}
 		b, _ := json.Marshal(fence)
+		// The lineage fence is a control-owner FENCE transition: serialize
+		// it on the tenant row boundary exactly like the recovery
+		// admission, so it cannot interleave between an ordinary
+		// resolver's in-transaction authority recheck and its Phase 1
+		// commit. The contract's fence-then-drain ordering and the
+		// positive-drain requirement for the grant are preserved.
+		release, berr := records.AcquireTenantBoundary(ctx, s.PG, tenant)
+		if berr != nil {
+			return berr
+		}
 		_, _, err = s.AC.Append(ctx, &authority.AppendRequest{Kind: authority.KindLineageFence, TenantID: tenant, Payload: b, ExpectedSlot: head.SlotHead + 1, ExpectedAuthorityHead: head.AuthorityHead})
+		release()
 		if err != nil {
 			return err
 		}

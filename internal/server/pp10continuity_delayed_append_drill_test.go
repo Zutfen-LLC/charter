@@ -235,20 +235,47 @@ func pp10DelayedAppendRow(t *testing.T, r *drillRig) string {
 			if captured.Kind != kind || captured.ExpectedSlot != headBefore.SlotHead+1 || captured.ExpectedAuthorityHead != headBefore.AuthorityHead || captured.Admission != nil {
 				t.Fatal("captured request is not an ordinary valid pre-admission CAS")
 			}
-			svc, err := recovery.NewService(fx.operator, fx.guarded)
-			if err != nil {
-				t.Fatal(err)
+			var owned authority.HeadInfo
+			var id string
+			var generation uint64
+			// fence acquires the recovery admission and verifies it took the
+			// sole exact next control slot relative to a freshly read head.
+			fence := func() {
+				svc, ferr := recovery.NewService(fx.operator, fx.guarded)
+				if ferr != nil {
+					t.Fatal(ferr)
+				}
+				hRef, herr := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+				if herr != nil {
+					t.Fatal(herr)
+				}
+				var aerr error
+				id, generation, aerr = svc.Admission(fx.http.ctx, fx.http.e.tenant)
+				if aerr != nil {
+					t.Fatal(aerr)
+				}
+				var oerr error
+				owned, oerr = fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+				if oerr != nil {
+					t.Fatal(oerr)
+				}
+				if owned.ControlSlot.Kind != "recovery" || owned.ControlSlot.ID != id || owned.ControlSlot.Generation != generation || owned.SlotHead != hRef.SlotHead+1 || owned.AuthorityHead != hRef.AuthorityHead {
+					t.Fatal("actual admission did not acquire the sole exact next control slot")
+				}
 			}
-			id, generation, err := svc.Admission(fx.http.ctx, fx.http.e.tenant)
-			if err != nil {
-				t.Fatal(err)
-			}
-			owned, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if owned.ControlSlot.Kind != "recovery" || owned.ControlSlot.ID != id || owned.ControlSlot.Generation != generation || owned.SlotHead != headBefore.SlotHead+1 || owned.AuthorityHead != headBefore.AuthorityHead {
-				t.Fatal("actual admission did not acquire the sole exact next control slot")
+			if mode == "intent" {
+				// Phase-0 intent appends run INSIDE the producer's
+				// tenant-locked transaction, so an admission can no longer
+				// fence while one is parked: the fence-safe boundary
+				// serializes the admission behind the producer, exactly as
+				// the shared row lock requires. The stale-CAS construction
+				// instead advances the authority slot through this
+				// lock-free ordinary append while the producer is parked;
+				// the admission fences after the producer's refused append,
+				// at the exact next slot.
+				pp10AppendSyntheticIntent(t, fx, "q28-intent-slot-advance", "00000000-0000-4000-8000-000000000028")
+			} else {
+				fence()
 			}
 			resume()
 			var response *httptest.ResponseRecorder
@@ -267,8 +294,26 @@ func pp10DelayedAppendRow(t *testing.T, r *drillRig) string {
 			case <-ctx.Done():
 				t.Fatal("missing actual stale append response")
 			}
-			if wire.Status == 200 || (wire.Code != "cas_stale" && wire.Code != "forbidden") {
+			allowed := wire.Code == "cas_stale" || wire.Code == "forbidden"
+			if mode == "intent" {
+				// The Phase-0 construction: the advancing same-lineage
+				// append supersedes the held request's lineage proof
+				// nonce, so the AC refuses the released request as
+				// unauthorized before its CAS — an equally fail-closed
+				// stale-request refusal that changes no committed
+				// state.
+				allowed = allowed || wire.Code == "unauthorized"
+			}
+			if wire.Status == 200 || !allowed {
 				t.Fatalf("stale append did not reach CAS/ownership refusal: status=%d code=%s", wire.Status, wire.Code)
+			}
+			if mode == "intent" {
+				// The producer's refused Phase-0 append rolled back and
+				// released the tenant boundary: the admission fences
+				// now, at the exact next slot after the advancing
+				// append, and the ownership-refusal probes below run
+				// against it exactly as in the other modes.
+				fence()
 			}
 			if after := pp10DelayedState(t, fx, member.Grant); after != before {
 				t.Fatalf("stale append/ack changed committed authority state: before=%+v after=%+v", before, after)

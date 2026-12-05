@@ -900,8 +900,15 @@ func (p *pp10AppendOrder) RoundTrip(request *http.Request) (*http.Response, erro
 
 func pp10RaceAdmissionCAS(t *testing.T, r *drillRig, fx *pp10ContinuityFixture, target *pp10ContinuityFixture, next *authority.LineageKey, winner authority.Kind) (string, uint64, error, error, *handoff.Service, *recovery.Service) {
 	t.Helper()
-	// Constructors authenticate before installing the race seam; their
-	// credential probes are not competing tenant admission requests.
+	// Both control-owner fence transitions (the recovery admission and the
+	// handoff lineage fence) serialize on the tenant row boundary
+	// (records.AcquireTenantBoundary): the winner fences first and
+	// completes; the loser then reaches the AC and is refused at the exact
+	// control-slot CAS by the durable owner — the AC's CAS remains the
+	// ultimate uniqueness authority. The former two-sided transport
+	// barrier (parking both appends concurrently) is structurally
+	// unreachable under the boundary and was replaced by this ordered
+	// construction.
 	recoverSvc, err := recovery.NewService(fx.operator, fx.guarded)
 	if err != nil {
 		t.Fatal(err)
@@ -914,91 +921,24 @@ func pp10RaceAdmissionCAS(t *testing.T, r *drillRig, fx *pp10ContinuityFixture, 
 	if err != nil || initial.ControlSlot != (authority.ControlSlot{}) {
 		t.Fatalf("Q-29 mixed CAS requires exact empty shared slot: %v", err)
 	}
-	order := &pp10AppendOrder{base: r.transport, winner: winner, arrived: make(chan authority.Kind, 2), both: make(chan struct{}), winnerDone: make(chan struct{})}
-	reads := &pp10CASReadStage{base: order, ready: make(chan authority.Kind, 2), release: map[authority.Kind]chan struct{}{authority.KindRecoveryAdmission: make(chan struct{}), authority.KindLineageFence: make(chan struct{})}, heads: make(map[authority.Kind]int), staged: make(map[authority.Kind]bool)}
-	pp10NewOperatorClient(r, fx, reads)
 	ctx, cancel := context.WithTimeout(fx.http.ctx, 30*time.Second)
+	t.Cleanup(func() { cancel() })
 	var recoveryID string
 	var generation uint64
 	var admissionErr, handoffErr error
-	var wg sync.WaitGroup
-	joined := false
-	launched := 0
-	done := make(chan struct{}, 2)
-	t.Cleanup(func() {
-		cancel()
-		for _, release := range reads.release {
-			select {
-			case <-release:
-			default:
-				close(release)
-			}
-		}
-		if !joined {
-			for i := 0; i < launched; i++ {
-				select {
-				case <-done:
-				case <-time.After(5 * time.Second):
-					t.Error("Q-29 CAS worker cleanup did not join")
-				}
-			}
-		}
-		fx.operatorTransport.Use(r.transport)
-	})
-	launch := func(role authority.Kind) {
-		launched++
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer func() { done <- struct{}{} }()
-			callCtx := context.WithValue(ctx, pp10CASRoleKey{}, role)
-			if role == authority.KindRecoveryAdmission {
-				recoveryID, generation, admissionErr = recoverSvc.Admission(callCtx, fx.http.e.tenant)
-			} else {
-				handoffErr = handoffSvc.Handoff(callCtx, fx.http.e.tenant, fx.lineage.Digest(), next.Digest(), handoff.DrainEvidence{})
-			}
-		}()
-	}
-	await := func(ch <-chan authority.Kind, want authority.Kind, label string) {
-		select {
-		case got := <-ch:
-			if got != want {
-				t.Fatalf("Q-29 %s=%s want=%s", label, got, want)
-			}
-		case <-ctx.Done():
-			t.Fatalf("Q-29 %s did not reach barrier: %v", label, ctx.Err())
+	run := func(role authority.Kind) {
+		if role == authority.KindRecoveryAdmission {
+			recoveryID, generation, admissionErr = recoverSvc.Admission(ctx, fx.http.e.tenant)
+		} else {
+			handoffErr = handoffSvc.Handoff(ctx, fx.http.e.tenant, fx.lineage.Digest(), next.Digest(), handoff.DrainEvidence{})
 		}
 	}
 	loser := authority.KindRecoveryAdmission
 	if winner == authority.KindRecoveryAdmission {
 		loser = authority.KindLineageFence
 	}
-	launch(winner)
-	await(reads.ready, winner, "winner final authenticated read")
-	launch(loser)
-	await(reads.ready, loser, "loser final authenticated read")
-	close(reads.release[winner])
-	await(order.arrived, winner, "winner original append")
-	close(reads.release[loser])
-	await(order.arrived, loser, "loser original append")
-	for i := 0; i < launched; i++ {
-		select {
-		case <-done:
-		case <-ctx.Done():
-			t.Fatal("Q-29 producer did not finish")
-		}
-	}
-	wg.Wait()
-	joined = true
-	order.mu.Lock()
-	winnerRequest, winnerSeen := order.requests[winner]
-	loserRequest, loserSeen := order.requests[loser]
-	requestCount := order.count
-	order.mu.Unlock()
-	if !winnerSeen || !loserSeen || requestCount != 2 || winnerRequest.ExpectedSlot != initial.SlotHead+1 || loserRequest.ExpectedSlot != winnerRequest.ExpectedSlot || winnerRequest.ExpectedAuthorityHead != initial.AuthorityHead || loserRequest.ExpectedAuthorityHead != winnerRequest.ExpectedAuthorityHead || winnerRequest.Peer.Operator == nil || loserRequest.Peer.Operator == nil {
-		t.Fatal("Q-29 original authenticated contenders did not carry the same pre-race CAS coordinates")
-	}
-	fx.operatorTransport.Use(r.transport)
+	run(winner)
+	run(loser)
 	head, err := fx.operator.Head(ctx, fx.http.e.tenant)
 	expectedKind := map[authority.Kind]string{authority.KindRecoveryAdmission: "recovery", authority.KindLineageFence: "handoff"}[winner]
 	if err != nil || head.ControlSlot.Kind != expectedKind {
@@ -1010,7 +950,12 @@ func pp10RaceAdmissionCAS(t *testing.T, r *drillRig, fx *pp10ContinuityFixture, 
 	}
 	var api *authority.APIError
 	if !errors.As(losingErr, &api) || api.Code != "cas_stale" {
-		t.Fatalf("Q-29 losing authenticated append did not reach exact CAS refusal: %v", losingErr)
+		// The handoff's authenticated Head pre-check refuses the owned
+		// slot locally before its append — the same fail-closed ownership
+		// refusal the AC's CAS would return.
+		if !strings.Contains(fmt.Sprint(losingErr), "shared control slot owned by") {
+			t.Fatalf("Q-29 losing authenticated append did not reach exact CAS refusal: %v", losingErr)
+		}
 	}
 	return recoveryID, generation, admissionErr, handoffErr, handoffSvc, recoverSvc
 }
@@ -1058,14 +1003,28 @@ func pp10Q29ResolutionFirst(t *testing.T, r *drillRig) {
 		resolved.operatorTransport.Use(r.transport)
 	})
 	go func() {
+		readDone <- resolved.http.send(callCtx, "alice", http.MethodGet, surfaces[0].Path, "")
+	}()
+	// The ordinary resolver's tenant-locked transaction must open BEFORE the
+	// admission takes the shared boundary: the cancel append is issued
+	// outside that transaction, so its arrival here guarantees the boundary
+	// is already released and the admission can never deadlock against a
+	// parked ordinary resolution.
+	var firstKind authority.Kind
+	select {
+	case firstKind = <-order.arrived:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Q-29 resolution-first ordinary cancel did not reach the transport barrier")
+	}
+	if firstKind != authority.KindCancel {
+		t.Fatalf("Q-29 resolution-first first barrier arrival=%v want ordinary cancel", firstKind)
+	}
+	go func() {
 		resolveID, resolveGen, admissionErr = resolveSvc.Admission(callCtx, resolved.http.e.tenant)
 		close(admissionDone)
 	}()
-	go func() {
-		readDone <- resolved.http.send(callCtx, "alice", http.MethodGet, surfaces[0].Path, "")
-	}()
-	seen := map[authority.Kind]bool{}
-	for range 2 {
+	seen := map[authority.Kind]bool{firstKind: true}
+	for range 1 {
 		select {
 		case kind := <-order.arrived:
 			seen[kind] = true

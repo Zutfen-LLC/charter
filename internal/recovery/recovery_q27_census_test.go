@@ -89,10 +89,10 @@ func TestDrainCensusCountsForeignRoleOpenTransactions(t *testing.T) {
 		t.Fatal(err)
 	}
 	opts := DrainOptions{
-		OldLineageDigest:  lineage,
-		EngineTerminated:  true,
+		OldLineageDigest:    lineage,
+		EngineTerminated:    true,
 		TerminationVerified: true,
-		Evidence:          json.RawMessage(`{"declared_by":"controller","engine":"terminated","old_pool":"stopped"}`),
+		Evidence:            json.RawMessage(`{"declared_by":"controller","engine":"terminated","old_pool":"stopped"}`),
 	}
 
 	// An ordinary old-serving backend under the fixture owner login (a

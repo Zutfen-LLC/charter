@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: Apache-2.0
+package records
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// AcquireTenantBoundary serializes a control-owner FENCE transition (recovery
+// admission or handoff lineage fence) with the ordinary tenant-locked
+// Phase 1 windows: the resolver holds the tenants row lock across its
+// in-transaction authority recheck and its Phase 1 commit, so a caller that
+// holds this boundary cannot interleave a fence between them.
+//
+// The row lock is attempted with a bounded wait. A lock wait that times out
+// is classified precisely: the current holder is identified through the
+// row's xmax (the row-lock owner's transaction id, visible cross-role) and
+// pg_locks (unmasked cross-role): a holder whose transactionid self-lock has
+// a pid is a LIVE transaction — the boundary is genuinely held and the
+// acquisition retries boundedly, then fails CLOSED. A holder whose self-lock
+// has no pid is a PREPARED in-doubt transaction — the recovery contract
+// (D-15) requires fencing an image that still contains unresolved prepared
+// transactions (the drain refuses until the controller resolves them), so
+// the fence proceeds without the row lock: a live transaction queued behind
+// the prepared holder cannot yet be inside its recheck window, and a
+// prepared holder that resolves during the fence append leaves at worst the
+// crash-equivalent pending Phase 1 row the guarded recovery disposition
+// owns. Any other holder state (stale xmax, multixact id) is treated
+// conservatively as a live holder.
+//
+// The returned release function must be called exactly once; when the
+// boundary was bypassed it is a no-op.
+func AcquireTenantBoundary(ctx context.Context, db *pgxpool.Pool, tenant string) (func(), error) {
+	const attempts = 3
+	for attempt := 0; ; attempt++ {
+		tx, err := db.Begin(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var locked bool
+		_, lockErr := tx.Exec(ctx, `SET LOCAL lock_timeout = '2s'`)
+		if lockErr == nil {
+			lockErr = tx.QueryRow(ctx, `SELECT true FROM tenants WHERE id=$1 FOR NO KEY UPDATE`, tenant).Scan(&locked)
+		}
+		if errors.Is(lockErr, pgx.ErrNoRows) {
+			// No tenant row in this image: no lock target, no wait. The
+			// caller proceeds without a boundary; nothing can race.
+			if err := tx.Rollback(ctx); err != nil {
+				return nil, err
+			}
+			return func() {}, nil
+		}
+		if lockErr != nil {
+			// The wait timed out and aborted this transaction. Classify
+			// the actual holder of the row.
+			tx.Rollback(context.Background()) //nolint:errcheck
+			prepared, cerr := rowLockHolderPrepared(ctx, db, tenant)
+			if cerr != nil {
+				return nil, cerr
+			}
+			if !prepared {
+				if attempt >= attempts-1 {
+					return nil, fmt.Errorf("tenant boundary is held by a live transaction: %w", lockErr)
+				}
+				continue
+			}
+			// In-doubt prepared state holds the row until the controller
+			// resolves it: fence without the boundary (D-15).
+			return func() {}, nil
+		}
+		return func() {
+			_ = tx.Commit(context.Background())
+		}, nil
+	}
+}
+
+// rowLockHolderPrepared reports whether the tenants row's current row-lock
+// holder is exclusively unresolved prepared (in-doubt) state. pg_locks is
+// visible to every role; a PREPARED transaction's locks appear there with a
+// NULL pid, while every live row-lock holder (row locks require a
+// transaction id) carries its own pid on its transactionid self-lock. Any
+// other xmax state (no holder, stale id, multixact id) reports false, which
+// the caller treats as a live holder.
+func rowLockHolderPrepared(ctx context.Context, db *pgxpool.Pool, tenant string) (bool, error) {
+	var xmax string
+	if err := db.QueryRow(ctx, `SELECT xmax::text FROM tenants WHERE id=$1`, tenant).Scan(&xmax); err != nil {
+		return false, nil
+	}
+	if xmax == "0" {
+		return false, nil
+	}
+	var live int
+	if err := db.QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE locktype='transactionid' AND granted AND transactionid::text=$1 AND pid IS NOT NULL`, xmax).Scan(&live); err != nil {
+		return false, err
+	}
+	if live > 0 {
+		return false, nil
+	}
+	var prepared int
+	if err := db.QueryRow(ctx, `SELECT count(*) FROM pg_prepared_xacts WHERE transaction::text=$1`, xmax).Scan(&prepared); err != nil {
+		return false, err
+	}
+	return prepared == 1, nil
+}

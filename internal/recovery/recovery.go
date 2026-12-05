@@ -76,7 +76,23 @@ func (s *Service) audit(ctx context.Context, tenant, action, outcome string, d [
 
 // Admission allocates the next generation from the durable AC completion
 // frontier. The AC control-slot CAS remains the ultimate uniqueness authority.
+// The admission is the lineage FENCE transition, so it serializes on the
+// tenant row boundary (records.AcquireTenantBoundary): the same boundary the
+// ordinary resolver holds across its in-transaction authority recheck and
+// Phase 1 commit, and every guarded recovery write already takes. While the
+// row lock is held by a live transaction the admission waits behind it and
+// fails closed if it cannot acquire the boundary; the one exception is
+// in-doubt prepared state, which the D-15 contract requires fencing over (a
+// live transaction queued behind the prepared holder cannot yet be inside
+// its recheck window; a prepared holder that resolves during the append
+// leaves at worst the crash-equivalent pending row the guarded recovery
+// disposition owns).
 func (s *Service) Admission(ctx context.Context, tenant string) (string, uint64, error) {
+	release, err := records.AcquireTenantBoundary(ctx, s.PG, tenant)
+	if err != nil {
+		return "", 0, err
+	}
+	defer release()
 	h, err := s.AC.Head(ctx, tenant)
 	if err != nil {
 		return "", 0, err
@@ -86,12 +102,12 @@ func (s *Service) Admission(ctx context.Context, tenant string) (string, uint64,
 		return "", 0, err
 	}
 	gen := h.CompletionCount + 1
-	_, _, err = s.append(ctx, tenant, authority.KindRecoveryAdmission, 0, authority.Digest{}, authority.RecoveryAdmissionPayload{RecoveryID: id, Generation: gen, PriorLineage: h.ActiveLineage}, nil)
-	if err != nil {
+	_, _, aerr := s.append(ctx, tenant, authority.KindRecoveryAdmission, 0, authority.Digest{}, authority.RecoveryAdmissionPayload{RecoveryID: id, Generation: gen, PriorLineage: h.ActiveLineage}, nil)
+	if aerr != nil {
 		_ = s.audit(ctx, tenant, "refusal", "deny", []byte("admission"))
-		return "", 0, err
+		return "", 0, aerr
 	}
-	if err = s.audit(ctx, tenant, "admission", "allow", []byte(id)); err != nil {
+	if err := s.audit(ctx, tenant, "admission", "allow", []byte(id)); err != nil {
 		return "", 0, err
 	}
 	return id, gen, nil
@@ -192,7 +208,13 @@ func (s *Service) Drain(ctx context.Context, tenant, recoveryID string, opts Dra
 	// inside a transaction — both are outstanding transaction state and
 	// both must refuse the drain. The census is scoped to THIS database:
 	// the drain's evidence binds the drained image, not the rest of the
-	// cluster.
+	// cluster. Login-user sessions only: usename is unmasked across roles
+	// (backend_type and state are masked for other roles' sessions, which
+	// the Q-27 native census test proves), and usename is NULL precisely
+	// for internal machinery — autovacuum and other maintenance workers
+	// never own drained workload state and cannot spuriously refuse a
+	// drain, while every login-user transaction — the transaction owner
+	// being a client login session — is still counted fail-closed.
 	// The idle census is strict in production: no session is excluded by
 	// a client-settable application_name. Harness fixtures opt into the
 	// charter_test_ exclusion explicitly via DrainIdleExcludePrefix
@@ -201,7 +223,7 @@ func (s *Service) Drain(ctx context.Context, tenant, recoveryID string, opts Dra
 	if DrainIdleExcludePrefix != "" {
 		excl = "'" + DrainIdleExcludePrefix + "%'"
 	}
-	if err = s.PG.QueryRow(ctx, `SELECT count(*) FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid=l.pid WHERE l.locktype='virtualxid' AND l.mode='ExclusiveLock' AND l.pid<>pg_backend_pid() AND a.datname=current_database() AND coalesce(a.application_name,'') NOT LIKE `+excl).Scan(&idle); err != nil {
+	if err = s.PG.QueryRow(ctx, `SELECT count(*) FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid=l.pid WHERE l.locktype='virtualxid' AND l.mode='ExclusiveLock' AND l.pid<>pg_backend_pid() AND a.datname=current_database() AND a.usename IS NOT NULL AND coalesce(a.application_name,'') NOT LIKE `+excl).Scan(&idle); err != nil {
 		return deny(err)
 	}
 	if err = s.PG.QueryRow(ctx, `SELECT system_identifier::text FROM pg_control_system()`).Scan(&sysid); err != nil {
@@ -297,7 +319,7 @@ func (s *Service) CaptureAndFence(ctx context.Context, tenant, recoveryID string
 	if DrainIdleExcludePrefix != "" {
 		excl = "'" + DrainIdleExcludePrefix + "%'"
 	}
-	if err = tx.QueryRow(ctx, `SELECT count(*) FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid=l.pid WHERE l.locktype='virtualxid' AND l.mode='ExclusiveLock' AND l.pid<>pg_backend_pid() AND a.datname=current_database() AND coalesce(a.application_name,'') NOT LIKE `+excl).Scan(&liveIdle); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT count(*) FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid=l.pid WHERE l.locktype='virtualxid' AND l.mode='ExclusiveLock' AND l.pid<>pg_backend_pid() AND a.datname=current_database() AND a.usename IS NOT NULL AND coalesce(a.application_name,'') NOT LIKE `+excl).Scan(&liveIdle); err != nil {
 		return nil, err
 	}
 	if livePrepared != 0 || liveIdle != 0 {
