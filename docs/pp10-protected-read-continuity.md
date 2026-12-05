@@ -139,7 +139,7 @@ All of these are listed in §12.
 | T5 | **Not assumed.** Cross-store atomicity, exactly-once delivery, wall-clock agreement between stores, a trusted database administrator, trusted same-host root. Joint rollback or compromise of PostgreSQL + AC + configuration is **outside this envelope** (§11). |
 | T6 | **Custody.** As in #71: raw events, dumps, traces and per-table captures stay in owner-only private custody; only closed labels and content-free digests are published. |
 | T7 | **The intent fence is checkpoint custody.** Pending-fence (`intent`) records live on the AC chain (§5.5), inside the T2 store. They survive every tolerated PostgreSQL rollback, and they are lost — undetectably — exactly when the AC store itself is lost or jointly rolled back: the same envelope limit as the chain (§6, §11), never a PostgreSQL event. |
-| T8 | **Serving processes and in-serving writes.** The gate is evaluated by the serving process, which is trusted; a compromised instance holding the AC peer credential can append chain-legal records or simply skip the gate. PostgreSQL row writes made outside the fenced transition paths (direct SQL, administrative edits) are not detected per release: marker equality (C1–C4) proves chain agreement, while the rows-to-markers binding is verified only at gate transitions (C5) and at recovery (R3). This is T1's "untrusted as evidence of currency" made explicit; per-release or periodic in-serving re-verification stays deferred (D-5, §12.6). |
+| T8 | **Serving processes and in-serving writes.** The gate is evaluated by the serving process, which is trusted; a compromised instance holding the AC peer credential can append chain-legal records or simply skip the gate. PostgreSQL row writes made outside the fenced transition paths (direct SQL, administrative edits) are detected per release: marker equality (C1–C4) proves chain agreement, and the rows-to-markers binding is verified on every protected release (C5, per D-5 as recorded in §17), at startup and at recovery (R3). This is T1's "untrusted as evidence of currency" made explicit; any cheaper-than-full-recompute verification (marker-only, cached digest, bounded delta) would be a separately reviewed optimization and is not part of this slice. |
 | T9 | **One active serving lineage.** Protected serving for a tenant is performed by at most one serving lineage — the lineage named by the latest lineage-granting authority record on the AC, unless subsequently fenced (§7.7). The lineage identity is a key held in serving-process custody outside both stores; a database restore cannot copy it, and the AC authenticates every gated read to the granted lineage (C7). Simultaneous protected serving by independent PostgreSQL copies is outside this slice's envelope: not a permitted state, not a qualified state, and not a failure mode this design orders (§7.7). |
 | T10 | **The recovery and lineage fences are checkpoint custody.** Like the intent fence (T7): `recovery_admission`, `recovery_fence`, `recovery_complete`, `lineage_fence`, `lineage_grant`, `lineage_handoff_complete`, `replay_prepare` and `replay_progress` records live on the AC chain (§5.5), survive every tolerated PostgreSQL rollback, and are lost — undetectably — exactly when the AC store itself is lost or jointly rolled back: the same envelope limit as the chain (§6, §11), never a PostgreSQL event. |
 
@@ -224,7 +224,7 @@ either alone. The gate holds the pair current for tenant `T` if and only if:
 | C2 | AC authority head position `(T)` (§5.5) == PostgreSQL `checkpoint_acked_position(T)` | PostgreSQL is **behind** the acknowledged history — the restore case — or an acknowledgment was lost and not reconciled, or the AC is behind (lost) |
 | C3 | `digest`(AC record at that position) == PostgreSQL `checkpoint_acked_digest(T)` | A fork at the acknowledged position, or a different history claiming the same position |
 | C4 | The chain from the pinned genesis to head verifies: every `prev_digest` links, every record carries the configured `deployment_id` and verifies under the pinned key | Foreign genesis, broken lineage, tampered store |
-| C5 | (Gate transitions only: startup, recovery, not per release) the governing digest recomputed from PostgreSQL rows equals the governing digest bound in the current authority record — the head record's `governing_digest`, or, when the head is a recovery attestation, its **post-recovery governing digest** (§9.2) | Rows that are not the rows that produced the position |
+| C5 | (Every protected release inside the tenant-fenced transaction, per D-5 in §17; also at startup and recovery.) The canonical governing digest recomputed from the live PostgreSQL authority-bearing rows — every protected grant `id`/`revoked_at` and R6 `stale` marker/disposition in the three grant-bearing tables, `users.protected_membership_epoch`, `projects.protected_membership_epoch` and `matter_id`, i.e. all applicable authority-bearing fields in this slice, not only counters — equals the governing digest bound in the current authority record: the head record's `governing_digest`, or, when the head is a recovery attestation, its **post-recovery governing digest** (§9.2). No marker-only or cached-digest substitute | Rows that are not the rows that produced the position |
 | C6 | The AC's unresolved-intent set for the tenant is empty: every `intent` record (§5.5) has a later authority record binding its `intent_id`, or a later `cancel` naming it, or a recovery `replay_progress` binding its unique prepared terminal disposition | A transition was **accepted** (fence written) and has neither completed nor been cancelled — including after a PostgreSQL rollback erased its pending row (§6.1) |
 | C7 | The AC active lineage binding names this instance and the caller proves its lineage key. A handoff grant is active only after exact `lineage_handoff_complete`; a recovery grant only after `recovery_complete`. This image proves the bound grant/completion acknowledgment receipt and audit (§7.7, §9.4) | Caller never granted, fenced/superseded, grant awaiting completion, or target image receipt/audit missing/mismatched; no pending handoff grant can serve |
 | C8 | There is no active `recovery_admission` or `recovery_fence`; the serving image's cumulative completion frontier/root and receipt/audit-or-bridge ledger exactly match the completed-recovery history at the authenticated chain-slot head, bound to exact attestation ancestors of the current positioned head (including its trailing completion suffix, §9.4) | Admission/recovery is active, completion is absent or unproven, or rollback/missing receipt makes the completion history disagree — every lineage and copy refuses; no unchecked `>=` comparison |
@@ -234,13 +234,16 @@ C1–C4 compare markers — positions and digests carried by PostgreSQL rows and
 by the chain. They prove that this PostgreSQL image claims exactly the
 acknowledged chain history: **chain agreement**, not row agreement. Row
 agreement — that the grant, epoch and `revoked_at` rows are the rows that
-produced the acknowledged position — is proven only where `governing_digest`
-is recomputed and compared: C5 at gate transitions (startup, recovery) and
-R3 during recovery. Between gate transitions the design presumes rows change
+produced the acknowledged position — is proven where `governing_digest`
+is recomputed and compared: on **every protected release** (C5, per D-5 in
+§17), at startup and at R3 during recovery. The design presumes rows change
 only through the fenced transition paths; an out-of-fence row write inside
-that window is outside the per-release envelope (T8), with per-release or
-periodic re-verification deferred (D-5, §12.6). Nothing in this record
-asserts that matching position and digest markers alone prove the rows match.
+that window is now detected by the next protected release's C5 recompute
+(T8). Any weaker substitute (marker-only equality, cached digest, bounded
+delta verification) is a separately reviewed optimization, not part of this
+slice; per-release cost is a measured qualification requirement (E-3).
+Nothing in this record asserts that matching position and digest markers
+alone prove the rows match.
 
 ### 5.4 Who controls the checkpoint
 
@@ -781,8 +784,9 @@ cached across calls: each release, inside the fence, reads the live
 grant/epoch/`revoked_at` rows through the path's existing live checks and
 requires chain agreement (C1–C4, C6–C8) against the one AC; the resulting
 `allow` row binds the governing (position, digest) it decided under (D-13);
-and the rows-to-markers binding is verified by C5 at gate transitions and R3
-at recovery — never claimed from markers alone (§5.3 qualification, T8).
+and the rows-to-markers binding is verified by C5 on every protected
+release (D-5, §17) and R3 at recovery — never from markers alone
+(§5.3 qualification, T8).
 
 ## 8. The #50 findings: what this slice provides and what it does not
 
@@ -1260,7 +1264,7 @@ Gate state is per tenant, per serving instance.
 
 | State | Entered when | Protected reads (M/I/L/A) | Transition APIs | Exit |
 | --- | --- | --- | --- | --- |
-| `OPEN_CURRENT` | C1–C4, C6–C8 hold | Evaluated per grant: exact projection + `allow`, or sanitized `404` + `deny` | Allowed | Any condition failing → `CLOSED_*` |
+| `OPEN_CURRENT` | C1–C8 hold (C5 verified per release, D-5) | Evaluated per grant: exact projection + `allow`, or sanitized `404` + `deny` | Allowed | Any condition failing → `CLOSED_*` |
 | `CLOSED_UNVERIFIED` | Startup before the first AC read; AC unreachable or timing out; no head for the tenant | Sanitized `503`, no output, `unknown/authority_unproven` where writable, signal | Refused, no state change | AC reachable, C1–C4 and C6–C8 hold, and startup C5 succeeds → `OPEN_CURRENT`; otherwise stays |
 | `CLOSED_TRANSITION` | An in-flight transition holds the tenant: C1 fails (position > acked, pending row present) **or C6 fails** (an unresolved intent is on the chain, §5.5) — and the chain suffix above the acknowledged position is explained by this image's in-flight work (its pending rows, its unresolved intents); AC authority head == acknowledged, or == position with equal digest. While recovery admission or its fence owns the control slot the state is `RECOVERY_PENDING` (C8) instead | As above | Refused, except fence-resolution actions (§7.6, D-7 refined — suspended from recovery admission onward, §9.4) | Automatic replay or fence resolution (§7.4, §7.1.1); conflict → `CLOSED_CONFLICT` |
 | `CLOSED_CONFLICT` | C2, C3 or C4 fails and the suffix above the acknowledged position is **not** explained by this image's in-flight work: PostgreSQL behind the AC (stale or rolled back past a completed record), digest mismatch, fork, foreign genesis, chain break, AC behind PostgreSQL, or a recovery attestation from another lineage advanced the head (lineage superseded, §7.7) | As above, signal carries head digest | Refused | Operator recovery attestation only (§9) |
@@ -1282,9 +1286,9 @@ failure, so one stale tenant cannot take down any other profile.
 | Availability | AC unreachable or partitioned means protected reads refuse. Intentional; no degraded mode |
 | Audit completeness across a recovery gap | Not claimed. The gap is recorded, not filled (R7, D-4) |
 | Serving cost | Full per-tenant chain verification on every release is acceptable at synthetic scale and must be measured (E-3); anchors and bounded suffixes are a PP09 obligation |
-| Governing digest | Verified at gate transitions, not per release (D-5) |
-| Same-host AC for qualification | Administrative separation only; it demonstrates file-access denial as in #50, not failure independence (D-1) |
-| In-serving out-of-fence PostgreSQL writes (direct SQL, administrative edits) | Detected only at the next gate transition (C5) or at recovery (R3); per-release detection is D-5 option (b), deferred (§12.6, T8) |
+| Governing digest | Verified on every protected release inside the tenant-fenced transaction (D-5 as decided, §17), binding all applicable authority-bearing fields — not only counters — plus startup and recovery; cost measured (E-3) |
+| Same-host AC for qualification | Administrative separation only; it demonstrates file-access denial as in #50, not failure independence (D-1). Qualification therefore uses an independent disposable AC host and separately provisioned PostgreSQL rollback domains |
+| In-serving out-of-fence PostgreSQL writes (direct SQL, administrative edits) | Detected by the next protected release's C5 recompute (D-5, §17) and at recovery (R3) |
 | Fence auto-resolution re-drives narrowing transitions after a rollback-to-current without an operator | Bounded: every resolution is a chain record with a reason; only provably narrowing sub-kinds under exact before/after state ever auto-drive — widening kinds and ambiguous states never (D-11, §7.1.1) |
 | Continuation cursors invalidated by every chain append (D-12a) | Availability cost in the fail-closed direction; D-12 option (b) trades that for survival across ordinary transitions |
 | Lineage key custody: two processes deliberately given one lineage key | The AC cannot distinguish two holders of one identity; reuse is an out-of-band credential handover (operator action), not a database restore. Recorded as a custody boundary; the runbook provisions a fresh key per serving lineage (D-14) |
@@ -1304,7 +1308,10 @@ failure, so one stale tenant cannot take down any other profile.
    selection across rotation and authority recovery.
 5. Production witness topology and the common-mode model (T5, §11).
 6. A recoverable governing delta log or authoritative snapshot + delta stream
-   (#50 C); periodic governing re-verification during serving.
+   (#50 C). Per-release governing verification is decided (D-5, §17); any
+   cheaper re-verification of that binding — cached digests, bounded deltas,
+   marker-only substitutes — remains a separately reviewed optimization
+   outside this slice.
 7. Monitoring, scrub and watchdog contracts for the AC and the gate.
 8. v1/v2 retained-storage restore and compatibility activation.
 9. Per-scope rather than per-tenant positions (D-2).
@@ -1320,7 +1327,10 @@ failure, so one stale tenant cannot take down any other profile.
 
 **Nothing in this section has been run.** The rows are the proposed follow-up
 qualification, to be executed only under a separate instruction after an
-authorized implementation. #71's harness, assertions and 42 rows are unchanged
+authorized implementation. [#74](https://github.com/Zutfen-LLC/charter/issues/74)
+is that authorization: after successful preflight (§17), the rows below are
+executed at the implementation head by a new tagged harness (I-7). #71's
+harness, assertions and 42 rows are unchanged
 and are not rerun as part of this record; the follow-up adds a new tagged
 harness that composes the #71 fixtures. **Paths:** M = membership document,
 I = inspection events, L = lifecycle page, A = audit page. **Readiness** is
@@ -1333,9 +1343,26 @@ checkpoint observation.
 Q-18–Q-35 (round 2 added Q-18–Q-23; round 3 added Q-24–Q-26 and amended
 Q-20; round 4 adds Q-27–Q-35 and amends recovery semantics) and the guarantees they assert are **design-specified in this
 record** — mechanisms, ordering points, states and expected outcomes are
-reviewable here. The evidence itself (runs, readbacks, digests) can only be
-collected after a separately authorized implementation, exactly as for
-Q-01–Q-17; nothing below has been run.
+reviewable here. The evidence itself (runs, readbacks, digests) is collected
+by the tagged qualification harness (`internal/server/pp10continuity_*`,
+build tag `pp10continuity`) and retained per row in its results JSON.
+
+**Executed status (branch `pp10/protected-read-continuity-impl`):** the
+tagged in-process matrix reports Q-01..Q-06, Q-09..Q-23 PASS (including the
+full Q-22 cursor column and the two-instance Q-13/Q-23 ordering rows). The
+`pp10drill` runner (two PostgreSQL instances, a separately provisioned
+`charter-ac` host, network partition and prepared transactions) executes
+Q-06 (dump/restore copy), Q-07 (cursor ordering on a rolled-back image),
+Q-08 (real data-directory rollback with guarded reconciliation), Q-27
+(partition + in-doubt prepared transaction + positive drain) and Q-35
+(lost-ACK handoff across an AC restart) with real infrastructure, plus
+lab-topology E-3/E-5/E-7 measurements and a two-organization row on one AC.
+Q-06 and Q-18 retain their in-process pg_restore-semantics surrogate
+evidence; the drill rows are the acceptance basis. Remaining explicit
+SKIPPED: Q-20, Q-24, Q-25, Q-26, Q-28, Q-29, Q-30, Q-31, Q-32, Q-33, Q-34 —
+the overlapping-lineage, O1-versus-allow and replay-boundary/crash-matrix
+rows whose drivers are not yet implemented; their mechanisms are partially
+covered by the recovery/handoff protocol tests and the drill rows.
 
 | ID | Scenario and mechanism | Paths | Readiness | Disclosure | Durable audit | AC | #71 baseline row |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -1381,7 +1408,7 @@ Q-01–Q-17; nothing below has been run.
 | --- | --- | --- |
 | I-1 | Additive migration `0018`: `instance.deployment_id` (null until genesis); `synthetic_authority_position(tenant_id PK, position, acked_position, acked_digest)`; `synthetic_authority_pending(tenant_id, position, kind, grant_table, grant_id, actor_id, scope, governing_digest, db_binding, intent_id)`; atomic recovery-step receipts/cursor and completion receipt/root/audit-or-bridge bindings (§9.4); a recovery-invalidation marker per grant table; new reason classes (`authority_unproven` as `unknown`; `stale`/`recovery_required` as `deny`) | No backfill, no seed, no change to existing rows; immutability and revoke-once triggers preserved; fixture ACL extension follows the `0017` pattern; ordinary compositions receive nothing |
 | I-2 | Authority checkpoint component | Separate uid, `0711`/`0600` directories, socket only; `Append`/`Head`/`Record`; chain-legality and admission/generation CAS validation per §5.4; `Head` returns active lineage, recovery admission/fence owner and completion root/history; challenge–response gate reads; fsync + read-back; genesis; key under its custody; no restore/delete API |
-| I-3 | Gate in `SyntheticInspection.transaction` after `syntheticActive`, before the operation | Evaluates C1–C4 and C6–C8 under the existing 5 s request context; that deadline is not a transaction-drain proof or bound (§9.4); audited `unknown/authority_unproven` refusal on failure; all four paths inherit it with no path-specific change |
+| I-3 | Gate in `SyntheticInspection.transaction` after `syntheticActive`, before the operation | Evaluates C1–C4 and C5–C8 under the existing 5 s request context — C5 recomputes the canonical governing digest over all applicable authority-bearing rows inside the tenant-fenced transaction on every release (D-5, §17); that deadline is not a transaction-drain proof or bound (§9.4); audited `unknown/authority_unproven` refusal on failure; all four paths inherit it with no path-specific change |
 | I-4 | Four-phase transitions (intent fence first, §7.1) in `request`/`approve`/`revoke` for all three grant families and in the epoch-advance path | Intent append bound to caller lineage/current generation/expected head+slot; pending row binds `intent_id`; ordinary Phase-2 forwarding/replay is exact-provenance and conditional; recovery resolutions are exclusive to the guarded admission/prepare/receipt/progress protocol (§9.4) |
 | I-5 | Startup and readiness | Genesis binding on first boot; per-tenant gate evaluation; readiness reports gate state per protected tenant; constructor refuses on unreachable AC or genesis mismatch |
 | I-6 | Recovery admission, positive drain, verified replay and completion operation | Separate guarded admission/generation before capture; positive drain before baseline/gap; writer-excluded capture and conditional fence; per-step prepare/PG receipt+cursor/fresh-readback/progress; S6 acknowledgment+receipt+audit then separately durable `recovery_complete`; cumulative root carried across ordinary records; no open before exact C8 proof (§9.4) |
@@ -1393,7 +1420,11 @@ policy editing, production topology, anchors or compaction, key rotation.
 
 ## 15. Decisions and evidence still missing
 
-**Maintainer decisions.** The recommendation is listed first.
+**Maintainer decisions.** The recommendation is listed first. All fifteen
+decisions D-1–D-15 have now been made by the maintainer in
+[#74](https://github.com/Zutfen-LLC/charter/issues/74) — the accepted
+dispositions are recorded in §17 and supersede any conflicting option text
+here and elsewhere in this record. This section is retained as history.
 
 | # | Decision | Options |
 | --- | --- | --- |
@@ -1457,6 +1488,74 @@ policy editing, production topology, anchors or compaction, key rotation.
   positive drain, projected replay, completion-root and `recovery_complete`
   contracts (§9.4 and amended sections) are design text only—no runtime proof,
   implementation, migration, deployment or PP09 expansion is claimed.
+
+## 17. Issue #74 authorization: decisions D-1–D-15, preflight evidence, and scope
+
+[#74](https://github.com/Zutfen-LLC/charter/issues/74) authorizes a bounded
+synthetic preflight, then implementation and qualification conditional on
+successful preflight. The preflight **succeeded** on 2026-12-04: E-2
+(data-directory bypass rollback with no hook and no marker), E-4 (distinct
+scoped fixture identities — a distinct authenticated recovery principal
+separate from serving, restore and AC credentials), E-6 (two independently
+provisioned PostgreSQL rollback domains plus one independently provisioned
+AC host, with the AC store surviving a full PostgreSQL rollback) and the
+feasibility portion of E-7 (in-doubt prepared transactions observable and
+accounted across engine termination and restart; admission barrier and
+durable boot exclusion provable; live-SQL drain inventory available) were
+all demonstrated on the disposable two-PostgreSQL-plus-AC topology. Evidence
+is retained in owner-only private custody
+(`charter-74-evidence/preflight/PREFLIGHT.md`, sha256
+`90307ea2b8b10157e45a33271fa6ab404e848b202ed4d1344141136a2955728b`);
+only this closed record is published. E-1 is accepted by the issue body:
+T1–T10 are bounded synthetic failure assumptions, strengthened by D-5 and
+D-1; trusted serving/guarded-service compromise, undetectable AC rollback
+and common-mode compromise remain outside this qualification, and
+production AC placement/anchoring plus PP09 semantic authority and effect
+gates remain deferred.
+
+**Accepted dispositions.** These supersede conflicting option text in §15
+and elsewhere.
+
+| ID | Accepted disposition |
+| --- | --- |
+| D-1 | B: independent disposable AC host and separately provisioned PostgreSQL rollback domains. Same-host local development/CI allowed, not evidence of independent failure behavior. Preserve authenticated service separation over a protected transport; select a lab-only authenticated transport compatible with the local socket boundary, no production topology mandate. |
+| D-2 | A: per-tenant position, no shared cross-tenant authority. |
+| D-3 | A: retain only grants positively proven independent of gap changes; conservatively invalidate uncertain or affected grants. Permit more restrictive organization-selected recovery policy where applicable; no inferred customer policy. |
+| D-4 | A: record audit gaps; no import of source post-snapshot decisions or fabricated local history. |
+| D-5 | A: verify the canonical governing digest at startup, recovery, and every protected release within the tenant-fenced transaction, using the same authoritative snapshot and ordering as authorization/audit. Bind all applicable authority-bearing fields in this slice, not only counters. No marker-only or cached-digest substitute; measure cost before considering a separately reviewed optimization. |
+| D-6 | A: sanitized HTTP 503 on unproven authority; preserve nondisclosure for unauthorized/nonexistent resources. |
+| D-7 | A: refuse ordinary transitions while closed, with only exact guarded resolution/recovery carve-outs already specified. No local unacknowledgeable revocation. |
+| D-8 | Distinct authenticated synthetic recovery principal, scoped to guarded recovery and separate from serving, restore, and AC credentials. Establish trusted authorization independently of potentially rolled-back rows. No content read-through or effect authority. Organization selects authorized role holders; distinct principals do not mandate distinct humans except where the operation's existing separation-of-duties contract requires it. |
+| D-9 | Approve Round-4 attestation + recovery_complete, atomic S6 acknowledgment/receipt/root/audit, committed readback and exact ancestry. |
+| D-10 | Approve Round-4 AC per-tenant conditional append, exact owner/generation/head/slot, shared handoff/recovery control slot, ownership through verified terminal completion. |
+| D-11 | A: only provably narrowing automatic re-drive under exact authenticated before/after state; never reconstruct widening grants or re-enable from restore. Exact original committed same-image forwarding remains distinct. No hard-coded customer recovery preferences; allow stricter organization-selected authorization where supported. |
+| D-12 | A: bind continuations to current chain head (slot, position, digest); any append invalidates. |
+| D-13 | A: bind every allow to governing position and digest. |
+| D-14 | A: dedicated lineage key outside both stores/rollback domains, restricted custody (0600 for file), fresh key on handoff, bind verified lineage/database image; no silent rebinding on restart or independent-copy reuse. |
+| D-15 | Positive verified drain only: enforced admission barrier with accounted terminal DB/session/prepared/in-doubt outcomes and no possible resubmission, OR verified engine/transaction-manager termination plus durable boot/storage exclusion against resumption until guarded requalification. Bind evidence to lineage, DB identity, generation, inventory and outcomes. Without proof HOLD CLOSED; no timeout, reachability or assertion substitute. |
+
+**Organization-owned policy, fixed enforcement.** The implementation must
+preserve ADR 0002's configured-by-organization versus enforced-by-Charter
+boundary: synthetic values and identities are fixtures only, never
+defaults; missing, conflicting, invalid or stale required policy refuses
+protected access with no invented fallback; the mandatory safety
+invariants (tenant/scope isolation, separation of duties, exact current
+authority, no self-authorizing changes, revocation/non-resurrection,
+audit-before-release, fail-closed recovery, preservation) cannot be
+disabled by policy. Qualification demonstrates at least two independently
+configured synthetic organizations under the same enforcement, including
+invalid/absent policy and no fixture-policy leakage.
+
+**Authorized scope.** Implement I-1–I-8 only, with additive migrations,
+preserving ordinary/historical/evidence profiles and all preservation
+controls; execute Q-01–Q-35 with real disposable backend evidence and the
+decision-specific matrix extensions (per-release governing-row drift with
+unchanged markers, independent AC transport/custody, two
+organization-policy configurations); measure E-3/E-5/E-7 at documented
+synthetic scale; keep #32 and #33 open, #71 closed and its NO-GO
+historical; no production topology or approval, broader PP09
+implementation, C10 import, or blanket C09 rerun; merge and issue closure
+remain with the maintainer.
 
 ## References
 

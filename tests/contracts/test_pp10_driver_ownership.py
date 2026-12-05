@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Offline driver regressions; these do not qualify Docker/backend behavior."""
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts/pp10_drill.sh"
+
+
+class PP10DriverOwnershipTests(unittest.TestCase):
+    def test_both_go_consumers_use_actual_controller_identity(self):
+        source = SCRIPT.read_text()
+        self.assertTrue('CONTROLLER_UID=$(id -u)' in source, 'driver did not capture actual controller UID')
+        self.assertTrue('CONTROLLER_GID=$(id -g)' in source, 'driver did not capture actual controller GID')
+        build = source[source.index('# Build the AC binary first'):source.index('# Only the drill test runs')]
+        runner = source[source.index('OWN_GO=1'):source.index('TESTPID=$!')]
+        for name, block in [('binary build', build), ('test runner', runner)]:
+            with self.subTest(consumer=name):
+                self.assertIn('--user "$CONTROLLER_UID:$CONTROLLER_GID"', block)
+                self.assertIn('"$SOURCE":/src:ro', block)
+
+    def test_failed_real_marker_parser_never_acknowledges_or_provisions(self):
+        source = SCRIPT.read_text()
+        start = source.index('handle() {')
+        end = source.index('\n# Build the AC binary first', start)
+        function = source[start:end]
+        # Use the actual production dispatch expression. A conditional call
+        # silently disables errexit throughout a Bash function's body.
+        calls = [line.strip() for line in source.splitlines() if re.match(r'^\s*handle "\$name"', line)]
+        self.assertEqual(len(calls), 1)
+        with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as temporary:
+            root = Path(temporary)
+            (root / 'markers').mkdir()
+            (root / 'public').mkdir()
+            (root / 'markers/keygen.payload').write_text('not-json')
+            (root / 'markers/keygen.request').write_text('1')
+            env = os.environ.copy()
+            env.update(W=str(root), NET='owned-offline-fixture', RUN_ID='fixture', ACSTORE=str(root / 'store'), PRIVATE=str(root / 'private'))
+            shell = '''set -euo pipefail
+log() { printf '%s\\n' "$*" >>"$W/actions"; }
+docker() { printf 'DOCKER\\n' >>"$W/actions"; return 0; }
+sleep() { return 0; }
+''' + function + '\nname=keygen\n' + calls[0] + '\n'
+            result = subprocess.run(['bash', '-c', shell], env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0, 'failed marker parser was reported successful')
+            self.assertFalse((root / 'markers/keygen.done').exists(), 'failed action produced a success ACK')
+            self.assertTrue((root / 'markers/keygen.request').exists(), 'failed action consumed its request')
+            actions = (root / 'actions').read_text() if (root / 'actions').exists() else ''
+            self.assertNotIn('DOCKER', actions, 'provisioning continued after the real parser failed')
+            self.assertNotIn('host provisioned', actions, 'failure emitted a false provisioning success')
+
+
+if __name__ == '__main__':
+    unittest.main()

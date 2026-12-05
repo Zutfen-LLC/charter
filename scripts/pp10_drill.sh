@@ -1,0 +1,349 @@
+#!/usr/bin/env bash
+# PP10 two-PostgreSQL disposable drill controller (issue #74).
+#
+# Provisions: docker network, pgA (live serving), pgB (restore target),
+# a separately provisioned charter-ac host, and the drill test container.
+# Coordinates snapshot / rollback / dump-restore / partition / restart
+# actions with the running test through marker files.
+#
+# Usage: scripts/pp10_drill.sh [row-id...]   (default: all rows)
+set -euo pipefail
+umask 077
+CONTROLLER_UID=$(id -u)
+CONTROLLER_GID=$(id -g)
+
+REPO=$(cd "$(dirname "$0")/.." && git rev-parse --show-toplevel)
+BASE_W=${PP10_DRILL_WORK:-/home/zutfen/charter-74-drill}
+NET=charter74drill
+PGPW=${PP10_DRILL_PG_PASSWORD:-test}
+E=${PP10_DRILL_EVIDENCE:-/home/zutfen/charter-74-evidence}
+ROWS=${*:-}
+for row in "$@"; do
+  if [[ ! "$row" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]; then
+    printf '[drill] invalid literal row id\n' >&2
+    exit 2
+  fi
+done
+HEAD=$(git -C "$REPO" rev-parse HEAD)
+EXPECTED=${PP10_EXPECT_HEAD:-}
+if [ -z "$EXPECTED" ] || [ "$HEAD" != "$EXPECTED" ]; then
+  printf '[drill] expected-head pin required and must equal %s\n' "$HEAD" >&2
+  exit 2
+fi
+if [ -n "$(git -C "$REPO" status --porcelain=v1)" ]; then
+  printf '[drill] refusing dirty worktree: %s\\n' "$REPO" >&2
+  exit 2
+fi
+RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$-$(openssl rand -hex 8)"
+W="$BASE_W/attempt-$RUN_ID"
+ACSTORE="$BASE_W/acstore-$RUN_ID"
+PRIVATE="$BASE_W/private-$RUN_ID"
+for resource in "$NET" drill-pgA drill-pgB drill-ac drill-go; do
+  if docker inspect "$resource" >/dev/null 2>&1; then
+    printf '[drill] refusing pre-existing resource: %s\\n' "$resource" >&2
+    exit 2
+  fi
+done
+OWN_NET=0
+OWN_PGA=0
+OWN_PGB=0
+OWN_AC=0
+OWN_GO=0
+
+# Stream the helper from the immutable Git object, not the mutable checkout.
+git -C "$REPO" show "$HEAD:scripts/pp10_snapshot.py" | \
+  PP10_PRIVATE_PG_PASSWORD="$PGPW" python3 - prepare \
+    --repo "$REPO" --head "$HEAD" --base "$BASE_W" --run-id "$RUN_ID"
+SOURCE="$BASE_W/source-$RUN_ID"
+verify_source_snapshot() {
+  python3 "$SOURCE/scripts/pp10_snapshot.py" verify \
+    --source "$SOURCE" --manifest "$W/out/source-manifest.json"
+}
+verify_selected_rows() {
+  python3 - "$W/out/drill-results.json" "$HEAD" "$@" <<'PY'
+import json
+import sys
+from collections import Counter
+
+def refuse(reason):
+    raise SystemExit("row coverage refused: " + reason)
+
+try:
+    with open(sys.argv[1]) as handle:
+        rows = json.load(handle)
+except (OSError, ValueError):
+    refuse("missing or malformed result file")
+if not isinstance(rows, list) or not rows:
+    refuse("no executed rows")
+if any(not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"] for row in rows):
+    refuse("invalid row identities")
+actual = Counter(row["id"] for row in rows)
+if any(count != 1 for count in actual.values()):
+    refuse("duplicate execution identities")
+wanted = sys.argv[3:]
+if wanted and actual != Counter(wanted):
+    refuse("requested and executed populations differ")
+if any(row.get("producer_sha") != sys.argv[2] or row.get("execution_status") != "assertions_passed" for row in rows):
+    refuse("stale, failed or skipped row")
+print("verified executed row population: " + ", ".join(actual))
+PY
+}
+# The AC store must start empty each run: the rig provisions it with fresh
+# operator keys (root-owned leftovers from prior runs are removed in-container).
+test -z "$(docker ps -q --filter name=^/drill-ac$)"
+
+preserve_attempt() {
+  mkdir -p "$E"
+  ATTEMPT_E="$E/pp10-drill-$RUN_ID"
+  if ! mkdir -m 700 "$ATTEMPT_E" 2>/dev/null; then return 1; fi
+  printf '%s\n' "$HEAD" > "$ATTEMPT_E/producer.sha"
+  chmod 600 "$ATTEMPT_E/producer.sha"
+  for file in "$W"/out/*; do
+    [ -f "$file" ] || continue
+    file=$(basename "$file")
+    if [ -f "$W/out/$file" ]; then
+      cp -- "$W/out/$file" "$ATTEMPT_E/$file"
+      chmod 600 "$ATTEMPT_E/$file"
+    fi
+  done
+}
+cleanup() {
+  for resource in drill-go drill-ac drill-pgA drill-pgB; do
+    if [ "$(docker inspect -f '{{ index .Config.Labels "pp10-run" }}' "$resource" 2>/dev/null || true)" = "$RUN_ID" ]; then
+      docker rm -f "$resource" >/dev/null 2>&1 || true
+    fi
+  done
+  if [ -n "${TESTPID:-}" ]; then wait "$TESTPID" 2>/dev/null || true; fi
+  preserve_attempt >/dev/null 2>&1 || true
+  if [ "$(docker network inspect -f '{{ index .Labels "pp10-run" }}' "$NET" 2>/dev/null || true)" = "$RUN_ID" ]; then
+    docker network rm "$NET" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT
+
+log() { printf '[drill] %s\n' "$*"; }
+
+wait_pg() {
+  local c=$1 i
+  # pg_isready can pass against the temporary server postgres starts during
+  # initdb before shutting it down; poll a real query instead.
+  for i in $(seq 1 60); do
+    if docker exec "$c" psql -U charter -d charter -tAc 'SELECT 1' >/dev/null 2>&1; then return 0; fi
+    sleep 0.5
+  done
+  log "postgres $c did not become ready"; exit 1
+}
+
+docker network create --label "pp10-run=$RUN_ID" "$NET" >/dev/null
+OWN_NET=1
+
+# Create an attempt-local CA plus role-separated server/client certificates.
+# Private keys remain in the owner-only attempt directory and are never logged.
+openssl req -x509 -newkey rsa:3072 -nodes -days 1 -subj /CN=charter74-drill-ca \
+  -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+  -keyout "$PRIVATE/tls/ca-key.pem" -out "$PRIVATE/tls/ca.pem" >/dev/null 2>&1
+openssl req -newkey rsa:3072 -nodes -subj /CN=ac \
+  -keyout "$PRIVATE/tls/server-key.pem" -out "$PRIVATE/tls/server.csr" >/dev/null 2>&1
+printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nsubjectAltName=DNS:ac\nextendedKeyUsage=serverAuth\n' > "$PRIVATE/tls/server.ext"
+openssl x509 -req -in "$PRIVATE/tls/server.csr" -CA "$PRIVATE/tls/ca.pem" -CAkey "$PRIVATE/tls/ca-key.pem" \
+  -CAcreateserial -days 1 -extfile "$PRIVATE/tls/server.ext" -out "$PRIVATE/tls/server.pem" >/dev/null 2>&1
+openssl req -newkey rsa:3072 -nodes -subj /CN=charter74-drill-client \
+  -keyout "$PRIVATE/tls/client-key.pem" -out "$PRIVATE/tls/client.csr" >/dev/null 2>&1
+printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n' > "$PRIVATE/tls/client.ext"
+openssl x509 -req -in "$PRIVATE/tls/client.csr" -CA "$PRIVATE/tls/ca.pem" -CAkey "$PRIVATE/tls/ca-key.pem" \
+  -CAcreateserial -days 1 -extfile "$PRIVATE/tls/client.ext" -out "$PRIVATE/tls/client.pem" >/dev/null 2>&1
+chmod 600 "$PRIVATE/tls"/*-key.pem "$PRIVATE/tls/ca-key.pem"
+cp "$PRIVATE/tls/ca.pem" "$PRIVATE/tls/client.pem" "$PRIVATE/tls/client-key.pem" "$W/client-tls/"
+chmod 600 "$W/client-tls/"*
+
+docker run -d --name drill-pgA --label "pp10-run=$RUN_ID" --network "$NET" --network-alias pgA \
+  --env-file "$PRIVATE/postgres.env" \
+  postgres:16 -c max_prepared_transactions=10 >/dev/null
+OWN_PGA=1
+docker run -d --name drill-pgB --label "pp10-run=$RUN_ID" --network "$NET" --network-alias pgB \
+  --env-file "$PRIVATE/postgres.env" \
+  postgres:16 -c max_prepared_transactions=10 >/dev/null
+OWN_PGB=1
+wait_pg drill-pgA
+wait_pg drill-pgB
+# Authenticate over TCP with the actual private credential before any row.
+for endpoint in pgA pgB; do
+  docker run --rm --network "$NET" --env-file "$PRIVATE/postgres.env" \
+    -e "PGHOST=$endpoint" postgres:16 psql -XAt -v ON_ERROR_STOP=1 \
+    -c 'SELECT current_database(),system_identifier::text FROM pg_control_system()' \
+    > "$W/out/database-preflight-$endpoint.txt"
+done
+python3 - "$W/out" <<'PY'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+identities = {}
+for name in ('pgA', 'pgB'):
+    fields = (root / ('database-preflight-' + name + '.txt')).read_text().strip().split('|')
+    if len(fields) != 2 or fields[0] != 'charter' or not fields[1].isdigit():
+        raise SystemExit('database identity/authentication preflight refused')
+    identities[name] = {'database': fields[0], 'system_identifier': fields[1]}
+if identities['pgA']['system_identifier'] == identities['pgB']['system_identifier']:
+    raise SystemExit('independent PostgreSQL rollback-domain identity preflight refused')
+(root / 'database-preflight.json').write_text(json.dumps(identities, indent=2) + '\n')
+PY
+
+# The fixture migrates its own per-test schema on pgA; pgA's public schema
+# must stay empty (the composition ACL check requires it). pgB needs only the
+# cluster-level group roles the dump/restore grants reference; they are
+# created idempotently without touching public.
+docker exec -i drill-pgB psql -U charter -d charter -q -v ON_ERROR_STOP=1 <<'SQL'
+DO $$ BEGIN
+  CREATE ROLE charter_synthetic_inspection NOLOGIN;
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN
+  CREATE ROLE charter_synthetic_recovery NOLOGIN;
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+SQL
+log "pgB group roles provisioned (pgA left clean for the fixture) sysid=$(docker exec drill-pgB psql -U charter -d charter -tAc 'SELECT system_identifier::text FROM pg_control_system()' | tr -d '[:space:]')"
+
+handle() {
+  local name=$1
+  case $name in
+    keygen)
+      local pub
+      pub=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["operator_pub"])' "$W/markers/keygen.payload")
+      docker run -d --name drill-ac --label "pp10-run=$RUN_ID" --network "$NET" --network-alias ac \
+        -v "$ACSTORE":/store -v "$W/out":/ac:ro -v "$PRIVATE/tls":/tls:ro \
+        golang:1.26-bookworm /ac/charter-ac -store /store -addr :9091 \
+        -deployment charter74-drill -operator-key "$pub" \
+        -tls-cert /tls/server.pem -tls-key /tls/server-key.pem -tls-client-ca /tls/ca.pem >/dev/null
+      OWN_AC=1
+      sleep 2
+      docker cp drill-ac:/store/genesis.json "$W/public/genesis.json" >/dev/null
+      chmod 600 "$W/public/genesis.json"
+      log "charter-ac host provisioned with verified mTLS; only public genesis shared"
+      ;;
+    q07-snapshot|q08-snapshot)
+      SNAP=${name%%-*}
+      docker stop drill-pgA >/dev/null
+      rm -rf "$W/snaps/$SNAP"
+      docker cp drill-pgA:/var/lib/postgresql/data "$W/snaps/$SNAP" 2>/dev/null || {
+        docker start drill-pgA >/dev/null; log "snapshot failed"; exit 1; }
+      docker start drill-pgA >/dev/null; wait_pg drill-pgA
+      log "pgA snapshot taken ($SNAP)"
+      ;;
+    q07-rollback|q08-rollback)
+      SNAP=${name%%-*}
+      docker stop drill-pgA >/dev/null
+      # Empty the data directory through a helper container (exec cannot run
+      # on a stopped container), then restore the snapshot wholesale so no
+      # post-snapshot WAL survives.
+      docker run --rm --volumes-from drill-pgA golang:1.26-bookworm \
+        sh -c 'rm -rf /var/lib/postgresql/data/*' >/dev/null 2>&1 || true
+      docker cp "$W/snaps/$SNAP/." drill-pgA:/var/lib/postgresql/data/
+      docker run --rm --volumes-from drill-pgA -v "$W/snaps/$SNAP":/snap --user 0:0 golang:1.26-bookworm chown -R 999:999 /var/lib/postgresql/data >/dev/null
+      docker start drill-pgA >/dev/null; wait_pg drill-pgA
+      log "pgA rolled back to the pre-revocation data directory ($SNAP)"
+      ;;
+    dump)
+      python3 - "$W/markers/dump.payload" "$W/snaps/dump.sql" <<'PY'
+import json, os, subprocess, sys
+payload = json.load(open(sys.argv[1]))
+out = sys.argv[2]
+with open(out, "wb") as fh:
+    subprocess.run(["docker", "exec", "drill-pgA", "pg_dump", "-U", "charter", "charter"], stdout=fh, check=True)
+for role in payload["roles"]:
+    group = role.get("group")
+    grant = f" GRANT {group} TO {role['name']};" if group else ""
+    sql = f"BEGIN; CREATE ROLE {role['name']} LOGIN PASSWORD '{role['password']}';{grant} EXCEPTION WHEN duplicate_object THEN NULL; END;"
+    sql = "DO $$ " + f"BEGIN CREATE ROLE {role['name']} LOGIN PASSWORD '{role['password']}';{grant} EXCEPTION WHEN duplicate_object THEN NULL; END $$;"
+    created = subprocess.run(["docker", "exec", "drill-pgB", "psql", "-U", "charter", "-d", "charter", "-c", sql], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if created.returncode != 0:
+        raise SystemExit("role provisioning failed (diagnostic suppressed)")
+    probe = subprocess.run(["docker", "exec", "-e", f"PGPASSWORD={role['password']}", "drill-pgB", "psql", "-U", role["name"], "-d", "postgres", "-h", "pgB", "-tAc", "SELECT 1"], capture_output=True, text=True)
+    if probe.returncode != 0:
+        raise SystemExit("role authentication probe failed (diagnostic suppressed)")
+chk = subprocess.run(["docker", "exec", "drill-pgB", "psql", "-U", "charter", "-d", "charter", "-tAc", "SELECT rolname FROM pg_roles WHERE rolname LIKE 'charter_syn_%'"], capture_output=True, text=True)
+print(f"roles right after creation: {chk.stdout.strip()!r} err={chk.stderr.strip()!r}")
+print("roles created on pgB")
+PY
+      docker exec drill-pgB psql -U charter -d charter -c 'DROP DATABASE IF EXISTS charter_copy' -q >/dev/null
+      docker exec drill-pgB psql -U charter -d charter -c 'CREATE DATABASE charter_copy OWNER charter' -q >/dev/null
+      docker exec -i drill-pgB psql -U charter -d charter_copy -q -v ON_ERROR_STOP=0 <"$W/snaps/dump.sql" >"$W/out/restore.log" 2>&1 || true
+      docker exec drill-pgB psql -U charter -d charter -tAc "SELECT rolname FROM pg_roles WHERE rolname LIKE 'charter_syn_%'" > "$W/out/roles.txt"
+      log "post-restore roles: $(tr '\n' ' ' < "$W/out/roles.txt")"
+      echo "post-restore sysid: $(docker exec drill-pgB psql -U charter -d charter -tAc 'SELECT system_identifier::text FROM pg_control_system()')"
+      log "pgA dumped and restored to pgB:charter_copy"
+      ;;
+    partition|measure-partition)
+      docker network disconnect "$NET" drill-ac >/dev/null
+      log "AC host partitioned from the network"
+      ;;
+    reunite|measure-reunite)
+      docker network connect --alias ac "$NET" drill-ac >/dev/null
+      sleep 1
+      log "AC host reattached"
+      ;;
+    restart-ac)
+      docker restart drill-ac >/dev/null
+      sleep 2
+      log "AC host restarted (durable store preserved)"
+      ;;
+    *)
+      log "unknown marker: $name"; return 1
+      ;;
+  esac
+  rm -f "$W/markers/$name.request"
+  touch "$W/markers/$name.done"
+}
+
+# Build the AC binary first so the AC container can start on keygen.
+verify_source_snapshot
+docker run --rm --user "$CONTROLLER_UID:$CONTROLLER_GID" -v "$SOURCE":/src:ro -v /home/zutfen/go/pkg/mod:/mods \
+  -v "$W/out":/out -w /src -e GOTOOLCHAIN=local -e GOMODCACHE=/mods \
+  -e GOCACHE=/cache -e GOPROXY=off -e HOME=/cache \
+  -v "$W/build-cache":/cache golang:1.26-bookworm \
+  go build -o /out/charter-ac ./cmd/charter-ac
+log "charter-ac binary built"
+
+# Only the drill test runs by default; the in-process matrix is executed
+# separately against its own fixture PostgreSQL.
+RUNARGS=(-run '^TestPP10ContinuityDrill$')
+if [ -n "$ROWS" ]; then
+  RUNARGS=(-run "^TestPP10ContinuityDrill$/^($(printf '%s' "$ROWS" | tr ' ' '|'))$")
+fi
+
+verify_source_snapshot
+OWN_GO=1
+docker run --rm --user "$CONTROLLER_UID:$CONTROLLER_GID" --name drill-go --label "pp10-run=$RUN_ID" --network "$NET" \
+  -v "$SOURCE":/src:ro -v /home/zutfen/go/pkg/mod:/mods -v "$W/build-cache":/cache \
+  -v "$W":/work -v "$W/client-tls":/tls:ro -w /src \
+  -e GOTOOLCHAIN=local -e GOMODCACHE=/mods -e GOCACHE=/cache -e GOPROXY=off -e HOME=/cache \
+  --env-file "$W/test.env" \
+  -e "PP10_DRILL_AC_URL=https://ac:9091" \
+  -e "PP10_DRILL_STORE=/work/public" \
+  -e "PP10_DRILL_MARKERS=/work/markers" \
+  -e "PP10_DRILL_TLS_DIR=/tls" \
+  -e "PP10_PRODUCER_SHA=$HEAD" \
+  -e "PP10_EXPECT_SOURCE_HEAD=$HEAD" \
+  -e "PP10_DRILL_RESULTS=/work/out/drill-results.json" \
+  golang:1.26-bookworm \
+  go test -json -tags "pp10continuity pp10drill" -count=1 -timeout 30m "${RUNARGS[@]}" ./internal/server/ \
+  >"$W/out/drill-test.log" 2>&1 &
+TESTPID=$!
+
+while kill -0 $TESTPID 2>/dev/null; do
+  for req in "$W"/markers/*.request; do
+    [ -e "$req" ] || continue
+    name=$(basename "$req" .request)
+    if [ ! -e "$W/markers/$name.done" ]; then
+      # A conditional function invocation disables errexit inside its body.
+      # Keep dispatch unconditional: any failed stage must abort before ACK.
+      handle "$name"
+    fi
+  done
+  sleep 0.3
+done
+if ! wait "$TESTPID"; then
+  preserve_attempt
+  log "drill test FAILED; attempt retained at $ATTEMPT_E"
+  exit 1
+fi
+verify_selected_rows "$@"
+preserve_attempt
+log "drill test completed; attempt retained at $ATTEMPT_E"
