@@ -52,7 +52,7 @@ func drillWriteDecisionReceipt(t *testing.T, r *drillRig, row string, fields map
 // row. This checks the governing digest at every protected release, without
 // changing the position/acknowledgment tuple.
 func drillRowD05GoverningDrift(t *testing.T, r *drillRig) string {
-	fx := newPP10DrillFixture(t, r, r.lineage)
+	fx := pp10SupplementFixture(t, r)
 	request := fx.http.propose(t)
 	grant := fx.http.grant(t, request)
 	path := membershipReadPath(fx.http.e.p1, grant.ID)
@@ -109,7 +109,7 @@ func drillRowD05GoverningDrift(t *testing.T, r *drillRig) string {
 // D-15 requires positive proof; a clear PostgreSQL snapshot or elapsed
 // timeout alone is not enough. Verify missing proof holds the tenant closed.
 func drillRowD15DrainHoldClosed(t *testing.T, r *drillRig) string {
-	fx := newPP10DrillFixture(t, r, r.lineage)
+	fx := pp10SupplementFixture(t, r)
 	request := fx.http.propose(t)
 	grant := fx.http.grant(t, request)
 	svc, err := recovery.NewService(fx.operator, fx.guarded)
