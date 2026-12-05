@@ -370,6 +370,14 @@ func dbBindingOf(ctx context.Context, tx pgx.Tx) (string, error) {
 // then classify each remaining unresolved intent against the live rows.
 // Only provably narrowing sub-kinds re-drive; approvals and re-enable never
 // auto-apply; ambiguous states stay closed for operator recovery.
+// ResolveOutstanding drives the §7.1.1 auto-resolution pass directly. The
+// ordinary read path invokes it after its gate evaluation; the exported
+// name is the deterministic test seam that stages a resolver without the
+// HTTP surface.
+func (s *SyntheticInspection) ResolveOutstanding(ctx context.Context, tenant string) {
+	s.resolveOutstanding(ctx, tenant)
+}
+
 func (s *SyntheticInspection) resolveOutstanding(ctx context.Context, tenant string) {
 	head, err := s.gate.client.Head(ctx, tenant)
 	// fencedLineage reports that this image's lineage is not the active

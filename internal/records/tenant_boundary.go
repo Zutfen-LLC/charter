@@ -64,7 +64,7 @@ func AcquireTenantBoundary(ctx context.Context, db *pgxpool.Pool, tenant string)
 			}
 			if !prepared {
 				if attempt >= attempts-1 {
-					return nil, fmt.Errorf("tenant boundary is held by a live transaction: %w", lockErr)
+					return nil, fmt.Errorf("tenant boundary is held by a live transaction or queued behind unresolved prepared state: %w", lockErr)
 				}
 				continue
 			}
@@ -104,5 +104,28 @@ func rowLockHolderPrepared(ctx context.Context, db *pgxpool.Pool, tenant string)
 	if err := db.QueryRow(ctx, `SELECT count(*) FROM pg_prepared_xacts WHERE transaction::text=$1`, xmax).Scan(&prepared); err != nil {
 		return false, err
 	}
-	return prepared == 1, nil
+	if prepared != 1 {
+		return false, nil
+	}
+	// Prepared state is necessary but not sufficient: a LIVE transaction
+	// queued behind the in-doubt holder (an ungranted ShareLock waiter on
+	// that transaction id — pg_locks is visible to every role and prepared
+	// transactions never wait) would be granted the row as soon as the
+	// holder resolves, and could enter its recheck-to-Phase-1 window while
+	// the fence append is still in flight. Refuse: treat queued live work
+	// exactly like a live holder (bounded retries, then fail closed until
+	// the in-doubt state or the queued work clears). A transaction that
+	// only arrives AFTER this classification cannot reach its in-tx
+	// recheck before the append lands: it must first acquire the row (the
+	// holder's resolution), then its gate, outer Head, chain and recheck
+	// each cost an authority round trip, while the fence append is a
+	// single round trip already in flight.
+	// Row-lock queues in PostgreSQL have two waiter representations: the
+	// first waiter blocks on the holder's transaction id, every later
+	// waiter blocks on the tuple lock of the tenants row. Count both.
+	var waiters int
+	if err := db.QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE pid IS NOT NULL AND granted=false AND ((locktype='transactionid' AND transactionid::text=$1) OR (locktype='tuple' AND relation='tenants'::regclass))`, xmax).Scan(&waiters); err != nil {
+		return false, err
+	}
+	return waiters == 0, nil
 }
