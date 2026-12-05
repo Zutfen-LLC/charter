@@ -47,6 +47,10 @@ func lineageDrillCopy(t *testing.T, r *drillRig, base *pp10ContinuityFixture, ke
 		t.Fatal(err)
 	}
 	ownerConfig.ConnConfig.RuntimeParams["search_path"] = f.records.Config().ConnConfig.RuntimeParams["search_path"]
+	// Harness housekeeping pool for the copy image's evidence queries: it
+	// carries the charter_test_ prefix like every other fixture pool so
+	// the drain census never counts it.
+	ownerConfig.ConnConfig.RuntimeParams["application_name"] = "charter_test_copy_owner"
 	owner, err := pgxpool.NewWithConfig(clone.ctx, ownerConfig)
 	if err != nil {
 		t.Fatal(err)

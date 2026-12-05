@@ -176,7 +176,7 @@ func (s *Service) Drain(ctx context.Context, tenant, recoveryID string, opts Dra
 	}
 	var prepared, idle int
 	var sysid string
-	if err = s.PG.QueryRow(ctx, `SELECT count(*) FROM pg_prepared_xacts`).Scan(&prepared); err != nil {
+	if err = s.PG.QueryRow(ctx, `SELECT count(*) FROM pg_prepared_xacts WHERE database=current_database()`).Scan(&prepared); err != nil {
 		return deny(err)
 	}
 	// The census counts sessions holding an OPEN TRANSACTION through
@@ -190,7 +190,9 @@ func (s *Service) Drain(ctx context.Context, tenant, recoveryID string, opts Dra
 	// lifetime of a transaction (read-only sessions included), so this
 	// counts every idle-in-transaction backend plus any backend actively
 	// inside a transaction — both are outstanding transaction state and
-	// both must refuse the drain.
+	// both must refuse the drain. The census is scoped to THIS database:
+	// the drain's evidence binds the drained image, not the rest of the
+	// cluster.
 	// The idle census is strict in production: no session is excluded by
 	// a client-settable application_name. Harness fixtures opt into the
 	// charter_test_ exclusion explicitly via DrainIdleExcludePrefix
@@ -199,7 +201,7 @@ func (s *Service) Drain(ctx context.Context, tenant, recoveryID string, opts Dra
 	if DrainIdleExcludePrefix != "" {
 		excl = "'" + DrainIdleExcludePrefix + "%'"
 	}
-	if err = s.PG.QueryRow(ctx, `SELECT count(*) FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid=l.pid WHERE l.locktype='virtualxid' AND l.mode='ExclusiveLock' AND l.pid<>pg_backend_pid() AND coalesce(a.application_name,'') NOT LIKE `+excl).Scan(&idle); err != nil {
+	if err = s.PG.QueryRow(ctx, `SELECT count(*) FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid=l.pid WHERE l.locktype='virtualxid' AND l.mode='ExclusiveLock' AND l.pid<>pg_backend_pid() AND a.datname=current_database() AND coalesce(a.application_name,'') NOT LIKE `+excl).Scan(&idle); err != nil {
 		return deny(err)
 	}
 	if err = s.PG.QueryRow(ctx, `SELECT system_identifier::text FROM pg_control_system()`).Scan(&sysid); err != nil {
@@ -285,17 +287,17 @@ func (s *Service) CaptureAndFence(ctx context.Context, tenant, recoveryID string
 		return nil, errors.New("recovery fence refused: database identity differs from verified drain")
 	}
 	var livePrepared, liveIdle int
-	if err = tx.QueryRow(ctx, `SELECT count(*) FROM pg_prepared_xacts`).Scan(&livePrepared); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT count(*) FROM pg_prepared_xacts WHERE database=current_database()`).Scan(&livePrepared); err != nil {
 		return nil, err
 	}
 	// Same privilege-safe open-transaction census as Drain: pg_locks is
 	// visible to every role while pg_stat_activity.state is masked for
-	// other roles' sessions.
+	// other roles' sessions; the census binds this database only.
 	excl := "'-'"
 	if DrainIdleExcludePrefix != "" {
 		excl = "'" + DrainIdleExcludePrefix + "%'"
 	}
-	if err = tx.QueryRow(ctx, `SELECT count(*) FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid=l.pid WHERE l.locktype='virtualxid' AND l.mode='ExclusiveLock' AND l.pid<>pg_backend_pid() AND coalesce(a.application_name,'') NOT LIKE `+excl).Scan(&liveIdle); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT count(*) FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid=l.pid WHERE l.locktype='virtualxid' AND l.mode='ExclusiveLock' AND l.pid<>pg_backend_pid() AND a.datname=current_database() AND coalesce(a.application_name,'') NOT LIKE `+excl).Scan(&liveIdle); err != nil {
 		return nil, err
 	}
 	if livePrepared != 0 || liveIdle != 0 {

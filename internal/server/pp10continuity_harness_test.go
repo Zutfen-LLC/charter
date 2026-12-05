@@ -55,6 +55,10 @@ func guardedWriterPool(t *testing.T, f *membershipHTTP) *pgxpool.Pool {
 		t.Fatal(err)
 	}
 	cfg.ConnConfig.RuntimeParams["search_path"] = schema
+	// The guarded writer is harness housekeeping: its sessions carry the
+	// charter_test_ prefix so the drain census (whose test-only exclusion
+	// covers harness pools) never counts the drainer's own connections.
+	cfg.ConnConfig.RuntimeParams["application_name"] = "charter_test_guarded"
 	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)

@@ -372,8 +372,19 @@ func dbBindingOf(ctx context.Context, tx pgx.Tx) (string, error) {
 // auto-apply; ambiguous states stay closed for operator recovery.
 func (s *SyntheticInspection) resolveOutstanding(ctx context.Context, tenant string) {
 	head, err := s.gate.client.Head(ctx, tenant)
-	if err != nil && !headSnapshotForResolution(err) {
-		return
+	// fencedLineage reports that this image's lineage is not the active
+	// binding (fenced, superseded or unauthenticated under an active
+	// control owner, or a CAS refusal): classification still runs so the
+	// exact ordinary cancel request is produced and refused by the AC's
+	// ownership checks, but a Phase 1 re-drive must never commit under
+	// another owner — the guarded recovery resolution owns the intent
+	// there (§7.1.1, C8).
+	fencedLineage := false
+	if err != nil {
+		if !headSnapshotForResolution(err) {
+			return
+		}
+		fencedLineage = true
 	}
 	// Forward Phase 2 for pending rows (crash between Phase 1 and 2).
 	rows, err := s.service.Store.DB.Query(ctx, `SELECT position, kind, coalesce(sub_kind,''), grant_table, coalesce(grant_id::text,''), coalesce(actor_id::text,''),
@@ -440,12 +451,12 @@ func (s *SyntheticInspection) resolveOutstanding(ctx context.Context, tenant str
 		if !found {
 			continue
 		}
-		s.resolveIntent(ctx, tenant, ip)
+		s.resolveIntent(ctx, tenant, ip, fencedLineage)
 		head, _ = s.gate.client.Head(ctx, tenant)
 	}
 }
 
-func (s *SyntheticInspection) resolveIntent(ctx context.Context, tenant string, ip authority.IntentPayload) {
+func (s *SyntheticInspection) resolveIntent(ctx context.Context, tenant string, ip authority.IntentPayload, fencedLineage bool) {
 	tr := ip.Transition
 	// Approvals and re-enable never auto-apply (widening, §7.1.1).
 	if tr.Kind == "approve" || (tr.Kind == "epoch_advance" && tr.SubKind == "re-enable") {
@@ -472,7 +483,15 @@ func (s *SyntheticInspection) resolveIntent(ctx context.Context, tenant string, 
 	case "stay_closed":
 		return
 	}
-	// Re-drive the narrowing transition through its own Phase 1–3.
+	// Re-drive the narrowing transition through its own Phase 1–3. Under a
+	// fenced lineage (active recovery admission or lineage fence) the AC
+	// would refuse the Phase 2 authority append AFTER Phase 1 had already
+	// committed here — an unauthorized ordinary transition — so the
+	// re-drive stays closed and the guarded recovery resolution owns the
+	// intent; only the classification and the cancel attempt above run.
+	if fencedLineage {
+		return
+	}
 	position := m.position + 1
 	if _, err := apply(tenant, tx); err != nil {
 		return
