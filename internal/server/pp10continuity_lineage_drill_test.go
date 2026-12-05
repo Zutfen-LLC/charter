@@ -21,6 +21,7 @@ import (
 	"github.com/Zutfen-LLC/charter/internal/handoff"
 	"github.com/Zutfen-LLC/charter/internal/records"
 	"github.com/Zutfen-LLC/charter/internal/recovery"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func lineageDrillCopy(t *testing.T, r *drillRig, base *pp10ContinuityFixture, key *authority.LineageKey) *pp10ContinuityFixture {
@@ -39,7 +40,19 @@ func lineageDrillCopy(t *testing.T, r *drillRig, base *pp10ContinuityFixture, ke
 	}
 	copyEnv := *f.e
 	copyStore := *f.e.st
-	copyStore.DB = clone.records
+	// Runtime services retain restricted credentials; evidence queries use
+	// this copy database's owner login, never the source database.
+	ownerConfig, err := pgxpool.ParseConfig(r.copyURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerConfig.ConnConfig.RuntimeParams["search_path"] = f.records.Config().ConnConfig.RuntimeParams["search_path"]
+	owner, err := pgxpool.NewWithConfig(clone.ctx, ownerConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(owner.Close)
+	copyStore.DB = owner
 	copyEnv.st = &copyStore
 	clone.e = &copyEnv
 	guarded := attachPool(t, r.copyURL, base.guarded)
@@ -58,6 +71,7 @@ func lineageDrillCopy(t *testing.T, r *drillRig, base *pp10ContinuityFixture, ke
 		genesis: r.genesis, vk: r.vk,
 	}
 	fx.counts = func() pp10AuditCounts { return pp10FixtureCounts(t, clone) }
+	t.Cleanup(func() { lineageDrillCloseCopy(fx) })
 	return fx
 }
 
@@ -68,6 +82,7 @@ func lineageDrillCloseCopy(fx *pp10ContinuityFixture) {
 	fx.http.records.Close()
 	fx.http.identity.Close()
 	fx.guarded.Close()
+	fx.http.e.st.DB.Close()
 }
 
 func lineageDrillSysID(t *testing.T, fx *pp10ContinuityFixture) string {
@@ -231,7 +246,7 @@ func lineageDrillAssertAllowBindings(t *testing.T, fx *pp10ContinuityFixture, su
 		var bound bool
 		query := fmt.Sprintf(`SELECT coalesce((to_jsonb(a)->>'authority_position')::bigint=$5 AND to_jsonb(a)->>'authority_digest'=$6,false)
 			FROM %s a WHERE tenant_id=$1 AND actor_id=$2 AND grant_id=$3 AND action=$4 AND outcome='allow' ORDER BY %s DESC LIMIT 1`, surface.AuditTable, surface.Order)
-		if err := fx.http.records.QueryRow(fx.http.ctx, query, fx.http.e.tenant, fx.http.e.users["alice"], surface.Grant, surface.Action, head.AuthorityHead, "\\x"+head.AuthorityHeadDigest.String()).Scan(&bound); err != nil {
+		if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, query, fx.http.e.tenant, fx.http.e.users["alice"], surface.Grant, surface.Action, head.AuthorityHead, "\\x"+head.AuthorityHeadDigest.String()).Scan(&bound); err != nil {
 			t.Fatal(err)
 		}
 		if !bound {
@@ -1127,6 +1142,9 @@ func drillRowQ29SharedControlCAS(t *testing.T, r *drillRig) string {
 				t.Fatalf("Q-29 delayed old lineage grant revived under fresh recovery %s/%d", freshID, freshGen)
 			}
 		}
+		// A subsequent iteration replaces charter_copy; no copy pool may
+		// remain connected across that database drop/restore boundary.
+		lineageDrillCloseCopy(target)
 	}
 	return "Q-29: ordinary absent-revoke resolution and recovery admission were both held pending at transport; the cancel won the authoritative CAS and its terminal record was included in immutable recovery capture; recovery-first rejected delayed ordinary cancel and resolved only through prepared recovery progress; mixed recovery-admission/lineage-fence CAS was forced in both winner orders; stale old completion/grant retries were refused after terminal clearance and fresh ownership"
 }
