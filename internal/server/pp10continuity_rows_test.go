@@ -35,6 +35,11 @@ type pp10ContinuityRow struct {
 	Note            string          `json:"note"`
 }
 
+// pp10ContinuityRecoveryReplayRowDriver is registered only in the native
+// pp10continuity+pp10drill lane. The unextended continuity tag retains its
+// historical Q-11/Q-12 coverage and explicit skips for the replay rows.
+var pp10ContinuityRecoveryReplayRowDriver func(*testing.T, *pp10ContinuityFixture, string, pp10AuditCounts) pp10ContinuityRow
+
 // TestPP10ContinuityQualification records every matrix row, including explicit
 // skips. Rows run against a fresh single-PostgreSQL + in-process AC fixture.
 func TestPP10ContinuityQualification(t *testing.T) {
@@ -270,10 +275,24 @@ func TestPP10ContinuityQualification(t *testing.T) {
 					t.Fatalf("Q-10 expectations failed: row=%+v", row)
 				}
 				row.Qualification, row.Note = "PASS", "constructor refused re-provisioned AC; original handler returned sanitized 503 with no allow"
-			case "Q-11":
-				row = pp10RecoveryHappyPath(t, fx, before)
-			case "Q-12":
-				row = pp10RecoveryUnauthorized(t, fx, before)
+			case "Q-11", "Q-12", "Q-25", "Q-26", "Q-32", "Q-33", "Q-34":
+				if pp10ContinuityRecoveryReplayRowDriver != nil {
+					row = pp10ContinuityRecoveryReplayRowDriver(t, fx, id, before)
+					break
+				}
+				switch id {
+				case "Q-11":
+					row = pp10RecoveryHappyPath(t, fx, before)
+				case "Q-12":
+					row = pp10RecoveryUnauthorized(t, fx, before)
+				default:
+					row.Scenario, row.Readiness = pp10MatrixScenario(id), "not_exercised"
+					row.Note = pp10MatrixSkipReason(id)
+					rows = append(rows, row)
+					b, _ := json.Marshal(row)
+					t.Logf("PP10_CONTINUITY_ROW %s", b)
+					t.Skip(row.Note)
+				}
 			case "Q-19":
 				// Governance refuses after the fence: an unauthorized actor
 				// attempts the revoke; the intent is cancelled explicitly.
