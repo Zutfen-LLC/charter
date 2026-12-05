@@ -334,7 +334,15 @@ func drillRowQ20LineageCopies(t *testing.T, r *drillRig) string {
 
 	// The granted copy remains the only serving side. Its own fenced revoke
 	// closes the target grant; the two non-granted sides continue to refuse.
-	allowSource, allowMirror := fx.counts().Allow, mirror.counts().Allow
+	// The source database is physically separate from the copy image, so its
+	// whole-table allow census is an exact closed-lineage signal. The mirror
+	// shares the restored image with the granted target copy (one image, two
+	// lineage keys): the target's own revoke transition legitimately writes
+	// the shared image's audit ledger, so only serving allows (the surface
+	// actor's use/read rows on the surface grants) attribute a release to
+	// the closed mirror lineage there.
+	allowSource := fx.counts().Allow
+	mirrorServingBefore := lineageDrillAllowSnapshot(t, mirror, currentSurfaces)
 	target.http.call(t, "erin", http.MethodPost, membershipRevokePath(fresh.ID), "", http.StatusNoContent)
 	beforeTarget := pp10SurfaceAllows(t, target, currentSurfaces[0])
 	body := target.http.call(t, "alice", http.MethodGet, currentSurfaces[0].Path, "", http.StatusNotFound)
@@ -343,8 +351,9 @@ func drillRowQ20LineageCopies(t *testing.T, r *drillRig) string {
 	}
 	lineageDrillSurfaces(t, fx, surfaces, http.StatusServiceUnavailable)
 	lineageDrillSurfaces(t, mirror, currentSurfaces, http.StatusServiceUnavailable)
-	if fx.counts().Allow != allowSource || mirror.counts().Allow != allowMirror {
-		t.Fatal("Q-20(d) a closed lineage committed an allow after the granted-lineage revoke")
+	lineageDrillAssertAllowDelta(t, mirror, currentSurfaces, mirrorServingBefore, 0)
+	if fx.counts().Allow != allowSource {
+		t.Fatal("Q-20(d) the closed source lineage committed an allow after the granted-lineage revoke")
 	}
 	chain, err := fx.operator.Chain(fx.http.ctx, fx.http.e.tenant, 0)
 	if err != nil {
@@ -509,10 +518,16 @@ func pp10InstallAppendPause(t *testing.T, fx *pp10ContinuityFixture, r *drillRig
 
 func pp10WaitTenantLock(t *testing.T, fx *pp10ContinuityFixture) {
 	t.Helper()
+	// The census must run on the fixture's privileged pool: pg_stat_activity
+	// masks state, wait_event_type and query to NULL for sessions owned by
+	// other roles (a backend without pg_read_all_stats cannot see them), so
+	// the guarded recovery writer login could never observe the serving
+	// pools' lock waits — the same masking the recovery drain census avoids
+	// by counting open transactions through pg_locks.
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		var waiting bool
-		err := fx.guarded.QueryRow(fx.http.ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '%FOR NO KEY UPDATE%')`).Scan(&waiting)
+		err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '%FOR NO KEY UPDATE%')`).Scan(&waiting)
 		if err == nil && waiting {
 			return
 		}

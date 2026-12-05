@@ -293,9 +293,23 @@ func (s *SyntheticInspection) appendAuthorityRecord(ctx context.Context, tenant 
 	return rec, nil
 }
 
+// headSnapshotForResolution reports whether a Head error deliberately
+// carries the head snapshot: the AC refuses a fenced or fenced-pending
+// lineage with its snapshot so the gate can classify (§5.4, §10), and the
+// resolver follows the same contract — an ordinary resolution attempt
+// under an active control owner still classifies against the snapshot and
+// produces its append, which the AC then refuses under the fence's CAS
+// ownership. Client.Head already returned that snapshot as its value, so
+// callers proceed with the head they hold. Errors without a snapshot
+// (transport, authentication, genesis mismatch) remain fatal.
+func headSnapshotForResolution(err error) bool {
+	var api *authority.APIError
+	return errors.As(err, &api) && api.Head != nil && (api.Code == "forbidden" || api.Code == "cas_stale")
+}
+
 func (s *SyntheticInspection) appendCancel(ctx context.Context, tenant, intentID, reason, actor string) error {
 	head, err := s.gate.client.Head(ctx, tenant)
-	if err != nil {
+	if err != nil && !headSnapshotForResolution(err) {
 		return err
 	}
 	payload := marshalPayload(authority.CancelPayload{IntentID: intentID, Reason: reason, ActorID: actor})
@@ -358,7 +372,7 @@ func dbBindingOf(ctx context.Context, tx pgx.Tx) (string, error) {
 // auto-apply; ambiguous states stay closed for operator recovery.
 func (s *SyntheticInspection) resolveOutstanding(ctx context.Context, tenant string) {
 	head, err := s.gate.client.Head(ctx, tenant)
-	if err != nil {
+	if err != nil && !headSnapshotForResolution(err) {
 		return
 	}
 	// Forward Phase 2 for pending rows (crash between Phase 1 and 2).

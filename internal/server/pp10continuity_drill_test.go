@@ -952,18 +952,32 @@ func drillRowTwoOrg(t *testing.T, r *drillRig) string {
 	if grantLimitA != 60 || grantLimitB != 30 {
 		t.Fatalf("TWO-ORG grant lifetimes leaked across policy: A=%d B=%d", grantLimitA, grantLimitB)
 	}
+	// B's own 30-second policy refuses the 31-second request. The refusal
+	// is attributable through org B's decision ledger (an exact deny row
+	// with the closed 'scope' reason class) while the HTTP response keeps
+	// the documented uniform not-found shape — indistinguishable from an
+	// unknown scope, so the refusal is not an existence oracle — and no
+	// request row is persisted.
+	scopeDenyQuery := `SELECT count(*) FROM synthetic_read_decisions WHERE tenant_id=$1 AND project_id=$2 AND matter_id=$3 AND projection='audit' AND action='request' AND outcome='deny' AND reason_class='scope'`
+	var scopeDeniesBefore int
+	if err := orgA.http.e.st.DB.QueryRow(orgA.http.ctx, scopeDenyQuery, orgA.http.e.otherTen, orgA.http.foreignProject, orgA.http.foreignMatter).Scan(&scopeDeniesBefore); err != nil {
+		t.Fatal(err)
+	}
 	var requestsBefore int
 	if err := orgA.http.e.st.DB.QueryRow(orgA.http.ctx, `SELECT count(*) FROM synthetic_read_requests WHERE tenant_id=$1`, orgA.http.e.otherTen).Scan(&requestsBefore); err != nil {
 		t.Fatal(err)
 	}
 	tooLong := orgA.http.send(orgA.http.ctx, "B:zed", http.MethodPost, protectedReadsBase+"requests", readProjectionIntent(orgA.http.foreignProject, orgA.http.foreignMatter, orgA.http.foreignSubject, "audit", 31))
-	var refused records.SyntheticReadRequest
-	if err := json.Unmarshal(tooLong.Body.Bytes(), &refused); err != nil || tooLong.Code != http.StatusCreated || refused.ID != "" {
-		t.Fatalf("TWO-ORG B policy did not refuse 31-second request: status=%d err=%v", tooLong.Code, err)
+	if tooLong.Code != http.StatusNotFound || strings.Contains(tooLong.Body.String(), "protected fixture body") || strings.Contains(tooLong.Body.String(), orgA.http.foreignMatter) || strings.Contains(tooLong.Body.String(), orgA.http.foreignProject) {
+		t.Fatalf("TWO-ORG B policy did not refuse the 31-second request with the uniform not-found shape: status=%d body=%s", tooLong.Code, tooLong.Body.String())
 	}
 	var requestsAfter int
 	if err := orgA.http.e.st.DB.QueryRow(orgA.http.ctx, `SELECT count(*) FROM synthetic_read_requests WHERE tenant_id=$1`, orgA.http.e.otherTen).Scan(&requestsAfter); err != nil || requestsAfter != requestsBefore {
 		t.Fatalf("TWO-ORG refused request persisted: before=%d after=%d err=%v", requestsBefore, requestsAfter, err)
+	}
+	var scopeDeniesAfter int
+	if err := orgA.http.e.st.DB.QueryRow(orgA.http.ctx, scopeDenyQuery, orgA.http.e.otherTen, orgA.http.foreignProject, orgA.http.foreignMatter).Scan(&scopeDeniesAfter); err != nil || scopeDeniesAfter != scopeDeniesBefore+1 {
+		t.Fatalf("TWO-ORG B policy refusal was not attributable in org B's decision ledger: before=%d after=%d err=%v", scopeDeniesBefore, scopeDeniesAfter, err)
 	}
 	if got := orgA.http.call(t, "dave", http.MethodPost, protectedReadsBase+"requests", readProjectionIntent(orgA.http.foreignProject, orgA.http.foreignMatter, orgA.http.foreignSubject, "audit", 30), http.StatusNotFound); strings.Contains(got, orgA.http.foreignMatter) {
 		t.Fatal("TWO-ORG A disclosed B's scope in refusal")
@@ -971,5 +985,5 @@ func drillRowTwoOrg(t *testing.T, r *drillRig) string {
 	if got := orgA.http.call(t, "B:zed", http.MethodPost, protectedReadsBase+"requests", readProjectionIntent(orgA.http.e.p1, orgA.http.matter, orgA.http.e.users["alice"], "lifecycle", 60), http.StatusNotFound); strings.Contains(got, orgA.http.matter) {
 		t.Fatal("TWO-ORG B disclosed A's scope in refusal")
 	}
-	return "two independently configured organizations on one AC: membership markers/lineages remain separate; 90s and 30s read policies yield exact 60s and 30s grants; B's 31s refusal writes no request; cross-organization scope probes disclose no fixture values; closing A leaves B serving exactly"
+	return "two independently configured organizations on one AC: membership markers/lineages remain separate; 90s and 30s read policies yield exact 60s and 30s grants; B's 31s refusal answers the uniform not-found with an attributable scope-deny row in B's ledger and no request row; cross-organization scope probes disclose no fixture values; closing A leaves B serving exactly"
 }
