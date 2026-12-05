@@ -525,7 +525,8 @@ func pp10WaitBlockedActivity(t *testing.T, fx *pp10ContinuityFixture, queryPatte
 }
 
 func pp10NewOperatorClient(r *drillRig, fx *pp10ContinuityFixture, transport http.RoundTripper) *authority.Client {
-	return authority.NewClient(r.acURL, fx.genesis.DeploymentID, fx.genesis.GenesisDigest, fx.vk, transport).WithOperator(r.op)
+	fx.operatorTransport.Use(transport)
+	return fx.operator
 }
 
 func drillRowQ24O1LineageCommit(t *testing.T, r *drillRig) string {
@@ -1259,10 +1260,17 @@ type pp10ChainPause struct {
 
 func (p *pp10ChainPause) RoundTrip(request *http.Request) (*http.Response, error) {
 	response, err := p.base.RoundTrip(request)
-	if err != nil || response == nil || request.URL.Path != "/chain" {
+	if err != nil || response == nil || request.URL.Path != "/chain" || response.StatusCode < 200 || response.StatusCode >= 300 {
 		return response, err
 	}
-	p.once.Do(func() { close(p.arrived) })
+	pause := false
+	p.once.Do(func() {
+		pause = true
+		close(p.arrived)
+	})
+	if !pause {
+		return response, nil
+	}
 	select {
 	case <-p.release:
 		return response, nil

@@ -11,11 +11,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/Zutfen-LLC/charter/internal/authority"
@@ -61,19 +63,43 @@ func guardedWriterPool(t *testing.T, f *membershipHTTP) *pgxpool.Pool {
 	return pool
 }
 
+// pp10TransportSwitch keeps one authenticated Client while tests change only
+// its transport behavior at deterministic barriers.
+type pp10TransportSwitch struct {
+	mu       sync.RWMutex
+	delegate http.RoundTripper
+}
+
+func (s *pp10TransportSwitch) Use(transport http.RoundTripper) {
+	s.mu.Lock()
+	s.delegate = transport
+	s.mu.Unlock()
+}
+
+func (s *pp10TransportSwitch) RoundTrip(request *http.Request) (*http.Response, error) {
+	s.mu.RLock()
+	delegate := s.delegate
+	s.mu.RUnlock()
+	if delegate == nil {
+		return nil, errors.New("pp10 transport delegate is nil")
+	}
+	return delegate.RoundTrip(request)
+}
+
 type pp10ContinuityFixture struct {
-	http     *membershipHTTP
-	serving  *authority.Client
-	operator *authority.Client
-	lineage  *authority.LineageKey
-	handoff  *handoff.Service
-	pool     interface{ Close() }
-	guarded  *pgxpool.Pool
-	listener net.Listener
-	acServer *http.Server
-	genesis  authority.Genesis
-	vk       ed25519.PublicKey
-	counts   func() pp10AuditCounts
+	http              *membershipHTTP
+	serving           *authority.Client
+	operator          *authority.Client
+	operatorTransport *pp10TransportSwitch
+	lineage           *authority.LineageKey
+	handoff           *handoff.Service
+	pool              interface{ Close() }
+	guarded           *pgxpool.Pool
+	listener          net.Listener
+	acServer          *http.Server
+	genesis           authority.Genesis
+	vk                ed25519.PublicKey
+	counts            func() pp10AuditCounts
 }
 
 type pp10AuditCounts struct {

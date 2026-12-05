@@ -193,7 +193,8 @@ func drillStartup(t *testing.T, gate *records.AuthorityGate, ctx context.Context
 func newPP10DrillFixture(t *testing.T, r *drillRig, lineage *authority.LineageKey) *pp10ContinuityFixture {
 	t.Helper()
 	f := newReadsHTTP(t)
-	operator := r.operatorClient()
+	operatorTransport := &pp10TransportSwitch{delegate: r.transport}
+	operator := authority.NewClient(r.acURL, r.genesis.DeploymentID, r.genesis.GenesisDigest, r.vk, operatorTransport).WithOperator(r.op)
 	serving := r.servingClient(lineage)
 	guarded := guardedWriterPool(t, f)
 	handoffService, err := handoff.NewService(operator, guarded)
@@ -210,7 +211,7 @@ func newPP10DrillFixture(t *testing.T, r *drillRig, lineage *authority.LineageKe
 		t.Fatalf("gated composition: %v", err)
 	}
 	f.h = gated
-	ff := &pp10ContinuityFixture{http: f, serving: serving, operator: operator, lineage: lineage, handoff: handoffService, pool: f.records, guarded: guarded, genesis: r.genesis, vk: r.vk}
+	ff := &pp10ContinuityFixture{http: f, serving: serving, operator: operator, operatorTransport: operatorTransport, lineage: lineage, handoff: handoffService, pool: f.records, guarded: guarded, genesis: r.genesis, vk: r.vk}
 	ff.counts = func() pp10AuditCounts { return pp10FixtureCounts(t, f) }
 	return ff
 }
