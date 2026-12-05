@@ -294,39 +294,108 @@ func TestPP10ContinuityQualification(t *testing.T) {
 					t.Skip(row.Note)
 				}
 			case "Q-19":
-				// Governance refuses after the fence: an unauthorized actor
-				// attempts the revoke; the intent is cancelled explicitly.
-				r := fx.http.propose(t)
-				g := fx.http.grant(t, r)
-				revoke := membershipBase + "grants/" + g.ID + "/revoke"
-				fx.http.call(t, "frank", http.MethodPost, revoke, "", 404)
-				live := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 200)
-				after := fx.counts()
-				chain, err := fx.serving.Chain(fx.http.ctx, fx.http.e.tenant, 0)
+				// Exercise both governance refusal routes through their public
+				// HTTP APIs.  Each refusal must retain the exact ordinary 404
+				// body while resolving its own intent with a durable cancel.
+				// Establish an authorized live control for every release surface;
+				// both governance refusals below must leave each surface usable.
+				surfaces := pp10AllSurfaces(t, fx)
+				request := fx.http.propose(t)
+				approvePath, approveBody := approveMembershipRequest(request)
+				beforeApprove := fx.counts()
+				headBeforeApprove, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
 				if err != nil {
-					t.Fatalf("chain: %v", err)
+					t.Fatalf("head before refused approve: %v", err)
 				}
-				var hasCancel bool
-				head, _ := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
-				for i := range chain {
-					if chain[i].Kind == authority.KindCancel {
+				approveRefusal := fx.http.call(t, "carol", http.MethodPost, approvePath, approveBody, 404)
+				afterApprove := fx.counts()
+				headAfterApprove, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+				if err != nil {
+					t.Fatalf("head after refused approve: %v", err)
+				}
+				if approveRefusal != "{\"error\":\"not found\"}\n" ||
+					afterApprove.Membership-beforeApprove.Membership != 1 ||
+					afterApprove.Allow-beforeApprove.Allow != 0 ||
+					headAfterApprove.AuthorityHead != headBeforeApprove.AuthorityHead ||
+					headAfterApprove.SlotHead-headBeforeApprove.SlotHead != 2 ||
+					len(headAfterApprove.UnresolvedIntents) != 0 {
+					t.Fatalf("Q-19 refused approve contract: body=%q audit=%+v head-before=%+v head-after=%+v", approveRefusal, pp10AuditDelta(afterApprove, beforeApprove), headBeforeApprove, headAfterApprove)
+				}
+				var approveDenials int
+				if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT count(*) FROM synthetic_membership_audit WHERE tenant_id=$1 AND actor_id=$2 AND action='approve' AND outcome='deny' AND reason='independence'`, fx.http.e.tenant, fx.http.e.users["carol"]).Scan(&approveDenials); err != nil || approveDenials != 1 {
+					t.Fatalf("Q-19 approval refusal audit mismatch: count=%d err=%v", approveDenials, err)
+				}
+				var absentGrant, absentPending int
+				if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT count(*) FROM synthetic_membership_grants WHERE tenant_id=$1 AND request_id=$2`, fx.http.e.tenant, request.ID).Scan(&absentGrant); err != nil || absentGrant != 0 {
+					t.Fatalf("Q-19 refused approval created a grant: count=%d err=%v", absentGrant, err)
+				}
+				if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT count(*) FROM synthetic_authority_pending WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&absentPending); err != nil || absentPending != 0 {
+					t.Fatalf("Q-19 refused approval retained pending state: count=%d err=%v", absentPending, err)
+				}
+				for _, surface := range surfaces {
+					pp10SurfaceRead(t, fx, surface, http.StatusOK)
+				}
+				grant := decodeMembership[records.SyntheticMembershipGrant](t, fx.http.call(t, "erin", http.MethodPost, approvePath, approveBody, 201))
+				beforeRevoke := fx.counts()
+				headBeforeRevoke, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+				if err != nil {
+					t.Fatalf("head before refused revoke: %v", err)
+				}
+				revokeRefusal := fx.http.call(t, "bob", http.MethodPost, membershipRevokePath(grant.ID), "", 404)
+				afterRevoke := fx.counts()
+				headAfterRevoke, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+				if err != nil {
+					t.Fatalf("head after refused revoke: %v", err)
+				}
+				if revokeRefusal != approveRefusal ||
+					afterRevoke.Membership-beforeRevoke.Membership != 1 ||
+					afterRevoke.Allow-beforeRevoke.Allow != 0 ||
+					headAfterRevoke.AuthorityHead != headBeforeRevoke.AuthorityHead ||
+					headAfterRevoke.SlotHead-headBeforeRevoke.SlotHead != 2 ||
+					len(headAfterRevoke.UnresolvedIntents) != 0 {
+					t.Fatalf("Q-19 refused revoke contract: body=%q audit=%+v head-before=%+v head-after=%+v", revokeRefusal, pp10AuditDelta(afterRevoke, beforeRevoke), headBeforeRevoke, headAfterRevoke)
+				}
+				var revokeDenials int
+				if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT count(*) FROM synthetic_membership_audit WHERE tenant_id=$1 AND actor_id=$2 AND action='revoke' AND outcome='deny' AND reason='authority'`, fx.http.e.tenant, fx.http.e.users["bob"]).Scan(&revokeDenials); err != nil || revokeDenials != 1 {
+					t.Fatalf("Q-19 revocation refusal audit mismatch: count=%d err=%v", revokeDenials, err)
+				}
+				chain, err := fx.serving.Chain(fx.http.ctx, fx.http.e.tenant, headBeforeApprove.SlotHead)
+				if err != nil {
+					t.Fatalf("Q-19 chain readback: %v", err)
+				}
+				var intentCount, cancelCount, authorityCount int
+				for _, rec := range chain {
+					switch rec.Kind {
+					case authority.KindIntent:
+						intentCount++
+					case authority.KindCancel:
 						var cp authority.CancelPayload
-						if json.Unmarshal(chain[i].Payload, &cp) == nil && cp.Reason == "governance_refused" {
-							hasCancel = true
+						if err := json.Unmarshal(rec.Payload, &cp); err != nil || cp.Reason != "governance_refused" {
+							t.Fatalf("Q-19 cancel disposition mismatch: %s", rec.Payload)
 						}
+						cancelCount++
+					default:
+						authorityCount++
 					}
 				}
-				var pending int
+				var pending, refusedApprovalGrant int
 				if err := fx.http.records.QueryRow(fx.http.ctx, `SELECT count(*) FROM synthetic_authority_pending WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&pending); err != nil {
 					t.Fatal(err)
 				}
-				row.Scenario, row.Path, row.Readiness, row.HTTPStatus = "governance refuses after the fence is written", "M/I/L/A", "ready (cancel resolves)", 404
-				row.ProtectedOutput = strings.Contains(live, "protected fixture body")
-				row.AuditDelta = pp10AuditDelta(after, before)
-				if !hasCancel || pending != 0 || head.AuthorityHead != 2 || !row.ProtectedOutput {
-					t.Fatalf("Q-19 expectations failed: cancel=%v pending=%d head=%d", hasCancel, pending, head.AuthorityHead)
+				if err := fx.http.records.QueryRow(fx.http.ctx, `SELECT count(*) FROM synthetic_membership_grants WHERE tenant_id=$1 AND request_id=$2`, fx.http.e.tenant, request.ID).Scan(&refusedApprovalGrant); err != nil {
+					t.Fatal(err)
 				}
-				row.Qualification, row.Note = "PASS", "audited refusal body unchanged; intent + cancel(governance_refused) pair on the chain; no authority record, no pending row; gate open"
+				live := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, grant.ID), "", 200)
+				row.Scenario, row.Path, row.Readiness, row.HTTPStatus = "governance refuses approve and revoke after each fence is written", "M/I/L/A", "ready after each cancel", 404
+				row.ProtectedOutput = strings.Contains(live, "protected fixture body")
+				row.AuditDelta = pp10AuditDelta(afterRevoke, before)
+				if intentCount != 3 || cancelCount != 2 || authorityCount != 1 || pending != 0 || refusedApprovalGrant != 1 || !row.ProtectedOutput {
+					t.Fatalf("Q-19 expectations failed: intents=%d cancels=%d authority-controls=%d pending=%d refused-approval-grants=%d", intentCount, cancelCount, authorityCount, pending, refusedApprovalGrant)
+				}
+				for _, surface := range surfaces {
+					pp10SurfaceRead(t, fx, surface, http.StatusOK)
+				}
+				row.Qualification, row.Note = "PASS", "actual approve/revoke APIs returned byte-identical sanitized 404s; each produced one membership refusal audit and exact intent+cancel(governance_refused), no authority advance or pending row; approved control remains live and M/I/L/A release controls remain exact"
 			case "Q-06":
 				// Supported restore: a pre-revocation image is restored
 				// into the serving database (table-rewrite restore — the
@@ -1099,8 +1168,18 @@ func pp10DirectStoreShortcutControl(t *testing.T, fx *pp10ContinuityFixture, bef
 func pp10RecoveryInterruptions(t *testing.T, fx *pp10ContinuityFixture, before pp10AuditCounts) pp10ContinuityRow {
 	t.Helper()
 	row := pp10ContinuityRow{ID: "Q-21", Path: "M/I/L/A"}
-	r := fx.http.propose(t)
-	g := fx.http.grant(t, r)
+	surfaces := pp10AllSurfaces(t, fx)
+	assertClosed := func(boundary string) {
+		t.Helper()
+		for _, surface := range surfaces {
+			unknownBefore := pp10RefusalUnknowns(t, fx)
+			allowBefore := pp10SurfaceAllows(t, fx, surface)
+			pp10SurfaceRead(t, fx, surface, http.StatusServiceUnavailable)
+			if pp10RefusalUnknowns(t, fx) != unknownBefore+1 || pp10SurfaceAllows(t, fx, surface) != allowBefore {
+				t.Fatalf("Q-21 %s %s boundary must add one unknown and zero allow", surface.ID, boundary)
+			}
+		}
+	}
 	releaseBefore := fx.counts()
 	// (a) Interrupted at admission: closed.
 	svc, err := recovery.NewService(fx.operator, fx.guarded)
@@ -1111,25 +1190,25 @@ func pp10RecoveryInterruptions(t *testing.T, fx *pp10ContinuityFixture, before p
 	if err != nil {
 		t.Fatalf("admission: %v", err)
 	}
-	fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
+	assertClosed("admission")
 	// (a') Interrupted after drain and capture: still closed.
 	if _, err := svc.Drain(fx.http.ctx, fx.http.e.tenant, rid, recovery.DrainOptions{
 		OldLineageDigest: fx.lineage.Digest(), EngineTerminated: true, TerminationVerified: true,
-		Evidence: json.RawMessage(`{"declared_by":"controller","engine":"terminated","old_pool":"stopped"}`),
+		Evidence: json.RawMessage(`{"fixture_assumption":"protocol-only; no engine termination or physical drain claimed"}`),
 	}); err != nil {
 		t.Fatalf("drain: %v", err)
 	}
-	fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
+	assertClosed("drain")
 	cap, err := svc.CaptureAndFence(fx.http.ctx, fx.http.e.tenant, rid, gen)
 	if err != nil {
 		t.Fatalf("capture: %v", err)
 	}
-	fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
+	assertClosed("capture")
 	// (b) Attestation appended, S6 not committed: closed.
 	if err := svc.Attest(fx.http.ctx, fx.http.e.tenant, rid, gen); err != nil {
 		t.Fatalf("attest: %v", err)
 	}
-	fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
+	assertClosed("attestation")
 	// (c) S6 receipt committed but the AC recovery_complete append lost:
 	// closed. The same-owner retry resumes exactly and completes.
 	t.Cleanup(func() { recovery.CompleteFault = nil })
@@ -1138,10 +1217,13 @@ func pp10RecoveryInterruptions(t *testing.T, fx *pp10ContinuityFixture, before p
 		t.Fatal("Q-21(c): completion succeeded despite the injected append loss")
 	}
 	recovery.CompleteFault = nil
-	fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
+	assertClosed("S6-without-complete")
 	// (d) The retry completes from the durable receipt: the gate re-opens.
 	if err := svc.Complete(fx.http.ctx, fx.http.e.tenant, rid, gen); err != nil {
 		t.Fatalf("Q-21(d) completion retry: %v", err)
+	}
+	for _, surface := range surfaces {
+		pp10SurfaceRead(t, fx, surface, http.StatusOK)
 	}
 	// The recovered tenant serves an unrelated fresh grant (the recovered
 	// grant itself was not invalidated in this run).
@@ -1156,6 +1238,6 @@ func pp10RecoveryInterruptions(t *testing.T, fx *pp10ContinuityFixture, before p
 	row.Scenario, row.Readiness, row.HTTPStatus = "recovery interrupted at admission, drain/capture, attestation and S6-without-complete", "(a)-(c) closed; (d) opens after durable completion", 503
 	row.ProtectedOutput = false
 	row.AuditDelta = pp10AuditDelta(after, releaseBefore)
-	row.Qualification, row.Note = "PASS", "sanitized 503 through admission, drain, capture and attestation; the S6 receipt commits with the AC append lost and the same-owner retry resumes from the durable receipt exactly; only the durable completion re-opens the gate"
+	row.Qualification, row.Note = "PASS", "protocol-only drain fixture, not engine termination: M/I/L/A each returned sanitized 503 with +1 unknown and zero allow at admission, drain, capture, attestation and S6-without-complete; same-owner retry re-opens all retained projections with exactly +1 allow each; physical D15 evidence is separate"
 	return row
 }
