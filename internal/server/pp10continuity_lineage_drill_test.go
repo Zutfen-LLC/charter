@@ -761,11 +761,17 @@ func pp10ResolveByRecovery(t *testing.T, fx *pp10ContinuityFixture, svc *recover
 	_ = generation
 }
 
-func pp10CompleteEmptyRecovery(t *testing.T, fx *pp10ContinuityFixture, svc *recovery.Service, id string, generation uint64) *recovery.Capture {
+func pp10CompleteEmptyRecovery(t *testing.T, fx *pp10ContinuityFixture, svc *recovery.Service, id string, generation uint64, proofOut ...*pp10BarrierReceipt) *recovery.Capture {
 	t.Helper()
+	if len(proofOut) > 1 || (len(proofOut) == 1 && proofOut[0] == nil) {
+		t.Fatal("recovery barrier observation output must be a single non-nil receiver")
+	}
 	proof := pp10PositiveBarrier(t, fx, id, generation)
 	if proof.ControlID != id || proof.Generation != generation || proof.Lineage != fx.lineage.Digest() || proof.PreparedRemaining != 0 || proof.RemainingBackends != 0 {
 		t.Fatal("recovery drain proof does not bind exact positive barrier")
+	}
+	if len(proofOut) == 1 {
+		*proofOut[0] = proof
 	}
 	if _, err := svc.Drain(fx.http.ctx, fx.http.e.tenant, id, recovery.DrainOptions{OldLineageDigest: fx.lineage.Digest(), AdmissionBarrierVerified: true, Evidence: mustPP10JSON(t, proof)}); err != nil {
 		t.Fatalf("recovery positive drain: %v", err)
@@ -1251,6 +1257,7 @@ func (p *pp10ChainPause) RoundTrip(request *http.Request) (*http.Response, error
 func drillRowQ30CompletionFrontier(t *testing.T, r *drillRig) string {
 	fx := newPP10DrillFixture(t, r, r.lineage)
 	surfaces := pp10AllSurfaces(t, fx)
+	target, disabledEpoch := pp10Q30PrepareDisabledUser(t, fx)
 	svc, err := recovery.NewService(fx.operator, fx.guarded)
 	if err != nil {
 		t.Fatal(err)
@@ -1259,7 +1266,8 @@ func drillRowQ30CompletionFrontier(t *testing.T, r *drillRig) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pp10CompleteEmptyRecovery(t, fx, svc, rid, generation)
+	var barrier pp10BarrierReceipt
+	pp10CompleteEmptyRecovery(t, fx, svc, rid, generation, &barrier)
 	if err := svc.Attest(fx.http.ctx, fx.http.e.tenant, rid, generation); err != nil {
 		t.Fatal(err)
 	}
@@ -1287,11 +1295,13 @@ func drillRowQ30CompletionFrontier(t *testing.T, r *drillRig) string {
 		t.Fatalf("Q-30 durable completion did not clear its exact owner: %v", err)
 	}
 	completionRoot := completed.CompletionRoot
+	pp10ReopenAfterQualification(t, fx, barrier)
+	pp10Q30CheckUserState(t, fx, target, true, disabledEpoch)
 	drillSignal(t, r, "q07-snapshot", "")
 	drillWait(t, r, "q07-snapshot")
 
 	// Start the exact historical lookup and park its authenticated chain read.
-	// Two real approvals advance the positioned head while that stale snapshot
+	// A real approval and fresh re-enable advance the positioned head while that stale snapshot
 	// is held; the retry must then re-read and validate the advanced frontier.
 	chainPause := &pp10ChainPause{base: r.transport, arrived: make(chan struct{}), release: make(chan struct{})}
 	lookupClient := pp10NewOperatorClient(r, fx, chainPause)
@@ -1301,20 +1311,39 @@ func drillRowQ30CompletionFrontier(t *testing.T, r *drillRig) string {
 	}
 	lookupSvc.AC = lookupClient
 	lookupDone := make(chan error, 1)
-	go func() { lookupDone <- lookupSvc.Complete(fx.http.ctx, fx.http.e.tenant, rid, generation) }()
+	lookupCtx, cancelLookup := context.WithTimeout(fx.http.ctx, 30*time.Second)
+	lookupJoined := false
+	t.Cleanup(func() {
+		cancelLookup()
+		select {
+		case <-chainPause.release:
+		default:
+			close(chainPause.release)
+		}
+		if !lookupJoined {
+			select {
+			case <-lookupDone:
+			case <-time.After(5 * time.Second):
+				t.Error("Q-30 exact lookup worker cleanup did not join")
+			}
+		}
+	})
+	go func() { lookupDone <- lookupSvc.Complete(lookupCtx, fx.http.e.tenant, rid, generation) }()
 	select {
 	case <-chainPause.arrived:
 	case <-time.After(10 * time.Second):
 		t.Fatal("Q-30 exact completion lookup did not reach chain read")
 	}
-	for i := 0; i < 2; i++ {
-		request := readRequest(t, fx.http, "dave", fx.http.e.p1, fx.http.matter, fx.http.e.users["alice"], "lifecycle", 90)
-		if _, err := readApproveWithResult(t, fx.http, "erin", request); err != nil {
-			t.Fatalf("Q-30 authority transition A+%d approval: %v", i+1, err)
-		}
-	}
+	pp10Q30AdvanceFrontier(t, fx, target, completed)
+	pp10Q30CheckUserState(t, fx, target, false, disabledEpoch+1)
 	close(chainPause.release)
-	lookupErr := <-lookupDone
+	var lookupErr error
+	select {
+	case lookupErr = <-lookupDone:
+		lookupJoined = true
+	case <-time.After(10 * time.Second):
+		t.Fatal("Q-30 exact lookup did not finish after release")
+	}
 	if lookupErr == nil {
 		t.Fatal("Q-30 stale head/chain interleave was accepted without a coherent current read")
 	}
@@ -1335,10 +1364,8 @@ func drillRowQ30CompletionFrontier(t *testing.T, r *drillRig) string {
 		}
 	}
 
-	// Re-enable has no public endpoint in this source tree. Do not fabricate
-	// that transition: retain the exact limitation in the row note. The
-	// supported controller snapshot/rollback actions still exercise rollback
-	// to A and to the later A+2 image, both against the newer AC frontier.
+	// The supported snapshot/rollback actions restore both the disabled A
+	// image and the explicitly enabled A+2 image against the newer AC frontier.
 	drillSignal(t, r, "q08-snapshot", "")
 	drillWait(t, r, "q08-snapshot")
 	third := readRequest(t, fx.http, "dave", fx.http.e.p1, fx.http.matter, fx.http.e.users["alice"], "audit", 90)
@@ -1352,21 +1379,31 @@ func drillRowQ30CompletionFrontier(t *testing.T, r *drillRig) string {
 	// marker handler and remains closed against the current AC head.
 	drillSignal(t, r, "q07-rollback", "")
 	drillWait(t, r, "q07-rollback")
+	beforeA := pp10Q30ImageState(t, fx, target)
 	if err := svc.Complete(fx.http.ctx, fx.http.e.tenant, rid, generation); err == nil {
 		t.Fatal("Q-30 historical completion accepted the same-A restored image against the advanced AC frontier")
 	}
+	if pp10Q30ImageState(t, fx, target) != beforeA {
+		t.Fatal("Q-30 same-A refusal changed authority/grants/user state")
+	}
+	pp10Q30CheckUserState(t, fx, target, true, disabledEpoch)
 	for _, surface := range surfaces {
 		pp10SurfaceRead(t, fx, surface, http.StatusServiceUnavailable)
 	}
 	drillSignal(t, r, "q08-rollback", "")
 	drillWait(t, r, "q08-rollback")
+	beforeLater := pp10Q30ImageState(t, fx, target)
 	if err := svc.Complete(fx.http.ctx, fx.http.e.tenant, rid, generation); err == nil {
 		t.Fatal("Q-30 historical completion accepted the later restored image against the advanced AC frontier")
 	}
+	if pp10Q30ImageState(t, fx, target) != beforeLater {
+		t.Fatal("Q-30 later-image refusal changed authority/grants/user state")
+	}
+	pp10Q30CheckUserState(t, fx, target, false, disabledEpoch+1)
 	for _, surface := range surfaces {
 		pp10SurfaceRead(t, fx, surface, http.StatusServiceUnavailable)
 	}
-	return "Q-30: completion ACK lost after durable append; exact lookup interleaved with A+1/A+2 approval transitions rejected the incoherent stale snapshot then succeeded on exact current read; completion_root carried unchanged; q07/q08 snapshot+rollback restored A and later A+2 images and both stayed sanitized-503 against the newer AC head; re-enable sub-case remains unavailable because no public enable transition exists"
+	return "Q-30: actual admission barrier held LOGIN closed until C1-C8 requalification after durable completion ACK loss; exact lookup interleaved with real A+1 approval and A+2 guarded re-enable rejected the stale snapshot then succeeded on exact current read; completion_root carried unchanged; whole-directory rollback restored disabled A and explicitly enabled A+2 images, both stayed sanitized-503 against the newer AC head with byte-identical authority/grant/user state across refused completion and no automatic approval/re-enable"
 }
 
 func readApproveWithResult(t *testing.T, f *membershipHTTP, actor string, request records.SyntheticReadRequest) (records.SyntheticReadGrant, error) {

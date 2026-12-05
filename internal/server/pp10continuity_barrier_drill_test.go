@@ -131,6 +131,9 @@ func mustPP10JSON(t *testing.T, value any) json.RawMessage {
 
 func pp10ReopenAfterQualification(t *testing.T, fx *pp10ContinuityFixture, receipt pp10BarrierReceipt) {
 	t.Helper()
+	if receipt.ServingRole != fx.http.records.Config().ConnConfig.User {
+		t.Fatal("cannot readmit a different serving credential than the observed barrier")
+	}
 	head, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
 	if err != nil || head.ControlSlot.Kind != "" || head.RecoveryActive {
 		t.Fatal("cannot remove reconnect exclusion before exact terminal completion")
@@ -143,5 +146,12 @@ func pp10ReopenAfterQualification(t *testing.T, fx *pp10ContinuityFixture, recei
 	}
 	if _, err := fx.http.e.st.DB.Exec(fx.http.ctx, "ALTER ROLE "+pgx.Identifier{receipt.ServingRole}.Sanitize()+" LOGIN"); err != nil {
 		t.Fatal(err)
+	}
+	// Backend termination leaves dead idle sockets in the old client pool.
+	// Rebuild that pool only after guarded requalification, rather than
+	// hiding its first stale-socket failure behind a request retry.
+	fx.http.records.Reset()
+	if err := fx.http.records.Ping(fx.http.ctx); err != nil {
+		t.Fatalf("fresh serving credential after guarded readmission: %v", err)
 	}
 }
