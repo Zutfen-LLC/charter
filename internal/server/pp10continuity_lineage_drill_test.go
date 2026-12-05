@@ -452,11 +452,21 @@ type pp10HeadPause struct {
 	base     http.RoundTripper
 	headSeen chan struct{}
 	release  chan struct{}
+	armed    chan struct{}
 	once     sync.Once
 }
 
 func (p *pp10HeadPause) RoundTrip(request *http.Request) (*http.Response, error) {
 	if request.URL.Path != "/head" {
+		return p.base.RoundTrip(request)
+	}
+	// The gated composition's own construction performs a startup head read
+	// (composition-startup-refusal semantics, §10); that read must pass
+	// through or installing the seam deadlocks on itself. The pause arms
+	// only after the handler is fully constructed.
+	select {
+	case <-p.armed:
+	default:
 		return p.base.RoundTrip(request)
 	}
 	parked := false
@@ -469,7 +479,7 @@ func (p *pp10HeadPause) RoundTrip(request *http.Request) (*http.Response, error)
 
 func pp10InstallHeadPause(t *testing.T, fx *pp10ContinuityFixture, r *drillRig) *pp10HeadPause {
 	t.Helper()
-	p := &pp10HeadPause{base: r.transport, headSeen: make(chan struct{}), release: make(chan struct{})}
+	p := &pp10HeadPause{base: r.transport, headSeen: make(chan struct{}), release: make(chan struct{}), armed: make(chan struct{})}
 	fx.serving = authority.NewClient(r.acURL, fx.genesis.DeploymentID, fx.genesis.GenesisDigest, fx.vk, p).WithLineage(fx.lineage)
 	gate := records.NewAuthorityGate(fx.serving)
 	handler, err := NewSyntheticProtectedReadsGated(fx.http.ctx, fx.http.e.auth.Verifier, fx.http.identity, fx.http.service, fx.http.fixture.readback, gate)
@@ -477,6 +487,7 @@ func pp10InstallHeadPause(t *testing.T, fx *pp10ContinuityFixture, r *drillRig) 
 		t.Fatal(err)
 	}
 	fx.http.h, fx.http.foreign = handler, handler
+	close(p.armed)
 	return p
 }
 
@@ -1319,6 +1330,21 @@ func lineageAssertGrantSourceTarget(t *testing.T, fx, target *pp10ContinuityFixt
 	if err := json.Unmarshal(raw, &grant); err != nil {
 		t.Fatal(err)
 	}
+	// The durable grant stores the serialized handoff.DrainEvidence: the
+	// caller-attested binding (admission barrier, target image, no prepared
+	// transactions, old lineage) with the structured positive-drain proof
+	// nested under "evidence". Parse both layers and require the independent
+	// source/target binding in each.
+	var stored struct {
+		AdmissionBarrierVerified bool             `json:"admission_barrier_verified"`
+		Evidence                 json.RawMessage  `json:"evidence"`
+		SystemIdentifier         string           `json:"system_identifier"`
+		NoPreparedXacts          bool             `json:"no_prepared_xacts"`
+		OldLineageDigest         authority.Digest `json:"old_lineage_digest"`
+	}
+	if err := json.Unmarshal(grant.DrainEvidence, &stored); err != nil {
+		t.Fatalf("read back structured drain evidence: %v", err)
+	}
 	var proof struct {
 		Source struct {
 			SystemIdentifier string           `json:"system_identifier"`
@@ -1331,12 +1357,13 @@ func lineageAssertGrantSourceTarget(t *testing.T, fx, target *pp10ContinuityFixt
 		ControlKind string `json:"control_kind"`
 		Generation  uint64 `json:"generation"`
 	}
-	if err := json.Unmarshal(grant.DrainEvidence, &proof); err != nil {
+	if err := json.Unmarshal(stored.Evidence, &proof); err != nil {
 		t.Fatalf("read back structured drain proof: %v", err)
 	}
 	source := lineageDrillSource(t, fx)
-	if grant.TargetImage != lineageDrillSysID(t, target) || proof.TargetImage != grant.TargetImage || proof.Source.SystemIdentifier != source.SystemID || proof.Source.Database != source.Database || proof.Source.Schema != source.Schema || proof.Source.Lineage != fx.lineage.Digest() || proof.ControlID != owner.ControlSlot.ID || proof.ControlKind != "handoff" || proof.Generation != owner.ControlSlot.Generation {
-		t.Fatalf("durable handoff grant lost independent source/target binding: target=%q proof=%+v", grant.TargetImage, proof)
+	targetImage := lineageDrillSysID(t, target)
+	if grant.TargetImage != targetImage || stored.SystemIdentifier != targetImage || !stored.AdmissionBarrierVerified || !stored.NoPreparedXacts || stored.OldLineageDigest != fx.lineage.Digest() || proof.TargetImage != targetImage || proof.Source.SystemIdentifier != source.SystemID || proof.Source.Database != source.Database || proof.Source.Schema != source.Schema || proof.Source.Lineage != fx.lineage.Digest() || proof.ControlID != owner.ControlSlot.ID || proof.ControlKind != "handoff" || proof.Generation != owner.ControlSlot.Generation {
+		t.Fatalf("durable handoff grant lost independent source/target binding: target=%q stored=%+v proof=%+v", grant.TargetImage, stored, proof)
 	}
 }
 
