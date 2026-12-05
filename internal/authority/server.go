@@ -176,6 +176,9 @@ type tenantState struct {
 	completionRoot  Digest
 	completionCount uint64
 	lastNonce       map[Digest]uint64
+	// A failed write/fsync/readback has an unknown disk outcome. The ingest
+	// view cannot be exposed or retried until a fresh boot verifies storage.
+	persistenceFailed bool
 }
 
 // Server is the authority checkpoint: append-only, fsynced, read back,
@@ -702,6 +705,9 @@ func (s *Server) Append(req *AppendRequest) (*Record, HeadInfo, error) {
 	if err != nil {
 		return nil, HeadInfo{}, err
 	}
+	if st.persistenceFailed {
+		return nil, HeadInfo{}, &APIError{Code: "unavailable", Detail: "tenant persistence requires verified restart"}
+	}
 
 	// Serving-class records require the active granted lineage (C7 on the
 	// AC side); guarded operator records are bound to the control slot.
@@ -749,9 +755,11 @@ func (s *Server) Append(req *AppendRequest) (*Record, HeadInfo, error) {
 	}
 	line, err := json.Marshal(r)
 	if err != nil {
+		st.persistenceFailed = true
 		return nil, HeadInfo{}, err
 	}
 	if err := s.appendLine(req.TenantID, line); err != nil {
+		st.persistenceFailed = true
 		return nil, HeadInfo{}, &APIError{Code: "unavailable", Detail: err.Error()}
 	}
 	return r, st.headInfo(s), nil
@@ -806,6 +814,9 @@ func (s *Server) Head(req *HeadRequest) (HeadInfo, error) {
 	if err != nil {
 		return HeadInfo{}, err
 	}
+	if st.persistenceFailed {
+		return HeadInfo{}, &APIError{Code: "unavailable", Detail: "tenant persistence requires verified restart"}
+	}
 	info := st.headInfo(s)
 	if lineage != ZeroDigest {
 		status := st.classifyLineage(lineage)
@@ -825,6 +836,9 @@ func (s *Server) Records(req *ChainRequest) ([]Record, error) {
 	st := s.tenant(req.TenantID)
 	if _, err := s.authenticate(&AppendRequest{Peer: req.Peer, TenantID: req.TenantID, Kind: KindIntent, Position: req.SinceSlot}, "record"); err != nil {
 		return nil, err
+	}
+	if st.persistenceFailed {
+		return nil, &APIError{Code: "unavailable", Detail: "tenant persistence requires verified restart"}
 	}
 	var out []Record
 	for _, r := range st.records {
