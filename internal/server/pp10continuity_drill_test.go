@@ -96,6 +96,13 @@ func drillWait(t *testing.T, r *drillRig, name string) {
 
 func newDrillRig(t *testing.T) *drillRig {
 	t.Helper()
+	// Outside the controller-run physical drill this test has nothing to
+	// exercise: skip instead of failing every local tagged-suite run. A drill
+	// run with a partially provisioned environment still fails loudly below,
+	// and the reviewed row-selection completeness guard refuses skipped rows.
+	if os.Getenv("PP10_DRILL_AC_URL") == "" && os.Getenv("PP10_DRILL_STORE") == "" && os.Getenv("PP10_DRILL_MARKERS") == "" && os.Getenv("PP10_DRILL_RESULTS") == "" && os.Getenv("PP10_DRILL_TLS_DIR") == "" {
+		t.Skip("pp10drill: physical drill environment not provided; the controller drill runner supplies AC, store, marker, results and TLS paths")
+	}
 	producer, expected := os.Getenv("PP10_PRODUCER_SHA"), os.Getenv("PP10_EXPECT_SOURCE_HEAD")
 	if len(producer) != 40 || expected != producer {
 		t.Fatal("pp10drill: exact source head pin required")

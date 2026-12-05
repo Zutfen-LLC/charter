@@ -34,6 +34,10 @@ func drillWriteDecisionReceipt(t *testing.T, r *drillRig, row string, fields map
 	if err != nil {
 		t.Fatalf("encode decision receipt: %v", err)
 	}
+	if r == nil {
+		t.Logf("PP10_DECISION_NATIVE %s", data)
+		return
+	}
 	path := filepath.Join(filepath.Dir(r.results), "measurement-"+strings.ToLower(strings.ReplaceAll(row, "/", "-"))+".json")
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
@@ -61,19 +65,23 @@ func drillRowD05GoverningDrift(t *testing.T, r *drillRig) string {
 		t.Fatal("D-05 baseline did not return its exact protected document")
 	}
 	position, acknowledged := drillMarkers(t, fx)
-	beforeDigest, err := records.GoverningDigest(fx.http.ctx, fx.http.records, fx.http.e.tenant)
+	beforeDigest, err := records.GoverningDigest(fx.http.ctx, fx.http.e.st.DB, fx.http.e.tenant)
 	if err != nil {
 		t.Fatalf("D-05 baseline governing digest: %v", err)
 	}
+	baselineAllows := fx.counts().Allow
 	var refusalBefore int
-	if err := fx.http.records.QueryRow(fx.http.ctx, `SELECT count(*) FROM synthetic_recovery_audit WHERE tenant_id=$1 AND action='refusal' AND outcome='unknown'`, fx.http.e.tenant).Scan(&refusalBefore); err != nil {
+	if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT count(*) FROM synthetic_recovery_audit WHERE tenant_id=$1 AND action='refusal' AND outcome='unknown'`, fx.http.e.tenant).Scan(&refusalBefore); err != nil {
 		t.Fatalf("D-05 refusal baseline: %v", err)
 	}
-	// protected_membership_epoch participates in the canonical governing
-	// digest, but this deliberate out-of-band write leaves authority markers
-	// untouched. The normal migration/trigger protections remain enabled.
-	fx.http.exec(t, `UPDATE users SET protected_membership_epoch=protected_membership_epoch+1 WHERE tenant_id=$1 AND id=$2`, fx.http.e.tenant, fx.http.e.users["alice"])
-	afterDigest, err := records.GoverningDigest(fx.http.ctx, fx.http.records, fx.http.e.tenant)
+	// The epoch trigger deliberately neutralizes direct counter assignments.
+	// Change real authority-bearing metadata for another principal instead;
+	// keep the actual reader active and preserve all normal trigger protections.
+	tag, err := fx.http.e.st.DB.Exec(fx.http.ctx, `UPDATE users SET disabled_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2 AND disabled_at IS NULL`, fx.http.e.tenant, fx.http.e.users["erin"])
+	if err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("D-05 fixture did not mutate one active authority row: %v", err)
+	}
+	afterDigest, err := records.GoverningDigest(fx.http.ctx, fx.http.e.st.DB, fx.http.e.tenant)
 	if err != nil {
 		t.Fatalf("D-05 changed governing digest: %v", err)
 	}
@@ -93,17 +101,17 @@ func drillRowD05GoverningDrift(t *testing.T, r *drillRig) string {
 		}
 	}
 	var refusalAfter int
-	if err := fx.http.records.QueryRow(fx.http.ctx, `SELECT count(*) FROM synthetic_recovery_audit WHERE tenant_id=$1 AND action='refusal' AND outcome='unknown'`, fx.http.e.tenant).Scan(&refusalAfter); err != nil {
+	if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT count(*) FROM synthetic_recovery_audit WHERE tenant_id=$1 AND action='refusal' AND outcome='unknown'`, fx.http.e.tenant).Scan(&refusalAfter); err != nil {
 		t.Fatalf("D-05 refusal readback: %v", err)
 	}
 	if refusalAfter-refusalBefore != 2 {
 		t.Fatalf("D-05 attributable per-release refusal delta=%d, want 2", refusalAfter-refusalBefore)
 	}
 	counts := fx.counts()
-	if counts.Allow < 1 {
-		t.Fatal("D-05 did not preserve the baseline allow as measured evidence")
+	if baselineAllows < 1 || counts.Allow != baselineAllows {
+		t.Fatal("D-05 changed release allow counts or lost its actual positive control")
 	}
-	return "D-05: direct authority-bearing user-epoch drift changed the canonical governing digest while position/acked markers stayed byte-identical; two exact sanitized refusals produced two measured unknown/refusal rows and no protected output"
+	return "D-05: actual out-of-band principal disable changed the canonical governing digest while position/acked markers stayed byte-identical; two exact sanitized refusals produced two measured unknown/refusal rows and no protected output"
 }
 
 // D-15 requires positive proof; a clear PostgreSQL snapshot or elapsed
@@ -122,7 +130,7 @@ func drillRowD15DrainHoldClosed(t *testing.T, r *drillRig) string {
 	}
 	position, acknowledged := drillMarkers(t, fx)
 	before := fx.counts()
-	head, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+	head, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
 	if err != nil || !head.RecoveryActive || head.ControlSlot.ID != recoveryID || head.ControlSlot.Generation != generation {
 		t.Fatalf("D-15 barrier owner readback mismatch: err=%v active=%t id_match=%t generation=%d", err, head.RecoveryActive, head.ControlSlot.ID == recoveryID, head.ControlSlot.Generation)
 	}

@@ -118,8 +118,11 @@ func TestPP10AutomaticInvalidationReplayLocal(t *testing.T) {
 			if pp10InvalidationSnapshot(t, fx) != before {
 				t.Fatal("conflicting replay changed durable state")
 			}
-			fx.http.exec(t, `UPDATE users SET protected_membership_epoch=protected_membership_epoch+1 WHERE tenant_id=$1 AND id=$2`, fx.http.e.tenant, fx.http.e.users["alice"])
+			fx.http.exec(t, `UPDATE users SET disabled_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2`, fx.http.e.tenant, fx.http.e.users["erin"])
 			tampered := pp10InvalidationSnapshot(t, fx)
+			if tampered == before {
+				t.Fatal("negative fixture failed to change canonical governing rows")
+			}
 			if err := fresh.Invalidate(fx.http.ctx, fx.http.e.tenant, rid, cap.FenceID, grants); err == nil {
 				t.Fatal("unknown governing state accepted as completed retry")
 			}

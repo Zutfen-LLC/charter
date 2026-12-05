@@ -7,6 +7,7 @@ import (
 	"net"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/Zutfen-LLC/charter/internal/authority"
 	"github.com/Zutfen-LLC/charter/internal/handoff"
@@ -104,8 +105,13 @@ func startRecoveryThroughStep(t *testing.T, svc *Service, lineage authority.Dige
 		t.Fatal(err)
 	}
 	grantID := "123e4567-e89b-42d3-a456-426614174000"
+	// D5 hashes full invalidation metadata, so created_at participates in the
+	// governing digest: the fixture must write one deterministic created_at in
+	// both its dry-run projection and the real apply (a default now() can
+	// never match, exactly the production Invalidate defect class).
+	createdAt := time.Now().UTC().Truncate(time.Microsecond)
 	insertInvalidation := func(ctx context.Context, tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `INSERT INTO synthetic_grant_invalidations(tenant_id,grant_table,grant_id,recovery_id,reason) VALUES($1,'synthetic_read_grants',$2,$3,'uncertain')`, tenant, grantID, id)
+		_, err := tx.Exec(ctx, `INSERT INTO synthetic_grant_invalidations(tenant_id,grant_table,grant_id,recovery_id,reason,created_at) VALUES($1,'synthetic_read_grants',$2,$3,'uncertain',$4)`, tenant, grantID, id, createdAt)
 		return err
 	}
 	dry, err := svc.PG.Begin(ctx)

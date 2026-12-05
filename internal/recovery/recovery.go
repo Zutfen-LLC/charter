@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
+	"time"
 
 	"github.com/Zutfen-LLC/charter/internal/authority"
 	"github.com/Zutfen-LLC/charter/internal/records"
@@ -643,34 +644,59 @@ func (s *Service) Invalidate(ctx context.Context, tenant, recoveryID, fenceID st
 		if reason != "gap_touched" {
 			reason = "uncertain"
 		}
-		plan := StepPlan{ID: fmt.Sprintf("invalidate-%06d-%s", i, g.GrantID), Index: uint64(i), Operation: "invalidate_stale", Affected: raw(g), Rationale: reason, Apply: func(ctx context.Context, tx pgx.Tx) error {
-			_, e := tx.Exec(ctx, `INSERT INTO synthetic_grant_invalidations(tenant_id,grant_table,grant_id,recovery_id,reason) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, tenant, g.GrantTable, g.GrantID, recoveryID, reason)
-			return e
-		}}
-		dry, e := s.PG.Begin(ctx)
-		if e != nil {
-			return e
+		g.Reason = reason
+		cursor, err := s.invalidationCursor(ctx, tenant, recoveryID, fenceID)
+		if err != nil {
+			return err
 		}
-		var locked bool
-		if e = dry.QueryRow(ctx, `SELECT true FROM tenants WHERE id=$1 FOR NO KEY UPDATE`, tenant).Scan(&locked); e != nil {
-			_ = dry.Rollback(ctx)
-			return e
+		id := fmt.Sprintf("invalidate-%06d-%s", i, g.GrantID)
+		values := preparedInvalidation{Invalidation: g, CreatedAt: time.Now().UTC().Truncate(time.Microsecond)}
+		plan := StepPlan{ID: id, Index: cursor.nextIndex, Predecessor: cursor.predecessor, Operation: "invalidate_stale", Rationale: reason}
+		if old, ok := cursor.prepares[id]; ok {
+			p := old.payload
+			values = preparedInvalidation{}
+			if p.Operation != plan.Operation || p.Rationale != reason || json.Unmarshal(p.Affected, &values) != nil || values.Invalidation != g || values.CreatedAt.IsZero() {
+				return errors.New("invalidation: immutable prepared values differ or are unavailable")
+			}
+			plan.Index, plan.Predecessor, plan.BeforeDigest, plan.AfterDigest, plan.Affected = p.StepIndex, p.Predecessor, p.BeforeDigest, p.AfterDigest, p.Affected
+			if cursor.completed[id] {
+				continue
+			}
+		} else {
+			if len(cursor.completed) != len(cursor.prepares) {
+				return errors.New("invalidation: another prepared step remains incomplete")
+			}
+			plan.Affected = raw(values)
 		}
-		before, e := records.GoverningDigest(ctx, dry, tenant)
-		if e == nil {
-			_, e = dry.Exec(ctx, `INSERT INTO synthetic_grant_invalidations(tenant_id,grant_table,grant_id,recovery_id,reason) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, tenant, g.GrantTable, g.GrantID, recoveryID, reason)
+		plan.Apply = func(ctx context.Context, tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `INSERT INTO synthetic_grant_invalidations(tenant_id,grant_table,grant_id,recovery_id,reason,created_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`, tenant, g.GrantTable, g.GrantID, recoveryID, reason, values.CreatedAt)
+			return err
 		}
-		var after authority.Digest
-		if e == nil {
-			after, e = records.GoverningDigest(ctx, dry, tenant)
+		if _, existing := cursor.prepares[id]; !existing {
+			dry, err := s.PG.Begin(ctx)
+			if err != nil {
+				return err
+			}
+			var locked bool
+			if err = dry.QueryRow(ctx, `SELECT true FROM tenants WHERE id=$1 FOR NO KEY UPDATE`, tenant).Scan(&locked); err == nil {
+				plan.BeforeDigest, err = records.GoverningDigest(ctx, dry, tenant)
+			}
+			if err == nil && plan.BeforeDigest != cursor.live {
+				err = errors.New("invalidation: projected state changed during preparation")
+			}
+			if err == nil {
+				err = plan.Apply(ctx, dry)
+			}
+			if err == nil {
+				plan.AfterDigest, err = records.GoverningDigest(ctx, dry, tenant)
+			}
+			_ = dry.Rollback(context.Background())
+			if err != nil {
+				return err
+			}
 		}
-		_ = dry.Rollback(ctx)
-		if e != nil {
-			return e
-		}
-		plan.BeforeDigest, plan.AfterDigest = before, after
-		if e = s.Step(ctx, tenant, recoveryID, fenceID, plan); e != nil {
-			return e
+		if err := s.Step(ctx, tenant, recoveryID, fenceID, plan); err != nil {
+			return err
 		}
 	}
 	return nil

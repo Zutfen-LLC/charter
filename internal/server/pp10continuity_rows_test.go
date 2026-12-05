@@ -702,15 +702,21 @@ func pp10RetainedGrantIndependence(t *testing.T, fx *pp10ContinuityFixture, befo
 	pp10RunRecovery(t, fx, []recovery.Invalidation{{GrantTable: "synthetic_read_grants", GrantID: readsGap.ID, Reason: "gap_touched"}})
 	cursorRefused := fx.http.call(t, "alice", http.MethodGet, readPagePath(readsGap, "lifecycle", fx.http.e.p1, fx.http.matter, qLife+"&cursor="+cursorGap), "", 404)
 	corruptRefused := fx.http.call(t, "alice", http.MethodGet, readPagePath(readsGap, "lifecycle", fx.http.e.p1, fx.http.matter, qLife+"&cursor=corrupted"), "", 404)
-	retainedCursor := fx.http.call(t, "alice", http.MethodGet, readPagePath(readsRetained, "audit", fx.http.e.p1, fx.http.matter, qAudit+"&cursor="+cursorRetained), "", 200)
-	if strings.Contains(cursorRefused, "rows") || strings.Contains(corruptRefused, "rows") || !strings.Contains(retainedCursor, "rows") {
-		t.Fatalf("Q-22 cursor expectations failed: gap-cursor=%q corrupt=%q retained=%q", cursorRefused, corruptRefused, retainedCursor)
+	// D-12: any record appended above the mint head structurally invalidates
+	// every outstanding cursor before its key is consulted — including the
+	// retained grant's pre-recovery cursor. Retained-grant independence is the
+	// grant's, not a stale cursor's: a fresh post-recovery page on the
+	// retained grant must still serve exact rows.
+	retainedCursor := fx.http.call(t, "alice", http.MethodGet, readPagePath(readsRetained, "audit", fx.http.e.p1, fx.http.matter, qAudit+"&cursor="+cursorRetained), "", 404)
+	freshRetained := fx.http.call(t, "alice", http.MethodGet, readPagePath(readsRetained, "audit", fx.http.e.p1, fx.http.matter, qAudit), "", 200)
+	if strings.Contains(cursorRefused, "rows") || strings.Contains(corruptRefused, "rows") || strings.Contains(retainedCursor, "rows") || !strings.Contains(freshRetained, "rows") {
+		t.Fatalf("Q-22 cursor expectations failed: gap-cursor=%q corrupt=%q retained=%q fresh=%q", cursorRefused, corruptRefused, retainedCursor, freshRetained)
 	}
 	if fx.counts().ReadDecisions < savedAllow {
 		t.Fatal("Q-22: saved allow rows vanished")
 	}
 	row.Qualification = "PASS"
-	row.Note = "gap-named grant invalidated (404) with its pre-recovery cursor and corrupted-cursor control refused; gap-disjoint grant retained and served exact including its pre-recovery cursor; fresh identity grant served; attestation binds post-recovery governing digest; saved allow rows persisted without reviving the invalidated grant"
+	row.Note = "gap-named grant invalidated (404) with its pre-recovery cursor and corrupted-cursor control refused; every pre-recovery cursor is structurally refused by its head binding once recovery appends above the mint head (D-12), so the retained grant's stale cursor 404s while a fresh post-recovery page on the retained grant serves exact rows; fresh identity grant served; attestation binds post-recovery governing digest; saved allow rows persisted without reviving the invalidated grant"
 	return row
 }
 
