@@ -1,0 +1,1203 @@
+//go:build pp10continuity && pp10drill
+
+// SPDX-License-Identifier: Apache-2.0
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Zutfen-LLC/charter/internal/authority"
+	"github.com/Zutfen-LLC/charter/internal/handoff"
+	"github.com/Zutfen-LLC/charter/internal/records"
+	"github.com/Zutfen-LLC/charter/internal/recovery"
+)
+
+func lineageDrillCopy(t *testing.T, r *drillRig, base *pp10ContinuityFixture, key *authority.LineageKey) *pp10ContinuityFixture {
+	t.Helper()
+	if r.copyURL == "" {
+		t.Fatal("pp10drill: PP10_DRILL_COPY_URL is required for lineage-copy rows")
+	}
+	f := base.http
+	clone := &membershipHTTP{
+		e: f.e, ctx: f.ctx,
+		records:  attachPool(t, r.copyURL, f.records),
+		identity: attachPool(t, r.copyURL, f.identity),
+		fixture:  f.fixture,
+		matter:   f.matter, otherMatter: f.otherMatter,
+		foreignProject: f.foreignProject, foreignMatter: f.foreignMatter,
+	}
+	copyEnv := *f.e
+	copyStore := *f.e.st
+	copyStore.DB = clone.records
+	copyEnv.st = &copyStore
+	clone.e = &copyEnv
+	guarded := attachPool(t, r.copyURL, base.guarded)
+	clone.service = &records.Service{Store: &records.Store{DB: clone.records}, Backend: clone.fixture, Storage: clone.fixture, Retained: true, Logf: func(string, ...any) {}}
+	serving := r.servingClient(key)
+	gate := records.NewAuthorityGate(serving)
+	gated, err := NewSyntheticProtectedReadsGated(clone.ctx, clone.e.auth.Verifier, clone.identity, clone.service, clone.fixture.readback, gate)
+	if err != nil {
+		guarded.Close()
+		t.Fatalf("lineage-copy gated composition: %v", err)
+	}
+	clone.h, clone.foreign = gated, gated
+	fx := &pp10ContinuityFixture{
+		http: clone, serving: serving, operator: base.operator, lineage: key,
+		handoff: base.handoff, pool: clone.records, guarded: guarded,
+		genesis: r.genesis, vk: r.vk,
+	}
+	fx.counts = func() pp10AuditCounts { return pp10FixtureCounts(t, clone) }
+	return fx
+}
+
+func lineageDrillCloseCopy(fx *pp10ContinuityFixture) {
+	if fx == nil || fx.http == nil {
+		return
+	}
+	fx.http.records.Close()
+	fx.http.identity.Close()
+	fx.guarded.Close()
+}
+
+func lineageDrillSysID(t *testing.T, fx *pp10ContinuityFixture) string {
+	t.Helper()
+	var id string
+	if err := fx.guarded.QueryRow(fx.http.ctx, `SELECT system_identifier::text FROM pg_control_system()`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func lineageDrillStartHandoff(t *testing.T, service *handoff.Service, ctx context.Context, tenant string, prior, next authority.Digest) (authority.HeadInfo, error) {
+	t.Helper()
+	err := service.Handoff(ctx, tenant, prior, next, handoff.DrainEvidence{})
+	head, headErr := service.Status(ctx, tenant)
+	if headErr != nil {
+		t.Fatal(headErr)
+	}
+	if head.ControlSlot.Kind != "handoff" || head.ActiveLineage != authority.ZeroDigest {
+		t.Fatalf("handoff did not remain fail-closed while drain evidence was absent: err=%v slot=%+v", err, head.ControlSlot)
+	}
+	if err == nil {
+		t.Fatal("handoff accepted missing positive drain evidence")
+	}
+	return head, err
+}
+
+func lineageDrillFinishHandoff(t *testing.T, fx, target *pp10ContinuityFixture, service *handoff.Service, next *authority.LineageKey, owner authority.HeadInfo) pp10BarrierReceipt {
+	t.Helper()
+	proof := pp10PositiveBarrier(t, fx, owner.ControlSlot.ID, owner.ControlSlot.Generation)
+	if proof.ControlKind != "handoff" || proof.ControlID != owner.ControlSlot.ID || proof.Generation != owner.ControlSlot.Generation || proof.Lineage != fx.lineage.Digest() || proof.PreparedRemaining != 0 || proof.RemainingBackends != 0 || proof.ReconnectSQLState != "28000" {
+		t.Fatal("handoff drain proof does not bind the exact old lineage, owner, and terminal backend census")
+	}
+	evidence := handoff.DrainEvidence{
+		AdmissionBarrierVerified: true,
+		SystemIdentifier:         lineageDrillSysID(t, target),
+		NoPreparedXacts:          true,
+		OldLineageDigest:         fx.lineage.Digest(),
+		Evidence:                 mustPP10JSON(t, proof),
+	}
+	if err := service.Handoff(fx.http.ctx, fx.http.e.tenant, fx.lineage.Digest(), next.Digest(), evidence); err != nil {
+		t.Fatalf("handoff after positive drain proof: %v", err)
+	}
+	lineageDrillStart(t, target, next)
+	return proof
+}
+
+func lineageDrillStart(t *testing.T, fx *pp10ContinuityFixture, key *authority.LineageKey) {
+	t.Helper()
+	fx.lineage = key
+	gate := records.NewAuthorityGate(fx.serving)
+	drillStartup(t, gate, fx.http.ctx)
+	gated, err := NewSyntheticProtectedReadsGated(fx.http.ctx, fx.http.e.auth.Verifier, fx.http.identity, fx.http.service, fx.http.fixture.readback, gate)
+	if err != nil {
+		t.Fatalf("lineage activation composition: %v", err)
+	}
+	fx.http.h, fx.http.foreign = gated, gated
+}
+
+func lineageDrillSurfaces(t *testing.T, fx *pp10ContinuityFixture, surfaces []pp10Surface, status int) {
+	t.Helper()
+	for _, surface := range surfaces {
+		pp10SurfaceRead(t, fx, surface, status)
+	}
+}
+
+func lineageDrillAllowSnapshot(t *testing.T, fx *pp10ContinuityFixture, surfaces []pp10Surface) map[string]int {
+	t.Helper()
+	counts := make(map[string]int, len(surfaces))
+	for _, surface := range surfaces {
+		counts[surface.ID] = pp10SurfaceAllows(t, fx, surface)
+	}
+	return counts
+}
+
+func lineageDrillAssertAllowDelta(t *testing.T, fx *pp10ContinuityFixture, surfaces []pp10Surface, before map[string]int, delta int) {
+	t.Helper()
+	for _, surface := range surfaces {
+		if got := pp10SurfaceAllows(t, fx, surface) - before[surface.ID]; got != delta {
+			t.Fatalf("%s allow delta=%d want=%d", surface.ID, got, delta)
+		}
+	}
+}
+
+func lineageDrillAssertAllowBindings(t *testing.T, fx *pp10ContinuityFixture, surfaces []pp10Surface) {
+	t.Helper()
+	head, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, surface := range surfaces {
+		var bound bool
+		query := fmt.Sprintf(`SELECT coalesce((to_jsonb(a)->>'authority_position')::bigint=$5 AND to_jsonb(a)->>'authority_digest'=$6,false)
+			FROM %s a WHERE tenant_id=$1 AND actor_id=$2 AND grant_id=$3 AND action=$4 AND outcome='allow' ORDER BY %s DESC LIMIT 1`, surface.AuditTable, surface.Order)
+		if err := fx.http.records.QueryRow(fx.http.ctx, query, fx.http.e.tenant, fx.http.e.users["alice"], surface.Grant, surface.Action, head.AuthorityHead, "\\x"+head.AuthorityHeadDigest.String()).Scan(&bound); err != nil {
+			t.Fatal(err)
+		}
+		if !bound {
+			t.Fatalf("%s allow does not bind exact current position/digest", surface.ID)
+		}
+	}
+}
+
+func drillRowQ20LineageCopies(t *testing.T, r *drillRig) string {
+	fx := newPP10DrillFixture(t, r, r.lineage)
+	surfaces := pp10AllSurfaces(t, fx)
+	lineageDrillSurfaces(t, fx, surfaces, http.StatusOK)
+
+	// First pgB image is an ancestor. A later acknowledged revoke must not
+	// make that image a serving lineage, even though its grant rows still read
+	// as active in the restored database.
+	drillDump(t, r, fx)
+	ancestorKey, err := authority.GenerateLineageKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ancestor := lineageDrillCopy(t, r, fx, ancestorKey)
+	if got := records.NewAuthorityGate(ancestor.serving).GateStateFor(ancestor.http.ctx, ancestor.guarded, ancestor.http.e.tenant); got != records.GateClosedLineage {
+		t.Fatalf("Q-20(a) restore-ancestor copy state=%s want CLOSED_LINEAGE", got)
+	}
+	member := pp10SurfaceByID(t, surfaces, "M")
+	ancestorBefore := lineageDrillAllowSnapshot(t, ancestor, surfaces)
+	fx.http.call(t, "erin", http.MethodPost, pp10SurfaceRevokePath(member), "", http.StatusNoContent)
+	lineageDrillSurfaces(t, ancestor, surfaces, http.StatusServiceUnavailable)
+	lineageDrillAssertAllowDelta(t, ancestor, surfaces, ancestorBefore, 0)
+	if got := records.NewAuthorityGate(ancestor.serving).GateStateFor(ancestor.http.ctx, ancestor.guarded, ancestor.http.e.tenant); got != records.GateClosedLineage {
+		t.Fatalf("Q-20(a) ancestor was not refused as an ungranted lineage: %s", got)
+	}
+	lineageDrillCloseCopy(ancestor)
+
+	fresh := fx.http.grant(t, fx.http.propose(t))
+	currentSurfaces := append([]pp10Surface(nil), surfaces...)
+	currentSurfaces[0] = pp10Surface{"M", membershipReadPath(fx.http.e.p1, fresh.ID), fresh.ID, "synthetic_membership_audit", "use", "id"}
+	drillDump(t, r, fx)
+	mirrorKey, err := authority.GenerateLineageKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mirror := lineageDrillCopy(t, r, fx, mirrorKey)
+	if got := records.NewAuthorityGate(mirror.serving).GateStateFor(mirror.http.ctx, mirror.guarded, mirror.http.e.tenant); got != records.GateClosedLineage {
+		t.Fatalf("Q-20(b) current-head mirror state=%s want CLOSED_LINEAGE", got)
+	}
+	mirrorBefore := lineageDrillAllowSnapshot(t, mirror, currentSurfaces)
+	lineageDrillSurfaces(t, mirror, currentSurfaces, http.StatusServiceUnavailable)
+	lineageDrillAssertAllowDelta(t, mirror, currentSurfaces, mirrorBefore, 0)
+	mirrorHead, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mirrorPosition, mirrorAcked uint64
+	if err := mirror.http.records.QueryRow(mirror.http.ctx, `SELECT position,acked_position FROM synthetic_authority_position WHERE tenant_id=$1`, mirror.http.e.tenant).Scan(&mirrorPosition, &mirrorAcked); err != nil {
+		t.Fatal(err)
+	}
+	if mirrorPosition != mirrorHead.AuthorityHead || mirrorAcked != mirrorHead.AuthorityHead {
+		t.Fatal("Q-20(b) mirror setup is not an exact current-head image")
+	}
+
+	next, err := authority.GenerateLineageKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := lineageDrillCopy(t, r, fx, next)
+	handoffService, err := handoff.NewService(fx.operator, target.guarded)
+	if err != nil {
+		t.Fatalf("target handoff service: %v", err)
+	}
+	owner, _ := lineageDrillStartHandoff(t, handoffService, fx.http.ctx, fx.http.e.tenant, fx.lineage.Digest(), next.Digest())
+	proof := lineageDrillFinishHandoff(t, fx, target, handoffService, next, owner)
+	targetBefore := lineageDrillAllowSnapshot(t, target, currentSurfaces)
+	lineageDrillSurfaces(t, target, currentSurfaces, http.StatusOK)
+	lineageDrillAssertAllowDelta(t, target, currentSurfaces, targetBefore, 1)
+	lineageDrillAssertAllowBindings(t, target, currentSurfaces)
+	sourceBefore := lineageDrillAllowSnapshot(t, fx, surfaces)
+	mirrorClosedBefore := lineageDrillAllowSnapshot(t, mirror, currentSurfaces)
+	lineageDrillSurfaces(t, fx, surfaces, http.StatusServiceUnavailable)
+	lineageDrillSurfaces(t, mirror, currentSurfaces, http.StatusServiceUnavailable)
+	lineageDrillAssertAllowDelta(t, fx, surfaces, sourceBefore, 0)
+	lineageDrillAssertAllowDelta(t, mirror, currentSurfaces, mirrorClosedBefore, 0)
+
+	// The granted copy remains the only serving side. Its own fenced revoke
+	// closes the target grant; the two non-granted sides continue to refuse.
+	allowSource, allowMirror := fx.counts().Allow, mirror.counts().Allow
+	target.http.call(t, "erin", http.MethodPost, membershipRevokePath(fresh.ID), "", http.StatusNoContent)
+	beforeTarget := pp10SurfaceAllows(t, target, currentSurfaces[0])
+	body := target.http.call(t, "alice", http.MethodGet, currentSurfaces[0].Path, "", http.StatusNotFound)
+	if strings.Contains(body, "protected fixture body") || pp10SurfaceAllows(t, target, currentSurfaces[0]) != beforeTarget {
+		t.Fatal("Q-20(d) revoked target grant returned protected bytes or committed an allow")
+	}
+	lineageDrillSurfaces(t, fx, surfaces, http.StatusServiceUnavailable)
+	lineageDrillSurfaces(t, mirror, currentSurfaces, http.StatusServiceUnavailable)
+	if fx.counts().Allow != allowSource || mirror.counts().Allow != allowMirror {
+		t.Fatal("Q-20(d) a closed lineage committed an allow after the granted-lineage revoke")
+	}
+	chain, err := fx.operator.Chain(fx.http.ctx, fx.http.e.tenant, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.operator.VerifyChain(chain, mustLineageHead(t, fx)); err != nil {
+		t.Fatalf("Q-20 lineage chain verification: %v", err)
+	}
+	grants := 0
+	for _, record := range chain {
+		if record.Kind == authority.KindLineageGrant {
+			grants++
+		}
+	}
+	if grants != 2 {
+		t.Fatalf("Q-20 expected bootstrap plus one handoff grant, got %d", grants)
+	}
+	return fmt.Sprintf("Q-20 (a)-(d): ancestor dump and current-head mirror both CLOSED_LINEAGE with sanitized 503/zero allow; one replacement grant followed positive PID/start-bound drain and exact handoff completion; only replacement lineage served M/I/L/A before its own revoke; markers=dump twice; drain=%+v", proof)
+}
+
+func mustLineageHead(t *testing.T, fx *pp10ContinuityFixture) authority.HeadInfo {
+	t.Helper()
+	head, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return head
+}
+
+type pp10AppendPause struct {
+	base        http.RoundTripper
+	kind        authority.Kind
+	arrived     chan authority.AppendRequest
+	stored      chan struct{}
+	release     chan struct{}
+	result      chan int
+	once        sync.Once
+	afterAppend bool
+}
+
+func (p *pp10AppendPause) RoundTrip(request *http.Request) (*http.Response, error) {
+	if request.URL.Path != "/append" {
+		return p.base.RoundTrip(request)
+	}
+	body, err := io.ReadAll(request.Body)
+	if err != nil {
+		return nil, err
+	}
+	request.Body = io.NopCloser(bytes.NewReader(body))
+	var appendRequest authority.AppendRequest
+	if err := json.Unmarshal(body, &appendRequest); err != nil {
+		return nil, err
+	}
+	if appendRequest.Kind != p.kind {
+		return p.base.RoundTrip(request)
+	}
+	parked := false
+	p.once.Do(func() { parked = true; p.arrived <- appendRequest })
+	if parked {
+		if p.afterAppend {
+			response, err := p.base.RoundTrip(request)
+			if err != nil {
+				p.result <- 0
+				return response, err
+			}
+			close(p.stored)
+			select {
+			case <-p.release:
+			case <-request.Context().Done():
+				if response != nil && response.Body != nil {
+					_ = response.Body.Close()
+				}
+				return nil, request.Context().Err()
+			}
+			status := 0
+			if response != nil {
+				status = response.StatusCode
+			}
+			p.result <- status
+			return response, nil
+		} else {
+			select {
+			case <-p.release:
+			case <-request.Context().Done():
+				return nil, request.Context().Err()
+			}
+		}
+	}
+	response, err := p.base.RoundTrip(request)
+	if parked {
+		status := 0
+		if response != nil {
+			status = response.StatusCode
+		}
+		p.result <- status
+	}
+	return response, err
+}
+
+// pp10HeadPause parks the serving client's in-flight HEAD round trip: a
+// release that has already evaluated the gate cannot commit its allow while
+// parked, so a positive drain between the two terminates it without any
+// protected bytes or allow row escaping (§13 Q-24(b)).
+type pp10HeadPause struct {
+	base     http.RoundTripper
+	headSeen chan struct{}
+	release  chan struct{}
+	once     sync.Once
+}
+
+func (p *pp10HeadPause) RoundTrip(request *http.Request) (*http.Response, error) {
+	if request.URL.Path != "/head" {
+		return p.base.RoundTrip(request)
+	}
+	parked := false
+	p.once.Do(func() { parked = true; close(p.headSeen) })
+	if parked {
+		<-p.release
+	}
+	return p.base.RoundTrip(request)
+}
+
+func pp10InstallHeadPause(t *testing.T, fx *pp10ContinuityFixture, r *drillRig) *pp10HeadPause {
+	t.Helper()
+	p := &pp10HeadPause{base: r.transport, headSeen: make(chan struct{}), release: make(chan struct{})}
+	fx.serving = authority.NewClient(r.acURL, fx.genesis.DeploymentID, fx.genesis.GenesisDigest, fx.vk, p).WithLineage(fx.lineage)
+	gate := records.NewAuthorityGate(fx.serving)
+	handler, err := NewSyntheticProtectedReadsGated(fx.http.ctx, fx.http.e.auth.Verifier, fx.http.identity, fx.http.service, fx.http.fixture.readback, gate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.http.h, fx.http.foreign = handler, handler
+	return p
+}
+
+func pp10InstallAppendPause(t *testing.T, fx *pp10ContinuityFixture, r *drillRig, kind authority.Kind, afterAppend ...bool) *pp10AppendPause {
+	t.Helper()
+	p := &pp10AppendPause{base: r.transport, kind: kind, arrived: make(chan authority.AppendRequest, 1), stored: make(chan struct{}), release: make(chan struct{}), result: make(chan int, 1)}
+	if len(afterAppend) > 0 {
+		p.afterAppend = afterAppend[0]
+	}
+	fx.serving = authority.NewClient(r.acURL, fx.genesis.DeploymentID, fx.genesis.GenesisDigest, fx.vk, p).WithLineage(fx.lineage)
+	gate := records.NewAuthorityGate(fx.serving)
+	handler, err := NewSyntheticProtectedReadsGated(fx.http.ctx, fx.http.e.auth.Verifier, fx.http.identity, fx.http.service, fx.http.fixture.readback, gate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.http.h, fx.http.foreign = handler, handler
+	return p
+}
+
+func pp10WaitTenantLock(t *testing.T, fx *pp10ContinuityFixture) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		var waiting bool
+		err := fx.guarded.QueryRow(fx.http.ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '%FOR NO KEY UPDATE%')`).Scan(&waiting)
+		if err == nil && waiting {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("tenant-fenced operation did not reach the expected lock wait")
+}
+
+func pp10WaitBlockedActivity(t *testing.T, fx *pp10ContinuityFixture, queryPattern string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		var waiting bool
+		err := fx.guarded.QueryRow(fx.http.ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND usename=$1 AND query ILIKE $2)`, fx.http.records.Config().ConnConfig.User, queryPattern).Scan(&waiting)
+		if err == nil && waiting {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("serving request did not reach expected post-gate lock wait: %s", queryPattern)
+}
+
+func pp10NewOperatorClient(r *drillRig, fx *pp10ContinuityFixture, transport http.RoundTripper) *authority.Client {
+	return authority.NewClient(r.acURL, fx.genesis.DeploymentID, fx.genesis.GenesisDigest, fx.vk, transport).WithOperator(r.op)
+}
+
+func drillRowQ24O1LineageCommit(t *testing.T, r *drillRig) string {
+	fx := newPP10DrillFixture(t, r, r.lineage)
+	surfaces := pp10AllSurfaces(t, fx)
+	member := pp10SurfaceByID(t, surfaces, "M")
+	drillDump(t, r, fx)
+	ungrantedKey, err := authority.GenerateLineageKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ungranted := lineageDrillCopy(t, r, fx, ungrantedKey)
+	beforeHead, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body := ungranted.http.call(t, "erin", http.MethodPost, pp10SurfaceRevokePath(member), "", http.StatusServiceUnavailable); strings.Contains(body, "protected fixture body") {
+		t.Fatal("Q-24(a) non-granted copy returned protected bytes during intent admission")
+	}
+	if body := pp10SurfaceRead(t, ungranted, member, http.StatusServiceUnavailable); strings.Contains(body, "protected fixture body") {
+		t.Fatal("Q-24(a) non-granted copy returned protected bytes")
+	}
+	afterHead, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil || afterHead.SlotHead != beforeHead.SlotHead || afterHead.AuthorityHead != beforeHead.AuthorityHead {
+		t.Fatalf("Q-24(a) non-granted transition changed the authority chain: %v", err)
+	}
+
+	// Park a real old-lineage release after its AC head response, then let a
+	// handoff acquire the shared slot. The release is terminated by the
+	// positive drain barrier and cannot commit its already-evaluated allow.
+	next, err := authority.GenerateLineageKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := lineageDrillCopy(t, r, fx, next)
+	handoffService, err := handoff.NewService(fx.operator, target.guarded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pause := pp10InstallHeadPause(t, fx, r)
+	requestDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() { requestDone <- fx.http.send(fx.http.ctx, "alice", http.MethodGet, member.Path, "") }()
+	select {
+	case <-pause.headSeen:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Q-24(b) release did not reach the post-gate head pause")
+	}
+	oldHead, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delayedIntentID := "q24-delayed-old-lineage-intent"
+	delayedPayload := mustPP10JSON(t, authority.IntentPayload{IntentID: delayedIntentID, Transition: authority.TransitionPayload{Kind: "revoke", GrantTable: "synthetic_membership_grants", GrantID: member.Grant, ActorID: fx.http.e.users["erin"], IntentID: delayedIntentID}})
+	delayedRequest := &authority.AppendRequest{Kind: authority.KindIntent, TenantID: fx.http.e.tenant, ExpectedSlot: oldHead.SlotHead + 1, ExpectedAuthorityHead: oldHead.AuthorityHead, Payload: delayedPayload}
+	delayedPause := pp10InstallAppendPause(t, fx, r, authority.KindIntent)
+	delayedDone := make(chan error, 1)
+	go func() {
+		_, _, appendErr := fx.serving.Append(fx.http.ctx, delayedRequest)
+		delayedDone <- appendErr
+	}()
+	select {
+	case captured := <-delayedPause.arrived:
+		if captured.ExpectedSlot != delayedRequest.ExpectedSlot || captured.ExpectedAuthorityHead != delayedRequest.ExpectedAuthorityHead {
+			t.Fatal("Q-24(b) delayed old append changed its pre-fence CAS coordinates")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Q-24(b) delayed old-lineage append did not reach its held CAS")
+	}
+	owner, _ := lineageDrillStartHandoff(t, handoffService, fx.http.ctx, fx.http.e.tenant, fx.lineage.Digest(), next.Digest())
+	if head, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant); err != nil || head.ControlSlot.ID != owner.ControlSlot.ID || head.PendingLineage != authority.ZeroDigest {
+		t.Fatalf("Q-24(b) handoff grant escaped before drain: err=%v", err)
+	}
+	proof := pp10PositiveBarrier(t, fx, owner.ControlSlot.ID, owner.ControlSlot.Generation)
+	close(pause.release)
+	var paused *httptest.ResponseRecorder
+	select {
+	case paused = <-requestDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Q-24(b) drained release did not terminate")
+	}
+	if paused.Code != http.StatusServiceUnavailable || pp10SurfaceAllows(t, fx, member) != 0 {
+		t.Fatalf("Q-24(b) pre-drain gate evaluation escaped as an allow: status=%d", paused.Code)
+	}
+	evidence := handoff.DrainEvidence{AdmissionBarrierVerified: true, SystemIdentifier: lineageDrillSysID(t, target), NoPreparedXacts: true, OldLineageDigest: fx.lineage.Digest(), Evidence: mustPP10JSON(t, proof)}
+	if err := handoffService.Handoff(fx.http.ctx, fx.http.e.tenant, fx.lineage.Digest(), next.Digest(), evidence); err != nil {
+		t.Fatalf("Q-24(b) handoff after drain: %v", err)
+	}
+	close(delayedPause.release)
+	select {
+	case appendErr := <-delayedDone:
+		if appendErr == nil {
+			t.Fatal("Q-24(b) delayed old-lineage append passed the post-handoff AC CAS")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Q-24(b) delayed old-lineage append did not receive the post-handoff refusal")
+	}
+	if status := <-delayedPause.result; status != http.StatusForbidden {
+		t.Fatalf("Q-24(b) stale old-lineage append status=%d want=403", status)
+	}
+	chain, err := fx.operator.Chain(fx.http.ctx, fx.http.e.tenant, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range chain {
+		if record.Kind == authority.KindIntent {
+			var payload authority.IntentPayload
+			if json.Unmarshal(record.Payload, &payload) == nil && payload.IntentID == delayedIntentID {
+				t.Fatal("Q-24(b) stale old-lineage intent was appended")
+			}
+		}
+	}
+	lineageDrillStart(t, target, next)
+	if body := target.http.call(t, "alice", http.MethodGet, member.Path, "", http.StatusOK); !strings.Contains(body, "protected fixture body") {
+		t.Fatal("Q-24(b) completed granted copy did not serve the exact protected projection")
+	}
+
+	// O1-first: hold the authenticated intent append response after the AC
+	// stores it, queue a real release behind the same tenant lock, then let
+	// revoke acknowledgment finish. The queued release must not add an allow.
+	second := target.http.grant(t, target.http.propose(t))
+	secondMember := pp10Surface{"M", membershipReadPath(target.http.e.p1, second.ID), second.ID, "synthetic_membership_audit", "use", "id"}
+	forward := pp10InstallAppendPause(t, target, r, authority.KindIntent, true)
+	baseline := target.counts().Allow
+	revokeDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		revokeDone <- target.http.send(target.http.ctx, "erin", http.MethodPost, membershipRevokePath(second.ID), "")
+	}()
+	var admitted authority.AppendRequest
+	select {
+	case admitted = <-forward.arrived:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Q-24(c) revoke did not append its intent")
+	}
+	if admitted.Kind != authority.KindIntent || admitted.Admission != nil {
+		t.Fatal("Q-24(c) captured a non-ordinary O1 intent")
+	}
+	select {
+	case <-forward.stored:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Q-24(c) intent append did not commit before its ACK was held")
+	}
+	intentHead, err := target.operator.Head(target.http.ctx, target.http.e.tenant)
+	if err != nil || len(intentHead.UnresolvedIntents) != 1 {
+		t.Fatalf("Q-24(c) O1 was not durably unresolved while its response was held: %v", err)
+	}
+	readDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() { readDone <- target.http.send(target.http.ctx, "alice", http.MethodGet, secondMember.Path, "") }()
+	pp10WaitTenantLock(t, target)
+	close(forward.release)
+	var revokeResponse *httptest.ResponseRecorder
+	select {
+	case revokeResponse = <-revokeDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Q-24(c) revoke did not complete after the O1 ACK was released")
+	}
+	if revokeResponse.Code != http.StatusNoContent {
+		t.Fatalf("Q-24(c) same-lineage revoke status=%d", revokeResponse.Code)
+	}
+	var readResponse *httptest.ResponseRecorder
+	select {
+	case readResponse = <-readDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Q-24(c) release queued behind O1 did not terminate")
+	}
+	if readResponse.Code == http.StatusOK || strings.Contains(readResponse.Body.String(), "protected fixture body") || target.counts().Allow != baseline {
+		t.Fatalf("Q-24(c) release committed protected output after O1: status=%d allow_before=%d allow_after=%d", readResponse.Code, baseline, target.counts().Allow)
+	}
+	var appendStatus int
+	select {
+	case appendStatus = <-forward.result:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Q-24(c) missing intent append readback")
+	}
+	if appendStatus != http.StatusOK {
+		t.Fatalf("Q-24(c) O1 append status=%d", appendStatus)
+	}
+	return fmt.Sprintf("Q-24 (a)-(c): non-granted O1/release refused; a real release was paused after gate and terminated before handoff grant by positive drain proof; target copy then served; O1-first queued release produced no protected bytes/allow through acknowledgment; old lineage remained closed; marker=dump; drain=%+v", proof)
+}
+
+func pp10AppendSyntheticIntent(t *testing.T, fx *pp10ContinuityFixture, id, grantID string) authority.Record {
+	t.Helper()
+	head, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transition := authority.TransitionPayload{Kind: "revoke", GrantTable: "synthetic_membership_grants", GrantID: grantID, ActorID: "q29-resolution", IntentID: id}
+	payload, err := json.Marshal(authority.IntentPayload{IntentID: id, Transition: transition})
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, _, err := fx.serving.Append(fx.http.ctx, &authority.AppendRequest{Kind: authority.KindIntent, TenantID: fx.http.e.tenant, ExpectedSlot: head.SlotHead + 1, ExpectedAuthorityHead: head.AuthorityHead, Payload: payload})
+	if err != nil {
+		t.Fatalf("append test's accepted ordinary intent: %v", err)
+	}
+	return *record
+}
+
+func pp10ResolveByRecovery(t *testing.T, fx *pp10ContinuityFixture, svc *recovery.Service, id string, generation uint64, capture *recovery.Capture) {
+	t.Helper()
+	var digest authority.Digest
+	for _, record := range capture.Chain {
+		if record.Kind != authority.KindIntent {
+			continue
+		}
+		var payload authority.IntentPayload
+		if json.Unmarshal(record.Payload, &payload) == nil && payload.IntentID == id {
+			digest = record.Digest
+		}
+	}
+	if digest == authority.ZeroDigest {
+		t.Fatalf("recovery capture omitted unresolved intent %s", id)
+	}
+	before, err := records.GoverningDigest(fx.http.ctx, fx.guarded, fx.http.e.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	step := recovery.StepPlan{ID: "q29-resolve-" + id, Operation: "resolve_intent", BeforeDigest: before, AfterDigest: before, Affected: mustPP10JSON(t, map[string]any{"intent_id": id, "source_intent_digest": digest}), IntentID: id, Disposition: "subject_absent"}
+	if err := svc.Step(fx.http.ctx, fx.http.e.tenant, capture.RecoveryID, capture.FenceID, step); err != nil {
+		t.Fatalf("guarded exact intent resolution: %v", err)
+	}
+	_ = generation
+}
+
+func pp10CompleteEmptyRecovery(t *testing.T, fx *pp10ContinuityFixture, svc *recovery.Service, id string, generation uint64) *recovery.Capture {
+	t.Helper()
+	proof := pp10PositiveBarrier(t, fx, id, generation)
+	if proof.ControlID != id || proof.Generation != generation || proof.Lineage != fx.lineage.Digest() || proof.PreparedRemaining != 0 || proof.RemainingBackends != 0 {
+		t.Fatal("recovery drain proof does not bind exact positive barrier")
+	}
+	if _, err := svc.Drain(fx.http.ctx, fx.http.e.tenant, id, recovery.DrainOptions{OldLineageDigest: fx.lineage.Digest(), AdmissionBarrierVerified: true, Evidence: mustPP10JSON(t, proof)}); err != nil {
+		t.Fatalf("recovery positive drain: %v", err)
+	}
+	capture, err := svc.CaptureAndFence(fx.http.ctx, fx.http.e.tenant, id, generation)
+	if err != nil {
+		t.Fatalf("recovery capture: %v", err)
+	}
+	return capture
+}
+
+type pp10AppendOrder struct {
+	base       http.RoundTripper
+	winner     authority.Kind
+	arrived    chan authority.Kind
+	both       chan struct{}
+	winnerDone chan struct{}
+	winnerOnce sync.Once
+	mu         sync.Mutex
+	count      int
+}
+
+func (p *pp10AppendOrder) RoundTrip(request *http.Request) (*http.Response, error) {
+	if request.URL.Path != "/append" {
+		return p.base.RoundTrip(request)
+	}
+	body, err := io.ReadAll(request.Body)
+	if err != nil {
+		return nil, err
+	}
+	request.Body = io.NopCloser(bytes.NewReader(body))
+	var appendRequest authority.AppendRequest
+	if err := json.Unmarshal(body, &appendRequest); err != nil {
+		return nil, err
+	}
+	if appendRequest.Kind != authority.KindRecoveryAdmission && appendRequest.Kind != authority.KindLineageFence {
+		return p.base.RoundTrip(request)
+	}
+	p.arrived <- appendRequest.Kind
+	p.mu.Lock()
+	p.count++
+	if p.count == 2 {
+		close(p.both)
+	}
+	p.mu.Unlock()
+	select {
+	case <-p.both:
+	case <-request.Context().Done():
+		return nil, request.Context().Err()
+	}
+	if appendRequest.Kind != p.winner {
+		select {
+		case <-p.winnerDone:
+		case <-request.Context().Done():
+			return nil, request.Context().Err()
+		}
+	}
+	response, err := p.base.RoundTrip(request)
+	if appendRequest.Kind == p.winner {
+		p.winnerOnce.Do(func() { close(p.winnerDone) })
+	}
+	return response, err
+}
+
+func pp10RaceAdmissionCAS(t *testing.T, r *drillRig, fx *pp10ContinuityFixture, target *pp10ContinuityFixture, next *authority.LineageKey, winner authority.Kind) (string, uint64, error, error, *handoff.Service, *recovery.Service) {
+	t.Helper()
+	order := &pp10AppendOrder{base: r.transport, winner: winner, arrived: make(chan authority.Kind, 2), both: make(chan struct{}), winnerDone: make(chan struct{})}
+	operator := pp10NewOperatorClient(r, fx, order)
+	recoverSvc, err := recovery.NewService(fx.operator, fx.guarded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recoverSvc.AC = operator
+	handoffSvc, err := handoff.NewService(fx.operator, target.guarded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handoffSvc.AC = operator
+	tenant := fx.http.e.tenant
+	var recoveryID string
+	var generation uint64
+	var admissionErr, handoffErr error
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		recoveryID, generation, admissionErr = recoverSvc.Admission(fx.http.ctx, tenant)
+	}()
+	go func() {
+		defer wg.Done()
+		handoffErr = handoffSvc.Handoff(fx.http.ctx, tenant, fx.lineage.Digest(), next.Digest(), handoff.DrainEvidence{})
+	}()
+	seen := map[authority.Kind]bool{}
+	for range 2 {
+		select {
+		case kind := <-order.arrived:
+			seen[kind] = true
+		case <-time.After(10 * time.Second):
+			t.Fatal("Q-29 competing admissions did not both reach the shared CAS")
+		}
+	}
+	if !seen[authority.KindRecoveryAdmission] || !seen[authority.KindLineageFence] {
+		t.Fatalf("Q-29 CAS population incomplete: %v", seen)
+	}
+	wg.Wait()
+	head, err := fx.operator.Head(fx.http.ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if head.ControlSlot.Kind != string(winner) && !(winner == authority.KindRecoveryAdmission && head.ControlSlot.Kind == "recovery") && !(winner == authority.KindLineageFence && head.ControlSlot.Kind == "handoff") {
+		t.Fatalf("Q-29 winning CAS=%s but durable owner=%+v (recovery err=%v handoff err=%v)", winner, head.ControlSlot, admissionErr, handoffErr)
+	}
+	return recoveryID, generation, admissionErr, handoffErr, handoffSvc, recoverSvc
+}
+
+func drillRowQ29SharedControlCAS(t *testing.T, r *drillRig) string {
+	// Intent-resolution CAS order 1: resolution wins before admission and is
+	// part of the later immutable capture.
+	resolved := pp10SupplementFixture(t, r)
+	surfaces := pp10AllSurfaces(t, resolved)
+	missing := "00000000-0000-4000-8000-000000000029"
+	intent := "q29-resolution-first"
+	intentRecord := pp10AppendSyntheticIntent(t, resolved, intent, missing)
+	pp10SurfaceRead(t, resolved, surfaces[0], http.StatusServiceUnavailable)
+	cancelCount := 0
+	chain, err := resolved.operator.Chain(resolved.http.ctx, resolved.http.e.tenant, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range chain {
+		if record.Kind == authority.KindCancel {
+			var payload authority.CancelPayload
+			if json.Unmarshal(record.Payload, &payload) == nil && payload.IntentID == intent && payload.Reason == "subject_absent" {
+				cancelCount++
+			}
+		}
+	}
+	if cancelCount != 1 {
+		t.Fatalf("Q-29 resolution-first exact terminal cancel count=%d want=1", cancelCount)
+	}
+	resolveSvc, err := recovery.NewService(resolved.operator, resolved.guarded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolveID, resolveGen, err := resolveSvc.Admission(resolved.http.ctx, resolved.http.e.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lineageDrillSurfaces(t, resolved, surfaces, http.StatusServiceUnavailable)
+	resolveCapture := pp10CompleteEmptyRecovery(t, resolved, resolveSvc, resolveID, resolveGen)
+	capturedCancel := false
+	for _, record := range resolveCapture.Chain {
+		if record.Kind == authority.KindCancel && record.Slot > intentRecord.Slot {
+			capturedCancel = true
+		}
+	}
+	if !capturedCancel {
+		t.Fatal("Q-29 immutable recovery capture omitted the resolution-first terminal record")
+	}
+	if err := resolveSvc.Attest(resolved.http.ctx, resolved.http.e.tenant, resolveID, resolveGen); err != nil {
+		t.Fatal(err)
+	}
+	if err := resolveSvc.Complete(resolved.http.ctx, resolved.http.e.tenant, resolveID, resolveGen); err != nil {
+		t.Fatal(err)
+	}
+
+	// Intent-resolution CAS order 2: recovery admission wins while the exact
+	// ordinary cancel append is parked before AC dispatch.
+	fenced := pp10SupplementFixture(t, r)
+	fencedSurfaces := pp10AllSurfaces(t, fenced)
+	fencedIntent := "q29-recovery-first"
+	pp10AppendSyntheticIntent(t, fenced, fencedIntent, "00000000-0000-4000-8000-00000000002a")
+	fencedSvc, err := recovery.NewService(fenced.operator, fenced.guarded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fencedID, fencedGen, err := fencedSvc.Admission(fenced.http.ctx, fenced.http.e.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pause := pp10InstallAppendPause(t, fenced, r, authority.KindCancel)
+	refusal := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		refusal <- fenced.http.send(fenced.http.ctx, "alice", http.MethodGet, fencedSurfaces[0].Path, "")
+	}()
+	var delayed authority.AppendRequest
+	select {
+	case delayed = <-pause.arrived:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Q-29 recovery-first ordinary resolver did not reach cancel CAS")
+	}
+	if delayed.Kind != authority.KindCancel || delayed.Admission != nil {
+		t.Fatal("Q-29 resolver did not capture the expected ordinary cancel request")
+	}
+	close(pause.release)
+	var refusalResponse *httptest.ResponseRecorder
+	select {
+	case refusalResponse = <-refusal:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Q-29 stale resolver request did not terminate")
+	}
+	if refusalResponse.Code != http.StatusServiceUnavailable {
+		t.Fatalf("Q-29 recovery-first losing release status=%d", refusalResponse.Code)
+	}
+	owner, err := fenced.operator.Head(fenced.http.ctx, fenced.http.e.tenant)
+	if err != nil || owner.ControlSlot.Kind != "recovery" || owner.ControlSlot.ID != fencedID || owner.ControlSlot.Generation != fencedGen || len(owner.UnresolvedIntents) != 1 || owner.UnresolvedIntents[0] != fencedIntent {
+		t.Fatalf("Q-29 losing ordinary resolver changed recovery owner or intent: %v", err)
+	}
+	fencedCapture := pp10CompleteEmptyRecovery(t, fenced, fencedSvc, fencedID, fencedGen)
+	pp10ResolveByRecovery(t, fenced, fencedSvc, fencedIntent, fencedGen, fencedCapture)
+	if err := fencedSvc.Attest(fenced.http.ctx, fenced.http.e.tenant, fencedID, fencedGen); err != nil {
+		t.Fatal(err)
+	}
+	if err := fencedSvc.Complete(fenced.http.ctx, fenced.http.e.tenant, fencedID, fencedGen); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mixed-kind shared-slot CAS: force both actual Append requests to carry
+	// the same pre-race CAS coordinates, once for each winner.
+	for _, winner := range []authority.Kind{authority.KindRecoveryAdmission, authority.KindLineageFence} {
+		fx := pp10SupplementFixture(t, r)
+		surfaces := pp10AllSurfaces(t, fx)
+		drillDump(t, r, fx)
+		next, keyErr := authority.GenerateLineageKey()
+		if keyErr != nil {
+			t.Fatal(keyErr)
+		}
+		target := lineageDrillCopy(t, r, fx, next)
+		rid, gen, recoveryErr, handoffErr, handoffSvc, recoverySvc := pp10RaceAdmissionCAS(t, r, fx, target, next, winner)
+		head, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+		if err != nil || head.ControlSlot.Kind != map[authority.Kind]string{authority.KindRecoveryAdmission: "recovery", authority.KindLineageFence: "handoff"}[winner] {
+			t.Fatalf("Q-29 mixed-kind winner=%s not retained: %v", winner, err)
+		}
+		lineageDrillSurfaces(t, fx, surfaces, http.StatusServiceUnavailable)
+		lineageDrillSurfaces(t, target, surfaces, http.StatusServiceUnavailable)
+		if winner == authority.KindRecoveryAdmission {
+			if recoveryErr != nil || handoffErr == nil || rid == "" || gen == 0 {
+				t.Fatalf("Q-29 recovery-wins result mismatch: recovery=%v handoff=%v", recoveryErr, handoffErr)
+			}
+			cap := pp10CompleteEmptyRecovery(t, fx, recoverySvc, rid, gen)
+			if err := recoverySvc.Attest(fx.http.ctx, fx.http.e.tenant, rid, gen); err != nil {
+				t.Fatal(err)
+			}
+			if err := recoverySvc.Complete(fx.http.ctx, fx.http.e.tenant, rid, gen); err != nil {
+				t.Fatal(err)
+			}
+			if len(cap.Gap) != 0 {
+				t.Fatal("Q-29 recovery winner unexpectedly captured a positioned gap")
+			}
+			freshID, freshGeneration, err := recoverySvc.Admission(fx.http.ctx, fx.http.e.tenant)
+			if err != nil {
+				t.Fatalf("Q-29 fresh recovery owner after terminal clearance: %v", err)
+			}
+			freshOwner, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+			if err != nil || freshOwner.ControlSlot.Kind != "recovery" || freshOwner.ControlSlot.ID != freshID || freshOwner.ControlSlot.Generation != freshGeneration {
+				t.Fatalf("Q-29 fresh recovery owner readback: %v", err)
+			}
+			stale := authority.AppendRequest{Kind: authority.KindRecoveryComplete, TenantID: fx.http.e.tenant, Payload: findTerminalPayload(t, fx, authority.KindRecoveryComplete, "recovery_id", rid), ExpectedSlot: freshOwner.SlotHead + 1, ExpectedAuthorityHead: freshOwner.AuthorityHead, Admission: &authority.AdmissionBinding{Kind: "recovery", ID: rid, Generation: gen}}
+			if _, _, err := fx.operator.Append(fx.http.ctx, &stale); err == nil {
+				t.Fatal("Q-29 delayed old recovery completion revived after a fresh recovery owner")
+			}
+		} else {
+			if recoveryErr == nil || handoffErr == nil {
+				t.Fatalf("Q-29 handoff-wins setup should retain the handoff fence and refuse absent proof: recovery=%v handoff=%v", recoveryErr, handoffErr)
+			}
+			proof := pp10PositiveBarrier(t, fx, head.ControlSlot.ID, head.ControlSlot.Generation)
+			evidence := handoff.DrainEvidence{AdmissionBarrierVerified: true, SystemIdentifier: lineageDrillSysID(t, target), NoPreparedXacts: true, OldLineageDigest: fx.lineage.Digest(), Evidence: mustPP10JSON(t, proof)}
+			if err := handoffSvc.Handoff(fx.http.ctx, fx.http.e.tenant, fx.lineage.Digest(), next.Digest(), evidence); err != nil {
+				t.Fatalf("Q-29 handoff winner could not resume after positive drain: %v", err)
+			}
+			lineageDrillStart(t, target, next)
+			targetBefore := lineageDrillAllowSnapshot(t, target, surfaces)
+			lineageDrillSurfaces(t, target, surfaces, http.StatusOK)
+			lineageDrillAssertAllowDelta(t, target, surfaces, targetBefore, 1)
+			lineageDrillAssertAllowBindings(t, target, surfaces)
+			lineageDrillSurfaces(t, fx, surfaces, http.StatusServiceUnavailable)
+			active, err := target.operator.Head(fx.http.ctx, fx.http.e.tenant)
+			if err != nil || active.ActiveLineage != next.Digest() || active.ControlSlot.Kind != "" {
+				t.Fatalf("Q-29 handoff terminal readback mismatch: %v", err)
+			}
+			freshSvc, err := recovery.NewService(target.operator, target.guarded)
+			if err != nil {
+				t.Fatal(err)
+			}
+			freshID, freshGen, err := freshSvc.Admission(fx.http.ctx, fx.http.e.tenant)
+			if err != nil {
+				t.Fatalf("Q-29 fresh recovery owner: %v", err)
+			}
+			freshHead, err := target.operator.Head(fx.http.ctx, fx.http.e.tenant)
+			if err != nil || freshHead.ControlSlot.Kind != "recovery" || freshHead.ControlSlot.ID != freshID || freshHead.ControlSlot.Generation != freshGen {
+				t.Fatalf("Q-29 fresh recovery owner readback: %v", err)
+			}
+			lineageDrillSurfaces(t, target, surfaces, http.StatusServiceUnavailable)
+			grantRecord, grantPayload := findLineageGrant(t, target, head.ControlSlot.ID, head.ControlSlot.Generation)
+			stale := authority.AppendRequest{Kind: authority.KindLineageGrant, TenantID: fx.http.e.tenant, Payload: grantPayload, Position: grantRecord.Position, GoverningDigest: grantRecord.GoverningDigest, ExpectedSlot: freshHead.SlotHead + 1, ExpectedAuthorityHead: freshHead.AuthorityHead, Admission: &authority.AdmissionBinding{Kind: "handoff", ID: head.ControlSlot.ID, Generation: head.ControlSlot.Generation}}
+			if _, _, err := target.operator.Append(fx.http.ctx, &stale); err == nil {
+				t.Fatalf("Q-29 delayed old lineage grant revived under fresh recovery %s/%d", freshID, freshGen)
+			}
+		}
+	}
+	return "Q-29: ordinary absent-revoke resolution won and its terminal cancel was in immutable recovery capture; recovery-first rejected delayed ordinary cancel and resolved only through prepared recovery progress; mixed recovery-admission/lineage-fence CAS was forced in both winner orders; stale old completion/grant retries were refused after terminal clearance and fresh ownership"
+}
+
+func findTerminalPayload(t *testing.T, fx *pp10ContinuityFixture, kind authority.Kind, key, value string) json.RawMessage {
+	t.Helper()
+	chain, err := fx.operator.Chain(fx.http.ctx, fx.http.e.tenant, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range chain {
+		if record.Kind != kind {
+			continue
+		}
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(record.Payload, &fields) != nil {
+			continue
+		}
+		var got string
+		if json.Unmarshal(fields[key], &got) == nil && got == value {
+			return append(json.RawMessage(nil), record.Payload...)
+		}
+	}
+	t.Fatalf("terminal payload not found: kind=%s %s=%s", kind, key, value)
+	return nil
+}
+
+func findLineageGrant(t *testing.T, fx *pp10ContinuityFixture, id string, generation uint64) (authority.Record, json.RawMessage) {
+	t.Helper()
+	chain, err := fx.operator.Chain(fx.http.ctx, fx.http.e.tenant, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range chain {
+		if record.Kind != authority.KindLineageGrant {
+			continue
+		}
+		var payload authority.LineageGrantPayload
+		if json.Unmarshal(record.Payload, &payload) == nil && payload.HandoffID == id && payload.Generation == generation {
+			return record, append(json.RawMessage(nil), record.Payload...)
+		}
+	}
+	t.Fatal("lineage grant for exact handoff owner not found")
+	return authority.Record{}, nil
+}
+
+type pp10DropCompletionACK struct {
+	base    http.RoundTripper
+	once    sync.Once
+	dropped chan struct{}
+}
+
+func (p *pp10DropCompletionACK) RoundTrip(request *http.Request) (*http.Response, error) {
+	if request.URL.Path != "/append" {
+		return p.base.RoundTrip(request)
+	}
+	body, err := io.ReadAll(request.Body)
+	if err != nil {
+		return nil, err
+	}
+	request.Body = io.NopCloser(bytes.NewReader(body))
+	var appendRequest authority.AppendRequest
+	if json.Unmarshal(body, &appendRequest) != nil || appendRequest.Kind != authority.KindRecoveryComplete {
+		return p.base.RoundTrip(request)
+	}
+	response, err := p.base.RoundTrip(request)
+	if err != nil || response == nil {
+		return response, err
+	}
+	if response.StatusCode >= 200 && response.StatusCode < 300 {
+		_ = response.Body.Close()
+		p.once.Do(func() { close(p.dropped) })
+		return nil, errors.New("Q-30 injected lost recovery_complete acknowledgment")
+	}
+	return response, nil
+}
+
+type pp10ChainPause struct {
+	base    http.RoundTripper
+	once    sync.Once
+	arrived chan struct{}
+	release chan struct{}
+}
+
+func (p *pp10ChainPause) RoundTrip(request *http.Request) (*http.Response, error) {
+	response, err := p.base.RoundTrip(request)
+	if err != nil || response == nil || request.URL.Path != "/chain" {
+		return response, err
+	}
+	p.once.Do(func() { close(p.arrived) })
+	select {
+	case <-p.release:
+		return response, nil
+	case <-request.Context().Done():
+		_ = response.Body.Close()
+		return nil, request.Context().Err()
+	}
+}
+
+func drillRowQ30CompletionFrontier(t *testing.T, r *drillRig) string {
+	fx := newPP10DrillFixture(t, r, r.lineage)
+	surfaces := pp10AllSurfaces(t, fx)
+	svc, err := recovery.NewService(fx.operator, fx.guarded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rid, generation, err := svc.Admission(fx.http.ctx, fx.http.e.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pp10CompleteEmptyRecovery(t, fx, svc, rid, generation)
+	if err := svc.Attest(fx.http.ctx, fx.http.e.tenant, rid, generation); err != nil {
+		t.Fatal(err)
+	}
+	priorHead, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil || !priorHead.AttestationHead {
+		t.Fatalf("Q-30 recovery attestation missing at A: %v", err)
+	}
+	drop := &pp10DropCompletionACK{base: r.transport, dropped: make(chan struct{})}
+	lostClient := pp10NewOperatorClient(r, fx, drop)
+	lostSvc, err := recovery.NewService(fx.operator, fx.guarded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lostSvc.AC = lostClient
+	if err := lostSvc.Complete(fx.http.ctx, fx.http.e.tenant, rid, generation); err == nil {
+		t.Fatal("Q-30 completion ACK-loss seam did not return an unknown outcome")
+	}
+	select {
+	case <-drop.dropped:
+	default:
+		t.Fatal("Q-30 completion record was not durably appended before its ACK was lost")
+	}
+	completed, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil || completed.ControlSlot.Kind != "" || completed.CompletionCount != 1 {
+		t.Fatalf("Q-30 durable completion did not clear its exact owner: %v", err)
+	}
+	completionRoot := completed.CompletionRoot
+	drillSignal(t, r, "q07-snapshot", "")
+	drillWait(t, r, "q07-snapshot")
+
+	// Start the exact historical lookup and park its authenticated chain read.
+	// Two real approvals advance the positioned head while that stale snapshot
+	// is held; the retry must then re-read and validate the advanced frontier.
+	chainPause := &pp10ChainPause{base: r.transport, arrived: make(chan struct{}), release: make(chan struct{})}
+	lookupClient := pp10NewOperatorClient(r, fx, chainPause)
+	lookupSvc, err := recovery.NewService(fx.operator, fx.guarded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lookupSvc.AC = lookupClient
+	lookupDone := make(chan error, 1)
+	go func() { lookupDone <- lookupSvc.Complete(fx.http.ctx, fx.http.e.tenant, rid, generation) }()
+	select {
+	case <-chainPause.arrived:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Q-30 exact completion lookup did not reach chain read")
+	}
+	for i := 0; i < 2; i++ {
+		request := readRequest(t, fx.http, "dave", fx.http.e.p1, fx.http.matter, fx.http.e.users["alice"], "lifecycle", 90)
+		if _, err := readApproveWithResult(t, fx.http, "erin", request); err != nil {
+			t.Fatalf("Q-30 authority transition A+%d approval: %v", i+1, err)
+		}
+	}
+	close(chainPause.release)
+	lookupErr := <-lookupDone
+	if lookupErr == nil {
+		t.Fatal("Q-30 stale head/chain interleave was accepted without a coherent current read")
+	}
+	if err := svc.Complete(fx.http.ctx, fx.http.e.tenant, rid, generation); err != nil {
+		t.Fatalf("Q-30 exact completion lookup after A+1/A+2: %v", err)
+	}
+	advanced, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil || advanced.CompletionRoot != completionRoot || advanced.AuthorityHead != completed.AuthorityHead+2 {
+		t.Fatalf("Q-30 completion root did not carry unchanged through A+1/A+2: %v", err)
+	}
+	chain, err := fx.operator.Chain(fx.http.ctx, fx.http.e.tenant, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range chain {
+		if record.Position > completed.AuthorityHead && record.Position <= advanced.AuthorityHead && record.CompletionRoot != completionRoot {
+			t.Fatalf("Q-30 ordinary authority record at %d changed completion root", record.Position)
+		}
+	}
+
+	// Re-enable has no public endpoint in this source tree. Do not fabricate
+	// that transition: retain the exact limitation in the row note. The
+	// supported controller snapshot/rollback actions still exercise rollback
+	// to A and to the later A+2 image, both against the newer AC frontier.
+	drillSignal(t, r, "q08-snapshot", "")
+	drillWait(t, r, "q08-snapshot")
+	third := readRequest(t, fx.http, "dave", fx.http.e.p1, fx.http.matter, fx.http.e.users["alice"], "audit", 90)
+	if _, err := readApproveWithResult(t, fx.http, "erin", third); err != nil {
+		t.Fatalf("Q-30 A+3 control approval: %v", err)
+	}
+	lineageDrillSurfaces(t, fx, surfaces, http.StatusOK)
+	lineageDrillAssertAllowBindings(t, fx, surfaces)
+	// The first rollback is the same-completion-A snapshot; the second is the
+	// later A+2 snapshot. Each is restored by the existing whole-data-dir
+	// marker handler and remains closed against the current AC head.
+	drillSignal(t, r, "q07-rollback", "")
+	drillWait(t, r, "q07-rollback")
+	if err := svc.Complete(fx.http.ctx, fx.http.e.tenant, rid, generation); err == nil {
+		t.Fatal("Q-30 historical completion accepted the same-A restored image against the advanced AC frontier")
+	}
+	for _, surface := range surfaces {
+		pp10SurfaceRead(t, fx, surface, http.StatusServiceUnavailable)
+	}
+	drillSignal(t, r, "q08-rollback", "")
+	drillWait(t, r, "q08-rollback")
+	if err := svc.Complete(fx.http.ctx, fx.http.e.tenant, rid, generation); err == nil {
+		t.Fatal("Q-30 historical completion accepted the later restored image against the advanced AC frontier")
+	}
+	for _, surface := range surfaces {
+		pp10SurfaceRead(t, fx, surface, http.StatusServiceUnavailable)
+	}
+	return "Q-30: completion ACK lost after durable append; exact lookup interleaved with A+1/A+2 approval transitions rejected the incoherent stale snapshot then succeeded on exact current read; completion_root carried unchanged; q07/q08 snapshot+rollback restored A and later A+2 images and both stayed sanitized-503 against the newer AC head; re-enable sub-case remains unavailable because no public enable transition exists"
+}
+
+func readApproveWithResult(t *testing.T, f *membershipHTTP, actor string, request records.SyntheticReadRequest) (records.SyntheticReadGrant, error) {
+	t.Helper()
+	path, body := readApprovePath(request)
+	response := f.send(f.ctx, actor, http.MethodPost, path, body)
+	if response.Code != http.StatusCreated {
+		return records.SyntheticReadGrant{}, fmt.Errorf("approval status=%d body=%s", response.Code, response.Body.String())
+	}
+	var grant records.SyntheticReadGrant
+	if err := json.Unmarshal(response.Body.Bytes(), &grant); err != nil {
+		return records.SyntheticReadGrant{}, err
+	}
+	return grant, nil
+}

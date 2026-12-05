@@ -224,6 +224,10 @@ func TestPP10ContinuityDrill(t *testing.T) {
 		{"Q-08", drillRowQ08Rollback},
 		{"Q-06", drillRowQ06RestoreCopy},
 		{"Q-07", drillRowQ07CursorOrdering},
+		{"Q-20", drillRowQ20LineageCopies},
+		{"Q-24", drillRowQ24O1LineageCommit},
+		{"Q-29", drillRowQ29SharedControlCAS},
+		{"Q-30", drillRowQ30CompletionFrontier},
 		{"Q-27", drillRowQ27PartitionDrain},
 		{"Q-35", drillRowQ35HandoffACKLoss},
 	}
