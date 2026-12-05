@@ -69,8 +69,29 @@ func AcquireTenantBoundary(ctx context.Context, db *pgxpool.Pool, tenant string)
 				continue
 			}
 			// In-doubt prepared state holds the row until the controller
-			// resolves it: fence without the boundary (D-15).
-			return func() {}, nil
+			// resolves it: fence without the row boundary (D-15), but
+			// hold the tenant's recheck advisory lock across the caller's
+			// authority append (released by the returned release). The
+			// ordinary resolver acquires the same advisory lock inside
+			// its row-locked transaction BEFORE its authority recheck, so
+			// one of two orders always holds: a resolver that already
+			// passed the advisory keeps it to the end of its
+			// recheck-to-Phase-1 window — this fence then waits and
+			// linearizes only after that commit (the pending Phase 1 row
+			// the guarded disposition owns); a resolver that reaches the
+			// advisory after this fence holds it waits here until the
+			// append has landed, and its in-transaction recheck then
+			// observes the active fence and aborts. No Phase 1 commit can
+			// land under the fence through the bypass path.
+			atx, aerr := db.Begin(ctx)
+			if aerr != nil {
+				return nil, aerr
+			}
+			if _, err := atx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, tenant); err != nil {
+				atx.Rollback(context.Background()) //nolint:errcheck
+				return nil, err
+			}
+			return func() { _ = atx.Commit(context.Background()) }, nil
 		}
 		return func() {
 			_ = tx.Commit(context.Background())

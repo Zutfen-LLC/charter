@@ -479,6 +479,16 @@ func (s *SyntheticInspection) resolveIntent(ctx context.Context, tenant string, 
 	if err := tx.QueryRow(ctx, `SELECT true FROM tenants WHERE id=$1 FOR NO KEY UPDATE`, tenant).Scan(&locked); err != nil {
 		return
 	}
+	// The recheck advisory lock: taken INSIDE the tenant-locked
+	// transaction before the authority recheck. A control-owner fence
+	// that bypassed the row boundary (in-doubt prepared state) holds
+	// this advisory across its authority append, so the recheck either
+	// waits for that append to land (and then aborts on the active
+	// fence) or the fence waits for this transaction's whole
+	// recheck-to-Phase-1 window (and linearizes after the commit).
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, tenant); err != nil {
+		return
+	}
 	m, err := readAuthorityMarkers(ctx, tx, tenant)
 	if err != nil || m.position != m.acked {
 		return // pending work exists: handled by the forwarding pass

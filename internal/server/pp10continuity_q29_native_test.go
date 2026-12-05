@@ -674,3 +674,141 @@ func TestPP10Q29PreparedHolderWithQueuedResolverFailsClosedNative(t *testing.T) 
 		t.Fatalf("retried admission did not become the active owner: %v", err)
 	}
 }
+
+// TestPP10Q29LateResolverBlockedUntilFenceLandsNative is the deterministic
+// late-arriving-resolver regression the 6116853 reviews required: a
+// prepared transaction holds the tenant row with NO queued waiters, the
+// admission classifies exactly that state and holds the tenant's recheck
+// advisory lock across its authority append (parked at the AC transport),
+// a resolver arrives AFTER the zero-waiter classification and queues on
+// the row, the prepared transaction resolves while the append is still
+// in flight — and the resolver cannot enter its recheck window: it
+// blocks on the advisory until the append lands, after which its
+// in-transaction recheck observes the active fence and aborts. No Phase
+// 1 commit can land under the fence, with no reliance on relative
+// round-trip latency.
+func TestPP10Q29LateResolverBlockedUntilFenceLandsNative(t *testing.T) {
+	r := newPP10NativeDrillRig(t)
+	fx := pp10SupplementFixture(t, r)
+	surfaces := pp10AllSurfaces(t, fx)
+	member := pp10SurfaceByID(t, surfaces, "M")
+	intent := "q29-late-resolver"
+	pp10AppendSyntheticIntent(t, fx, intent, member.Grant)
+	svc, err := recovery.NewService(fx.operator, fx.guarded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(fx.http.ctx, 60*time.Second)
+	defer cancel()
+	tenant := fx.http.e.tenant
+	before := pp10DelayedState(t, fx, member.Grant)
+	// The in-doubt holder: a prepared transaction locking the tenant row,
+	// with no queued waiters at classification time.
+	prepared, err := fx.http.records.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(prepared.Release)
+	if _, err := prepared.Exec(ctx, `BEGIN`); err != nil {
+		t.Fatal(err)
+	}
+	var held bool
+	if err := prepared.QueryRow(ctx, `SELECT true FROM tenants WHERE id=$1 FOR NO KEY UPDATE`, tenant).Scan(&held); err != nil {
+		t.Fatal(err)
+	}
+	gid := "q29-late-resolver-" + tenant
+	if _, err := prepared.Exec(ctx, "PREPARE TRANSACTION '"+gid+"'"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		var present bool
+		if fx.http.records.QueryRow(context.Background(), `SELECT EXISTS(SELECT 1 FROM pg_prepared_xacts WHERE gid=$1)`, gid).Scan(&present) == nil && present {
+			_, _ = fx.http.records.Exec(context.Background(), "ROLLBACK PREPARED '"+gid+"'")
+		}
+	})
+	// Park the admission's authority append at the AC transport.
+	pause := &pp10AppendPause{base: r.transport, kind: authority.KindRecoveryAdmission, arrived: make(chan authority.AppendRequest, 1), stored: make(chan struct{}), release: make(chan struct{}), result: make(chan int, 1)}
+	fx.operatorTransport.Use(pause)
+	t.Cleanup(func() { fx.operatorTransport.Use(r.transport) })
+	type admissionResult struct {
+		id  string
+		gen uint64
+		err error
+	}
+	admissionDone := make(chan admissionResult, 1)
+	go func() {
+		id, gen, err := svc.Admission(ctx, tenant)
+		admissionDone <- admissionResult{id: id, gen: gen, err: err}
+	}()
+	// The admission has classified the zero-waiter prepared state, holds
+	// the recheck advisory, and its append is parked in flight.
+	select {
+	case <-pause.arrived:
+	case <-time.After(15 * time.Second):
+		t.Fatal("admission append never reached the transport")
+	}
+	// The LATE resolver arrives after the classification and queues on
+	// the tenant row behind the prepared holder.
+	gate := records.NewAuthorityGate(fx.serving)
+	if err := gate.Startup(ctx); err != nil {
+		t.Fatalf("authority gate startup: %v", err)
+	}
+	inspection, err := records.NewGatedSyntheticInspectionStore(ctx, fx.http.service, fx.http.fixture.readback, gate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolverDone := make(chan struct{})
+	go func() {
+		defer close(resolverDone)
+		inspection.ResolveOutstanding(ctx, tenant)
+	}()
+	pp10ObserveRowWaiters(t, ctx, fx, 1, "late resolver queued behind the prepared holder")
+	// The prepared transaction resolves while the append is still in
+	// flight: the resolver acquires the row and must then block on the
+	// advisory the admission holds across its append.
+	if _, err := fx.http.records.Exec(ctx, "ROLLBACK PREPARED '"+gid+"'"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	blocked := false
+	for time.Now().Before(deadline) {
+		var advisoryWaiters int
+		if err := fx.guarded.QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND granted=false AND pid IS NOT NULL`).Scan(&advisoryWaiters); err == nil && advisoryWaiters > 0 {
+			blocked = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !blocked {
+		t.Fatal("late resolver never blocked on the recheck advisory while the fence append was in flight")
+	}
+	// Release the append: the fence lands, the admission completes, and
+	// only then is the advisory released to the resolver, whose recheck
+	// now observes the active fence and aborts.
+	close(pause.release)
+	var res admissionResult
+	select {
+	case res = <-admissionDone:
+	case <-time.After(15 * time.Second):
+		t.Fatal("admission never completed after the append was released")
+	}
+	if res.err != nil {
+		t.Fatalf("admission did not fence over the prepared state: %v", res.err)
+	}
+	select {
+	case <-resolverDone:
+	case <-time.After(15 * time.Second):
+		t.Fatal("late resolver did not terminate")
+	}
+	after := pp10DelayedState(t, fx, member.Grant)
+	if after.Pending != before.Pending || after.Revoked != before.Revoked || after.Position != before.Position || after.Acknowledged != before.Acknowledged {
+		t.Fatalf("late resolver committed Phase 1 under the fence: before=%+v after=%+v", before, after)
+	}
+	owner, err := fx.operator.Head(ctx, tenant)
+	if err != nil || owner.ControlSlot.Kind != "recovery" || owner.ControlSlot.ID != res.id || owner.ControlSlot.Generation != res.gen {
+		t.Fatalf("admission did not become the active owner: %v", err)
+	}
+	if len(owner.UnresolvedIntents) != 1 || owner.UnresolvedIntents[0] != intent {
+		t.Fatalf("late resolver disturbed the unresolved intent: %v", owner.UnresolvedIntents)
+	}
+}
