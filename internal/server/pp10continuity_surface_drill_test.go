@@ -285,15 +285,6 @@ func pp10SurfaceByID(t *testing.T, surfaces []pp10Surface, id string) pp10Surfac
 	return pp10Surface{}
 }
 
-func pp10RefusalUnknowns(t *testing.T, fx *pp10ContinuityFixture) int {
-	t.Helper()
-	var n int
-	if err := fx.http.records.QueryRow(fx.http.ctx, `SELECT count(*) FROM synthetic_recovery_audit WHERE tenant_id=$1 AND action='refusal' AND outcome='unknown'`, fx.http.e.tenant).Scan(&n); err != nil {
-		t.Fatal(err)
-	}
-	return n
-}
-
 func pp10SurfaceOutcomes(t *testing.T, fx *pp10ContinuityFixture, s pp10Surface, outcome string) int {
 	t.Helper()
 	var n int

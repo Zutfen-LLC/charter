@@ -233,3 +233,14 @@ func pp10FixtureCounts(t *testing.T, f *membershipHTTP) pp10AuditCounts {
 	c.Allow = q("synthetic_membership_audit", " AND outcome='allow'")
 	return c
 }
+
+// Shared by the native matrix and physical drill, so it must not depend on
+// the pp10drill build tag.
+func pp10RefusalUnknowns(t *testing.T, fx *pp10ContinuityFixture) int {
+	t.Helper()
+	var n int
+	if err := fx.http.records.QueryRow(fx.http.ctx, `SELECT count(*) FROM synthetic_recovery_audit WHERE tenant_id=$1 AND action='refusal' AND outcome='unknown'`, fx.http.e.tenant).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}

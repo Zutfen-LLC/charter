@@ -1,3 +1,6 @@
+//go:build pp10continuity && pp10drill
+
+// SPDX-License-Identifier: Apache-2.0
 package server
 
 import (
@@ -21,6 +24,7 @@ func TestPP10Q30ACKLossInterleaveNative(t *testing.T) {
 	r := newPP10NativeDrillRig(t)
 	fx := newPP10DrillFixture(t, r, r.lineage)
 	original := fx.operator
+	surfaces := pp10AllSurfaces(t, fx)
 	target, disabledEpoch := pp10Q30PrepareDisabledUser(t, fx)
 	priorImage := pp10Q30ImageState(t, fx, target)
 
@@ -111,7 +115,7 @@ func TestPP10Q30ACKLossInterleaveNative(t *testing.T) {
 	if err != nil || finalHead.CompletionRoot != completionRoot || finalHead.AuthorityHead != advanced.AuthorityHead {
 		t.Fatalf("Q-30 completion root/frontier changed after exact retry: %v", err)
 	}
-	for _, surface := range pp10AllSurfaces(t, fx) {
+	for _, surface := range surfaces {
 		pp10SurfaceRead(t, fx, surface, http.StatusOK)
 	}
 }
@@ -138,10 +142,35 @@ func TestPP10ChainPauseOnlyFirstResponse(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(string(rune('0' + n)))), Request: req}, nil
 	})
 	pause := &pp10ChainPause{base: base, arrived: make(chan struct{}), release: make(chan struct{})}
+	requestCtx, cancelRequests := context.WithCancel(context.Background())
 	request := func() *http.Request {
-		return &http.Request{Method: http.MethodGet, URL: mustURL(t, "http://ac/chain"), Header: make(http.Header), Body: http.NoBody}
+		return (&http.Request{Method: http.MethodGet, URL: mustURL(t, "http://ac/chain"), Header: make(http.Header), Body: http.NoBody}).WithContext(requestCtx)
 	}
 	firstDone := make(chan error, 1)
+	secondDone := make(chan error, 1)
+	firstJoined, secondJoined, secondStarted := false, false, false
+	t.Cleanup(func() {
+		cancelRequests()
+		select {
+		case <-pause.release:
+		default:
+			close(pause.release)
+		}
+		if !firstJoined {
+			select {
+			case <-firstDone:
+			case <-time.After(5 * time.Second):
+				t.Error("first chain worker cleanup did not join")
+			}
+		}
+		if secondStarted && !secondJoined {
+			select {
+			case <-secondDone:
+			case <-time.After(5 * time.Second):
+				t.Error("second chain worker cleanup did not join")
+			}
+		}
+	})
 	go func() {
 		response, err := pause.RoundTrip(request())
 		if response != nil {
@@ -154,7 +183,7 @@ func TestPP10ChainPauseOnlyFirstResponse(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("first /chain response did not reach pause")
 	}
-	secondDone := make(chan error, 1)
+	secondStarted = true
 	go func() {
 		response, err := pause.RoundTrip(request())
 		if response != nil {
@@ -164,6 +193,7 @@ func TestPP10ChainPauseOnlyFirstResponse(t *testing.T) {
 	}()
 	select {
 	case err := <-secondDone:
+		secondJoined = true
 		if err != nil {
 			t.Fatalf("second /chain request failed: %v", err)
 		}
@@ -173,6 +203,7 @@ func TestPP10ChainPauseOnlyFirstResponse(t *testing.T) {
 	close(pause.release)
 	select {
 	case err := <-firstDone:
+		firstJoined = true
 		if err != nil {
 			t.Fatalf("first /chain request failed: %v", err)
 		}
@@ -194,6 +225,17 @@ func TestPP10ChainPauseOnlyFirstResponse(t *testing.T) {
 	}), arrived: make(chan struct{}), release: make(chan struct{})}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancelDone := make(chan error, 1)
+	cancelJoined := false
+	t.Cleanup(func() {
+		cancel()
+		if !cancelJoined {
+			select {
+			case <-cancelDone:
+			case <-time.After(5 * time.Second):
+				t.Error("cancelled chain worker cleanup did not join")
+			}
+		}
+	})
 	go func() { _, err := cancelPause.RoundTrip(request().WithContext(ctx)); cancelDone <- err }()
 	select {
 	case <-cancelPause.arrived:
@@ -203,6 +245,7 @@ func TestPP10ChainPauseOnlyFirstResponse(t *testing.T) {
 	cancel()
 	select {
 	case err := <-cancelDone:
+		cancelJoined = true
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("cancel result = %v", err)
 		}
