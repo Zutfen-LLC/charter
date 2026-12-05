@@ -8,22 +8,22 @@ import "encoding/json"
 // a later attestation and thereby bound by that attestation's new S6 receipt
 // and audit; it never manufactures the missing historical rows.
 type HistoricalCompletionBridge struct {
-	Version                 string                              `json:"version"`
-	CurrentProjectedDigest  Digest                              `json:"current_projected_digest"`
-	Completions             []HistoricalCompletionBridgeEntry `json:"completions"`
+	Version                string                            `json:"version"`
+	CurrentProjectedDigest Digest                            `json:"current_projected_digest"`
+	Completions            []HistoricalCompletionBridgeEntry `json:"completions"`
 }
 
 type HistoricalCompletionBridgeEntry struct {
-	RecoveryID             string `json:"recovery_id"`
-	FenceID                string `json:"fence_id"`
-	AttestationPosition    uint64 `json:"attestation_position"`
-	AttestationDigest      Digest `json:"attestation_digest"`
-	CompletionSlot     uint64 `json:"completion_slot"`
-	CompletionDigest       Digest `json:"completion_digest"`
-	CompletionReceipt      Digest `json:"completion_receipt"`
-	CompletionRoot         Digest `json:"completion_root"`
-	ReplayHistoryDigest    Digest `json:"replay_history_digest"`
-	PostRecoveryDigest     Digest `json:"post_recovery_digest"`
+	RecoveryID          string `json:"recovery_id"`
+	FenceID             string `json:"fence_id"`
+	AttestationPosition uint64 `json:"attestation_position"`
+	AttestationDigest   Digest `json:"attestation_digest"`
+	CompletionSlot      uint64 `json:"completion_slot"`
+	CompletionDigest    Digest `json:"completion_digest"`
+	CompletionReceipt   Digest `json:"completion_receipt"`
+	CompletionRoot      Digest `json:"completion_root"`
+	ReplayHistoryDigest Digest `json:"replay_history_digest"`
+	PostRecoveryDigest  Digest `json:"post_recovery_digest"`
 }
 
 // CompletionReceiptDigest binds the immutable pre-root completion identity.

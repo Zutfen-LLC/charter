@@ -517,13 +517,14 @@ func verifiedHistoricalBridgePositions(chain []authority.Record, want map[uint64
 				return nil, errors.New("historical bridge prior post-state or completion record mismatch")
 			}
 			replayDigest, digested := replayDigests[entry.AttestationPosition]
-			if !digested || replayDigest != entry.ReplayHistoryDigest { return nil, errors.New("historical bridge replay history mismatch") }
+			if !digested || replayDigest != entry.ReplayHistoryDigest {
+				return nil, errors.New("historical bridge replay history mismatch")
+			}
 			bridged[entry.AttestationPosition] = true
 		}
 	}
 	return bridged, nil
 }
-
 
 // Startup is the I-5 constructor check: the AC must be reachable with the
 // pinned genesis; the constructor refuses otherwise (matching #71's

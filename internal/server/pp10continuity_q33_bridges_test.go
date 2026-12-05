@@ -18,8 +18,8 @@ import (
 	"testing"
 
 	"github.com/Zutfen-LLC/charter/internal/authority"
-	"github.com/Zutfen-LLC/charter/internal/recovery"
 	"github.com/Zutfen-LLC/charter/internal/records"
+	"github.com/Zutfen-LLC/charter/internal/recovery"
 )
 
 const pp10Q33AbsentGrant = "11111111-1111-4111-8111-111111111111"

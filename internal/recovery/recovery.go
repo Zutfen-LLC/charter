@@ -454,7 +454,9 @@ func verifyProjectedNoOp(ctx context.Context, tx pgx.Tx, chain []authority.Recor
 }
 
 func verifyHistoricalBridgeStep(ctx context.Context, tx pgx.Tx, tenant string, chain []authority.Record, recoveryID, fenceID string, step StepPlan) error {
-	if step.Operation != "historical_bridge" { return nil }
+	if step.Operation != "historical_bridge" {
+		return nil
+	}
 	if step.ID == "" || step.BeforeDigest == authority.ZeroDigest || step.BeforeDigest != step.AfterDigest || step.Apply != nil || step.IntentID != "" || step.Rationale != "authenticated_historical_completion_bridge" {
 		return errors.New("recovery: historical bridge step shape is invalid")
 	}
@@ -466,17 +468,38 @@ func verifyHistoricalBridgeStep(ctx context.Context, tx pgx.Tx, tenant string, c
 	var sourceRec *authority.Record
 	for i := range chain {
 		r := chain[i]
-		if r.Kind == authority.KindRecoveryFence { var p authority.RecoveryFencePayload; if json.Unmarshal(r.Payload,&p)==nil && p.RecoveryID==recoveryID && p.FenceID==fenceID { x:=p; fence=&x } }
-		if r.Position==source.AttestationPosition && r.Digest==source.AttestationDigest && r.Kind==authority.KindRecoveryAttestation { x:=r; sourceRec=&x }
+		if r.Kind == authority.KindRecoveryFence {
+			var p authority.RecoveryFencePayload
+			if json.Unmarshal(r.Payload, &p) == nil && p.RecoveryID == recoveryID && p.FenceID == fenceID {
+				x := p
+				fence = &x
+			}
+		}
+		if r.Position == source.AttestationPosition && r.Digest == source.AttestationDigest && r.Kind == authority.KindRecoveryAttestation {
+			x := r
+			sourceRec = &x
+		}
 	}
-	if fence==nil || sourceRec==nil || sourceRec.Position < fence.GapFrom || sourceRec.Position > fence.GapTo { return errors.New("recovery: historical bridge source is outside the captured gap") }
+	if fence == nil || sourceRec == nil || sourceRec.Position < fence.GapFrom || sourceRec.Position > fence.GapTo {
+		return errors.New("recovery: historical bridge source is outside the captured gap")
+	}
 	localReceipts, err := localReceiptPositions(ctx, tx, tenant)
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	bridgeJSON, err := buildHistoricalCompletionBridge(chain, step.BeforeDigest, localReceipts)
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	var bridge authority.HistoricalCompletionBridge
-	if json.Unmarshal(bridgeJSON,&bridge)!=nil { return errors.New("recovery: historical bridge evidence is malformed") }
-	for _, item := range bridge.Completions { if item==source.Bridge { return nil } }
+	if json.Unmarshal(bridgeJSON, &bridge) != nil {
+		return errors.New("recovery: historical bridge evidence is malformed")
+	}
+	for _, item := range bridge.Completions {
+		if item == source.Bridge {
+			return nil
+		}
+	}
 	return errors.New("recovery: historical bridge does not match authenticated completion and replay history")
 }
 
@@ -555,8 +578,18 @@ func (s *Service) Step(ctx context.Context, tenant, recoveryID, fenceID string, 
 	if step.Operation == "historical_bridge" {
 		var lockedFence authority.RecoveryFencePayload
 		found := false
-		for _, r := range chain { if r.Kind==authority.KindRecoveryFence { var p authority.RecoveryFencePayload; if json.Unmarshal(r.Payload,&p)==nil && p.RecoveryID==recoveryID && p.FenceID==fenceID { lockedFence=p; found=true } } }
-		if !found || step.BeforeDigest==authority.ZeroDigest || lockedFence.FenceID!=fenceID { return errors.New("recovery: historical bridge lacks active fence proof") }
+		for _, r := range chain {
+			if r.Kind == authority.KindRecoveryFence {
+				var p authority.RecoveryFencePayload
+				if json.Unmarshal(r.Payload, &p) == nil && p.RecoveryID == recoveryID && p.FenceID == fenceID {
+					lockedFence = p
+					found = true
+				}
+			}
+		}
+		if !found || step.BeforeDigest == authority.ZeroDigest || lockedFence.FenceID != fenceID {
+			return errors.New("recovery: historical bridge lacks active fence proof")
+		}
 	}
 	if prep == nil {
 		p, _, e := s.append(ctx, tenant, authority.KindReplayPrepare, 0, authority.Digest{}, prepPayload, bind)

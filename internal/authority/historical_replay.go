@@ -26,9 +26,9 @@ func HistoricalReplayDigest(chain []Record, recoveryID string, attestationPositi
 		return Digest{}, errors.New("historical attestation is absent")
 	}
 	type prepared struct {
-		record Record
+		record  Record
 		payload ReplayPreparePayload
-		order int
+		order   int
 	}
 	prepares := map[string]prepared{}
 	progresses := map[string]bool{}
