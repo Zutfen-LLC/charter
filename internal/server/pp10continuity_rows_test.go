@@ -321,6 +321,14 @@ func TestPP10ContinuityQualification(t *testing.T) {
 					len(headAfterApprove.UnresolvedIntents) != 0 {
 					t.Fatalf("Q-19 refused approve contract: body=%q audit=%+v head-before=%+v head-after=%+v", approveRefusal, pp10AuditDelta(afterApprove, beforeApprove), headBeforeApprove, headAfterApprove)
 				}
+				approveChain, err := fx.serving.Chain(fx.http.ctx, fx.http.e.tenant, headBeforeApprove.SlotHead)
+				if err != nil {
+					t.Fatal(err)
+				}
+				approveIntent, err := pp10GovernanceRefusalPair(approveChain, headBeforeApprove.SlotHead, fx.http.e.tenant, "approve", fx.http.e.users["carol"], "")
+				if err != nil {
+					t.Fatalf("Q-19 refused approval exact pair: %v", err)
+				}
 				var approveDenials int
 				if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT count(*) FROM synthetic_membership_audit WHERE tenant_id=$1 AND actor_id=$2 AND action='approve' AND outcome='deny' AND reason='independence'`, fx.http.e.tenant, fx.http.e.users["carol"]).Scan(&approveDenials); err != nil || approveDenials != 1 {
 					t.Fatalf("Q-19 approval refusal audit mismatch: count=%d err=%v", approveDenials, err)
@@ -355,6 +363,15 @@ func TestPP10ContinuityQualification(t *testing.T) {
 					len(headAfterRevoke.UnresolvedIntents) != 0 {
 					t.Fatalf("Q-19 refused revoke contract: body=%q audit=%+v head-before=%+v head-after=%+v", revokeRefusal, pp10AuditDelta(afterRevoke, beforeRevoke), headBeforeRevoke, headAfterRevoke)
 				}
+				revokeChain, err := fx.serving.Chain(fx.http.ctx, fx.http.e.tenant, headBeforeRevoke.SlotHead)
+				if err != nil {
+					t.Fatal(err)
+				}
+				revokeIntent, err := pp10GovernanceRefusalPair(revokeChain, headBeforeRevoke.SlotHead, fx.http.e.tenant, "revoke", fx.http.e.users["bob"], grant.ID)
+				if err != nil || revokeIntent == approveIntent {
+					t.Fatalf("Q-19 refused revocation exact distinct pair: approve=%q revoke=%q err=%v", approveIntent, revokeIntent, err)
+				}
+				t.Logf("PP10_GOVERNANCE_REFUSAL_PAIRS approve_intent=%s revoke_intent=%s exact_cancel_binding=true", approveIntent, revokeIntent)
 				var revokeDenials int
 				if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT count(*) FROM synthetic_membership_audit WHERE tenant_id=$1 AND actor_id=$2 AND action='revoke' AND outcome='deny' AND reason='authority'`, fx.http.e.tenant, fx.http.e.users["bob"]).Scan(&revokeDenials); err != nil || revokeDenials != 1 {
 					t.Fatalf("Q-19 revocation refusal audit mismatch: count=%d err=%v", revokeDenials, err)
