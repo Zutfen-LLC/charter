@@ -244,3 +244,29 @@ func pp10RefusalUnknowns(t *testing.T, fx *pp10ContinuityFixture) int {
 	}
 	return n
 }
+
+// pp10StaleImageRefusal is the exact refusal the Q-30 historical completion
+// readback must produce when its held snapshot cannot prove the current
+// acknowledged image (internal/recovery completion_binding.go). The Q-30
+// physical row and its native regressions must require this exact refusal;
+// nonce, authentication, transport, malformed-response and unrelated
+// recovery errors are not stale-image rejection evidence.
+const pp10StaleImageRefusal = "historical completion cannot prove current acknowledged image"
+
+// pp10IsStaleImageRefusal reports whether err is exactly the intended
+// stale-image refusal. Transport failures, authorization failures, malformed
+// responses, wrapped variants and unrelated recovery refusals are rejected.
+func pp10IsStaleImageRefusal(err error) bool {
+	return err != nil && err.Error() == pp10StaleImageRefusal
+}
+
+// pp10RequireStaleImageRefusal fails t unless err is exactly the intended
+// stale-image refusal, so arbitrary transport, nonce, authorization,
+// malformed-response or unrelated errors cannot satisfy the Q-30
+// stale-lookup assertion.
+func pp10RequireStaleImageRefusal(t *testing.T, err error, where string) {
+	t.Helper()
+	if !pp10IsStaleImageRefusal(err) {
+		t.Fatalf("%s did not produce the intended stale-image refusal %q: %v", where, pp10StaleImageRefusal, err)
+	}
+}

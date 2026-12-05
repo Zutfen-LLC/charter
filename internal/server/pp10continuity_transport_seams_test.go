@@ -101,9 +101,7 @@ func TestPP10Q30ACKLossInterleaveNative(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("Q-30 stale exact lookup did not finish after release")
 	}
-	if staleErr == nil || staleErr.Error() != "historical completion cannot prove current acknowledged image" || strings.Contains(strings.ToLower(staleErr.Error()), "nonce") || strings.Contains(strings.ToLower(staleErr.Error()), "unauthorized") {
-		t.Fatalf("Q-30 held snapshot did not produce the intended stale-snapshot refusal: %v", staleErr)
-	}
+	pp10RequireStaleImageRefusal(t, staleErr, "Q-30 held snapshot")
 	beforeRetry := pp10Q30ImageState(t, fx, target)
 	if err := svc.Complete(fx.http.ctx, fx.http.e.tenant, id, generation); err != nil {
 		t.Fatalf("Q-30 fresh exact completion retry: %v", err)

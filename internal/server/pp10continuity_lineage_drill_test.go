@@ -1490,9 +1490,10 @@ func drillRowQ30CompletionFrontier(t *testing.T, r *drillRig) string {
 	case <-time.After(10 * time.Second):
 		t.Fatal("Q-30 exact lookup did not finish after release")
 	}
-	if lookupErr == nil {
-		t.Fatal("Q-30 stale head/chain interleave was accepted without a coherent current read")
-	}
+	// The stale lookup must fail with the exact current-acknowledged-image
+	// refusal: a nonce, authentication, transport or malformed-response
+	// error at this point is not stale-image rejection evidence.
+	pp10RequireStaleImageRefusal(t, lookupErr, "Q-30 stale head/chain interleave")
 	if err := svc.Complete(fx.http.ctx, fx.http.e.tenant, rid, generation); err != nil {
 		t.Fatalf("Q-30 exact completion lookup after A+1/A+2: %v", err)
 	}
