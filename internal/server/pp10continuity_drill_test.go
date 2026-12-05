@@ -29,6 +29,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -332,13 +333,20 @@ func drillReconcile(t *testing.T, fx *pp10ContinuityFixture, stepID, grantTable,
 	}
 	h, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
 	var fenced *authority.APIError
-	if err != nil && !errors.As(err, &fenced) {
-		t.Fatalf("unproven recovery head read: %v", err)
+	if err != nil {
+		// A fenced serving lineage still receives its head snapshot by design
+		// (§5.4/§10: the gate classifies CLOSED_LINEAGE from the snapshot),
+		// so the designed response is an APIError that itself carries the
+		// snapshot; any other error shape (transport, or an APIError whose
+		// Head is absent, such as a genesis mismatch) remains a failure.
+		if !errors.As(err, &fenced) || fenced.Head == nil {
+			t.Fatalf("unproven recovery head read: %v", err)
+		}
+		if !reflect.DeepEqual(*fenced.Head, h) {
+			t.Fatalf("unproven recovery head snapshot disagrees with its fenced response: %v", err)
+		}
 	}
-	// A fenced serving lineage still receives its head snapshot by design
-	// (§5.4/§10: the gate classifies CLOSED_LINEAGE from the snapshot), so
-	// the forbidden marker itself is not a holding failure — the control
-	// slot in the returned snapshot must still show the exact owner.
+	// The control slot in the designed snapshot must still show the exact owner.
 	if !h.RecoveryActive || h.ControlSlot.ID != rid || h.ControlSlot.Generation != gen {
 		t.Fatalf("unproven recovery did not remain held by its exact owner: err=%v", err)
 	}
