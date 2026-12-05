@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/Zutfen-LLC/charter/internal/authority"
 	"github.com/Zutfen-LLC/charter/internal/records"
 	"github.com/Zutfen-LLC/charter/internal/recovery"
@@ -88,19 +90,61 @@ func pp10Q30AdvanceFrontier(t *testing.T, fx *pp10ContinuityFixture, target stri
 	return advanced
 }
 
-func pp10Q30ImageState(t *testing.T, fx *pp10ContinuityFixture, target string) string {
+// pp10Q30ImageState observes every durable table row and sequence value in the
+// owned fixture schema, not just authority/grant projections. The legacy target
+// argument is deliberately not a filter. No database values are printed.
+func pp10Q30ImageState(t *testing.T, fx *pp10ContinuityFixture, _ string) string {
 	t.Helper()
-	var raw string
-	if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT jsonb_build_array(
- (SELECT to_jsonb(p) FROM synthetic_authority_position p WHERE tenant_id=$1),
- (SELECT to_jsonb(u) FROM users u WHERE tenant_id=$1 AND id=$2),
- (SELECT jsonb_agg(to_jsonb(g) ORDER BY id) FROM synthetic_membership_grants g WHERE tenant_id=$1),
- (SELECT jsonb_agg(to_jsonb(g) ORDER BY id) FROM synthetic_read_grants g WHERE tenant_id=$1),
- (SELECT jsonb_agg(to_jsonb(g) ORDER BY id) FROM synthetic_inspection_requests g WHERE tenant_id=$1)
- )::text`, fx.http.e.tenant, target).Scan(&raw); err != nil {
+	tx, err := fx.http.e.st.DB.BeginTx(fx.http.ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
 		t.Fatal(err)
 	}
-	return raw
+	defer tx.Rollback(fx.http.ctx)
+	rows, err := tx.Query(fx.http.ctx, `SELECT n.nspname,c.relname,c.relkind::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=current_schema() AND c.relkind IN ('r','p','S') ORDER BY c.relname COLLATE "C"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type relation struct{ schema, name, kind string }
+	var relations []relation
+	for rows.Next() {
+		var r relation
+		if err := rows.Scan(&r.schema, &r.name, &r.kind); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		relations = append(relations, r)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := make(map[string]json.RawMessage, len(relations))
+	for _, r := range relations {
+		name := pgx.Identifier{r.schema, r.name}.Sanitize()
+		query := `SELECT COALESCE(jsonb_agg(to_jsonb(v) ORDER BY to_jsonb(v)::text COLLATE "C"),'[]'::jsonb)::text FROM ` + name + ` AS v`
+		if r.kind == "S" {
+			query = `SELECT jsonb_build_object('last_value',last_value,'is_called',is_called)::text FROM ` + name
+		}
+		var raw string
+		if err := tx.QueryRow(fx.http.ctx, query).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		state[r.kind+":"+r.name] = json.RawMessage(raw)
+	}
+	for _, required := range []string{"r:audit_log", "r:synthetic_recovery_audit", "r:synthetic_recovery_steps", "r:synthetic_control_acknowledgments", "r:synthetic_authority_position", "S:audit_log_id_seq"} {
+		if _, ok := state[required]; !ok {
+			t.Fatalf("durable snapshot missing required relation %s", required)
+		}
+	}
+	raw, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(fx.http.ctx); err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
 }
 
 func pp10Q30CheckUserState(t *testing.T, fx *pp10ContinuityFixture, target string, disabled bool, epoch int64) {
@@ -145,7 +189,13 @@ func TestPP10Q30ActualApprovalReenableFrontier(t *testing.T) {
 		t.Fatalf("Q30 exact historical completion lookup after A+1/A+2: %v", err)
 	}
 	if pp10Q30ImageState(t, fx, target) != beforeRetry {
-		t.Fatal("Q30 exact historical retry changed authority/grants/user state")
+		t.Fatal("Q30 exact historical retry changed fixture-schema table rows or sequence values")
+	}
+	if err := svc.Complete(fx.http.ctx, fx.http.e.tenant, id, generation+1); err == nil {
+		t.Fatal("Q30 wrong-generation historical retry was not refused")
+	}
+	if pp10Q30ImageState(t, fx, target) != beforeRetry {
+		t.Fatal("Q30 refused historical retry changed fixture-schema table rows or sequence values")
 	}
 	for _, surface := range surfaces {
 		pp10SurfaceRead(t, fx, surface, http.StatusOK)

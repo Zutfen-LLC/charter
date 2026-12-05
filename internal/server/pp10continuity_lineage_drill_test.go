@@ -1384,7 +1384,7 @@ func drillRowQ30CompletionFrontier(t *testing.T, r *drillRig) string {
 		t.Fatal("Q-30 historical completion accepted the same-A restored image against the advanced AC frontier")
 	}
 	if pp10Q30ImageState(t, fx, target) != beforeA {
-		t.Fatal("Q-30 same-A refusal changed authority/grants/user state")
+		t.Fatal("Q-30 same-A refusal changed fixture-schema table rows or sequence values")
 	}
 	pp10Q30CheckUserState(t, fx, target, true, disabledEpoch)
 	for _, surface := range surfaces {
@@ -1397,13 +1397,13 @@ func drillRowQ30CompletionFrontier(t *testing.T, r *drillRig) string {
 		t.Fatal("Q-30 historical completion accepted the later restored image against the advanced AC frontier")
 	}
 	if pp10Q30ImageState(t, fx, target) != beforeLater {
-		t.Fatal("Q-30 later-image refusal changed authority/grants/user state")
+		t.Fatal("Q-30 later-image refusal changed fixture-schema table rows or sequence values")
 	}
 	pp10Q30CheckUserState(t, fx, target, false, disabledEpoch+1)
 	for _, surface := range surfaces {
 		pp10SurfaceRead(t, fx, surface, http.StatusServiceUnavailable)
 	}
-	return "Q-30: actual admission barrier held LOGIN closed until C1-C8 requalification after durable completion ACK loss; exact lookup interleaved with real A+1 approval and A+2 guarded re-enable rejected the stale snapshot then succeeded on exact current read; completion_root carried unchanged; whole-directory rollback restored disabled A and explicitly enabled A+2 images, both stayed sanitized-503 against the newer AC head with byte-identical authority/grant/user state across refused completion and no automatic approval/re-enable"
+	return "Q-30: actual admission barrier held LOGIN closed until C1-C8 requalification after durable completion ACK loss; exact lookup interleaved with real A+1 approval and A+2 guarded re-enable rejected the stale snapshot then succeeded on exact current read; completion_root carried unchanged; whole-directory rollback restored disabled A and explicitly enabled A+2 images, both stayed sanitized-503 against the newer AC head with identical fixture-schema table rows and sequence values across refused completion and no automatic approval/re-enable"
 }
 
 func readApproveWithResult(t *testing.T, f *membershipHTTP, actor string, request records.SyntheticReadRequest) (records.SyntheticReadGrant, error) {
