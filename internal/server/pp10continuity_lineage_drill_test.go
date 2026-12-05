@@ -79,6 +79,73 @@ func lineageDrillSysID(t *testing.T, fx *pp10ContinuityFixture) string {
 	return id
 }
 
+type lineageDrainSource struct{ SystemID, Database, Schema string }
+
+func lineageDrillSource(t *testing.T, fx *pp10ContinuityFixture) lineageDrainSource {
+	t.Helper()
+	var source lineageDrainSource
+	if err := fx.guarded.QueryRow(fx.http.ctx, `SELECT system_identifier::text,current_database(),current_schema() FROM pg_control_system()`).Scan(&source.SystemID, &source.Database, &source.Schema); err != nil {
+		t.Fatal(err)
+	}
+	return source
+}
+
+type lineageDrainBinding struct {
+	SourceSystemID, SourceDatabase, SourceSchema string
+	TargetImage, ControlID, ControlKind          string
+	Generation                                   uint64
+	Lineage                                      authority.Digest
+}
+
+// constructLineageDrainEvidence proves the source receipt and target image are
+// separately bound before the trusted caller-attested handoff API is invoked.
+func constructLineageDrainEvidence(raw json.RawMessage, binding lineageDrainBinding) (handoff.DrainEvidence, error) {
+	var receipt pp10BarrierReceipt
+	if len(raw) == 0 || json.Unmarshal(raw, &receipt) != nil {
+		return handoff.DrainEvidence{}, fmt.Errorf("malformed positive-drain observation")
+	}
+	if binding.SourceSystemID == "" || binding.SourceDatabase == "" || binding.SourceSchema == "" || binding.TargetImage == "" || binding.ControlID == "" || binding.ControlKind != "handoff" || binding.Generation == 0 || binding.Lineage == authority.ZeroDigest {
+		return handoff.DrainEvidence{}, fmt.Errorf("incomplete positive-drain binding")
+	}
+	if receipt.SystemID != binding.SourceSystemID || receipt.Database != binding.SourceDatabase || receipt.Schema != binding.SourceSchema || receipt.Lineage != binding.Lineage || receipt.ControlID != binding.ControlID || receipt.ControlKind != binding.ControlKind || receipt.Generation != binding.Generation {
+		return handoff.DrainEvidence{}, fmt.Errorf("positive-drain source, lineage, or owner mismatch")
+	}
+	if receipt.PreparedRemaining != 0 || receipt.RemainingBackends != 0 || receipt.ReconnectSQLState != "28000" || receipt.SystemID == "" || receipt.Database == "" || receipt.Schema == "" || receipt.ServingRole == "" {
+		return handoff.DrainEvidence{}, fmt.Errorf("positive-drain terminal census incomplete")
+	}
+	for _, backend := range receipt.Backends {
+		if backend.PID <= 0 || backend.Outcome == "" {
+			return handoff.DrainEvidence{}, fmt.Errorf("positive-drain backend inventory lacks terminal outcome")
+		}
+	}
+	proof := struct {
+		Source struct {
+			SystemIdentifier  string               `json:"system_identifier"`
+			Database          string               `json:"database"`
+			Schema            string               `json:"schema"`
+			Lineage           authority.Digest     `json:"lineage"`
+			ServingRole       string               `json:"serving_role"`
+			Backends          []pp10DrainedBackend `json:"backends"`
+			PreparedRemaining int                  `json:"prepared_remaining"`
+			RemainingBackends int                  `json:"remaining_backends"`
+			ReconnectSQLState string               `json:"reconnect_sqlstate"`
+		} `json:"source"`
+		TargetImage string `json:"target_image"`
+		ControlID   string `json:"control_id"`
+		ControlKind string `json:"control_kind"`
+		Generation  uint64 `json:"generation"`
+	}{TargetImage: binding.TargetImage, ControlID: receipt.ControlID, ControlKind: receipt.ControlKind, Generation: receipt.Generation}
+	proof.Source.SystemIdentifier, proof.Source.Database, proof.Source.Schema = receipt.SystemID, receipt.Database, receipt.Schema
+	proof.Source.Lineage, proof.Source.ServingRole = receipt.Lineage, receipt.ServingRole
+	proof.Source.Backends, proof.Source.PreparedRemaining = receipt.Backends, receipt.PreparedRemaining
+	proof.Source.RemainingBackends, proof.Source.ReconnectSQLState = receipt.RemainingBackends, receipt.ReconnectSQLState
+	encoded, err := json.Marshal(proof)
+	if err != nil {
+		return handoff.DrainEvidence{}, err
+	}
+	return handoff.DrainEvidence{AdmissionBarrierVerified: true, Evidence: encoded, SystemIdentifier: binding.TargetImage, NoPreparedXacts: true, OldLineageDigest: binding.Lineage}, nil
+}
+
 func lineageDrillStartHandoff(t *testing.T, service *handoff.Service, ctx context.Context, tenant string, prior, next authority.Digest) (authority.HeadInfo, error) {
 	t.Helper()
 	err := service.Handoff(ctx, tenant, prior, next, handoff.DrainEvidence{})
@@ -101,12 +168,14 @@ func lineageDrillFinishHandoff(t *testing.T, fx, target *pp10ContinuityFixture, 
 	if proof.ControlKind != "handoff" || proof.ControlID != owner.ControlSlot.ID || proof.Generation != owner.ControlSlot.Generation || proof.Lineage != fx.lineage.Digest() || proof.PreparedRemaining != 0 || proof.RemainingBackends != 0 || proof.ReconnectSQLState != "28000" {
 		t.Fatal("handoff drain proof does not bind the exact old lineage, owner, and terminal backend census")
 	}
-	evidence := handoff.DrainEvidence{
-		AdmissionBarrierVerified: true,
-		SystemIdentifier:         lineageDrillSysID(t, target),
-		NoPreparedXacts:          true,
-		OldLineageDigest:         fx.lineage.Digest(),
-		Evidence:                 mustPP10JSON(t, proof),
+	source := lineageDrillSource(t, fx)
+	evidence, err := constructLineageDrainEvidence(mustPP10JSON(t, proof), lineageDrainBinding{
+		SourceSystemID: source.SystemID, SourceDatabase: source.Database, SourceSchema: source.Schema,
+		TargetImage: lineageDrillSysID(t, target), ControlID: owner.ControlSlot.ID, ControlKind: "handoff",
+		Generation: owner.ControlSlot.Generation, Lineage: fx.lineage.Digest(),
+	})
+	if err != nil {
+		t.Fatalf("handoff drain proof binding: %v", err)
 	}
 	if err := service.Handoff(fx.http.ctx, fx.http.e.tenant, fx.lineage.Digest(), next.Digest(), evidence); err != nil {
 		t.Fatalf("handoff after positive drain proof: %v", err)
@@ -236,6 +305,7 @@ func drillRowQ20LineageCopies(t *testing.T, r *drillRig) string {
 	}
 	owner, _ := lineageDrillStartHandoff(t, handoffService, fx.http.ctx, fx.http.e.tenant, fx.lineage.Digest(), next.Digest())
 	proof := lineageDrillFinishHandoff(t, fx, target, handoffService, next, owner)
+	lineageAssertGrantSourceTarget(t, fx, target, owner)
 	targetBefore := lineageDrillAllowSnapshot(t, target, currentSurfaces)
 	lineageDrillSurfaces(t, target, currentSurfaces, http.StatusOK)
 	lineageDrillAssertAllowDelta(t, target, currentSurfaces, targetBefore, 1)
@@ -513,6 +583,24 @@ func drillRowQ24O1LineageCommit(t *testing.T, r *drillRig) string {
 	if head, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant); err != nil || head.ControlSlot.ID != owner.ControlSlot.ID || head.PendingLineage != authority.ZeroDigest {
 		t.Fatalf("Q-24(b) handoff grant escaped before drain: err=%v", err)
 	}
+	// Before any positive drain, the target attempts a real fresh O1. The
+	// handoff owner must remain exact and neither image may commit an allow.
+	preDrainHead, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceAllowBefore, targetAllowBefore := fx.counts().Allow, target.counts().Allow
+	preDrain := target.http.send(target.http.ctx, "erin", http.MethodPost, membershipRevokePath(member.Grant), "")
+	if preDrain.Code != http.StatusServiceUnavailable || strings.Contains(preDrain.Body.String(), "protected fixture body") {
+		t.Fatalf("Q-24(b) target fresh O1 was not refused before drain: status=%d", preDrain.Code)
+	}
+	postDrainAttempt, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil || postDrainAttempt.ControlSlot.Kind != "handoff" || postDrainAttempt.ControlSlot.ID != owner.ControlSlot.ID || postDrainAttempt.ControlSlot.Generation != owner.ControlSlot.Generation || postDrainAttempt.SlotHead != preDrainHead.SlotHead || postDrainAttempt.PendingLineage != authority.ZeroDigest {
+		t.Fatalf("Q-24(b) pre-drain target O1 changed handoff owner/chain: head=%+v err=%v", postDrainAttempt.ControlSlot, err)
+	}
+	if fx.counts().Allow != sourceAllowBefore || target.counts().Allow != targetAllowBefore {
+		t.Fatalf("Q-24(b) target O1 committed an allow before positive drain: source=%d->%d target=%d->%d", sourceAllowBefore, fx.counts().Allow, targetAllowBefore, target.counts().Allow)
+	}
 	proof := pp10PositiveBarrier(t, fx, owner.ControlSlot.ID, owner.ControlSlot.Generation)
 	close(pause.release)
 	var paused *httptest.ResponseRecorder
@@ -524,10 +612,19 @@ func drillRowQ24O1LineageCommit(t *testing.T, r *drillRig) string {
 	if paused.Code != http.StatusServiceUnavailable || pp10SurfaceAllows(t, fx, member) != 0 {
 		t.Fatalf("Q-24(b) pre-drain gate evaluation escaped as an allow: status=%d", paused.Code)
 	}
-	evidence := handoff.DrainEvidence{AdmissionBarrierVerified: true, SystemIdentifier: lineageDrillSysID(t, target), NoPreparedXacts: true, OldLineageDigest: fx.lineage.Digest(), Evidence: mustPP10JSON(t, proof)}
+	source := lineageDrillSource(t, fx)
+	evidence, err := constructLineageDrainEvidence(mustPP10JSON(t, proof), lineageDrainBinding{
+		SourceSystemID: source.SystemID, SourceDatabase: source.Database, SourceSchema: source.Schema,
+		TargetImage: lineageDrillSysID(t, target), ControlID: owner.ControlSlot.ID, ControlKind: "handoff",
+		Generation: owner.ControlSlot.Generation, Lineage: fx.lineage.Digest(),
+	})
+	if err != nil {
+		t.Fatalf("Q-24(b) source/target drain binding: %v", err)
+	}
 	if err := handoffService.Handoff(fx.http.ctx, fx.http.e.tenant, fx.lineage.Digest(), next.Digest(), evidence); err != nil {
 		t.Fatalf("Q-24(b) handoff after drain: %v", err)
 	}
+	lineageAssertGrantSourceTarget(t, fx, target, owner)
 	close(delayedPause.release)
 	select {
 	case appendErr := <-delayedDone:
@@ -704,7 +801,16 @@ func (p *pp10AppendOrder) RoundTrip(request *http.Request) (*http.Response, erro
 	if err := json.Unmarshal(body, &appendRequest); err != nil {
 		return nil, err
 	}
-	if appendRequest.Kind != authority.KindRecoveryAdmission && appendRequest.Kind != authority.KindLineageFence {
+	var contender authority.Kind
+	switch p.winner {
+	case authority.KindCancel:
+		contender = authority.KindRecoveryAdmission
+	case authority.KindRecoveryAdmission:
+		contender = authority.KindLineageFence
+	case authority.KindLineageFence:
+		contender = authority.KindRecoveryAdmission
+	}
+	if appendRequest.Kind != p.winner && appendRequest.Kind != contender {
 		return p.base.RoundTrip(request)
 	}
 	p.arrived <- appendRequest.Kind
@@ -792,7 +898,54 @@ func drillRowQ29SharedControlCAS(t *testing.T, r *drillRig) string {
 	missing := "00000000-0000-4000-8000-000000000029"
 	intent := "q29-resolution-first"
 	intentRecord := pp10AppendSyntheticIntent(t, resolved, intent, missing)
-	pp10SurfaceRead(t, resolved, surfaces[0], http.StatusServiceUnavailable)
+	order := &pp10AppendOrder{base: r.transport, winner: authority.KindCancel, arrived: make(chan authority.Kind, 2), both: make(chan struct{}), winnerDone: make(chan struct{})}
+	resolved.serving = authority.NewClient(r.acURL, resolved.genesis.DeploymentID, resolved.genesis.GenesisDigest, resolved.vk, order).WithLineage(resolved.lineage)
+	resolved.operator = pp10NewOperatorClient(r, resolved, order)
+	lineageDrillStart(t, resolved, resolved.lineage)
+	resolveSvc, err := recovery.NewService(resolved.operator, resolved.guarded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resolveID string
+	var resolveGen uint64
+	var admissionErr error
+	admissionDone := make(chan struct{})
+	go func() {
+		resolveID, resolveGen, admissionErr = resolveSvc.Admission(resolved.http.ctx, resolved.http.e.tenant)
+		close(admissionDone)
+	}()
+	readDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		readDone <- resolved.http.send(resolved.http.ctx, "alice", http.MethodGet, surfaces[0].Path, "")
+	}()
+	seen := map[authority.Kind]bool{}
+	for range 2 {
+		select {
+		case kind := <-order.arrived:
+			seen[kind] = true
+		case <-time.After(10 * time.Second):
+			t.Fatal("Q-29 resolution-first contenders did not both reach the transport barrier")
+		}
+	}
+	if !seen[authority.KindCancel] || !seen[authority.KindRecoveryAdmission] {
+		t.Fatalf("Q-29 resolution-first transport population=%v", seen)
+	}
+	select {
+	case <-admissionDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Q-29 resolution-first admission did not finish")
+	}
+	if admissionErr != nil {
+		t.Fatalf("Q-29 admission after resolution winner: %v", admissionErr)
+	}
+	select {
+	case response := <-readDone:
+		if response.Code == http.StatusOK || strings.Contains(response.Body.String(), "protected fixture body") {
+			t.Fatalf("Q-29 resolver returned protected output: status=%d", response.Code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Q-29 resolution-first read did not finish")
+	}
 	cancelCount := 0
 	chain, err := resolved.operator.Chain(resolved.http.ctx, resolved.http.e.tenant, 0)
 	if err != nil {
@@ -808,14 +961,6 @@ func drillRowQ29SharedControlCAS(t *testing.T, r *drillRig) string {
 	}
 	if cancelCount != 1 {
 		t.Fatalf("Q-29 resolution-first exact terminal cancel count=%d want=1", cancelCount)
-	}
-	resolveSvc, err := recovery.NewService(resolved.operator, resolved.guarded)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resolveID, resolveGen, err := resolveSvc.Admission(resolved.http.ctx, resolved.http.e.tenant)
-	if err != nil {
-		t.Fatal(err)
 	}
 	lineageDrillSurfaces(t, resolved, surfaces, http.StatusServiceUnavailable)
 	resolveCapture := pp10CompleteEmptyRecovery(t, resolved, resolveSvc, resolveID, resolveGen)
@@ -935,7 +1080,15 @@ func drillRowQ29SharedControlCAS(t *testing.T, r *drillRig) string {
 				t.Fatalf("Q-29 handoff-wins setup should retain the handoff fence and refuse absent proof: recovery=%v handoff=%v", recoveryErr, handoffErr)
 			}
 			proof := pp10PositiveBarrier(t, fx, head.ControlSlot.ID, head.ControlSlot.Generation)
-			evidence := handoff.DrainEvidence{AdmissionBarrierVerified: true, SystemIdentifier: lineageDrillSysID(t, target), NoPreparedXacts: true, OldLineageDigest: fx.lineage.Digest(), Evidence: mustPP10JSON(t, proof)}
+			source := lineageDrillSource(t, fx)
+			evidence, bindErr := constructLineageDrainEvidence(mustPP10JSON(t, proof), lineageDrainBinding{
+				SourceSystemID: source.SystemID, SourceDatabase: source.Database, SourceSchema: source.Schema,
+				TargetImage: lineageDrillSysID(t, target), ControlID: head.ControlSlot.ID, ControlKind: "handoff",
+				Generation: head.ControlSlot.Generation, Lineage: fx.lineage.Digest(),
+			})
+			if bindErr != nil {
+				t.Fatalf("Q-29 handoff source/target drain binding: %v", bindErr)
+			}
 			if err := handoffSvc.Handoff(fx.http.ctx, fx.http.e.tenant, fx.lineage.Digest(), next.Digest(), evidence); err != nil {
 				t.Fatalf("Q-29 handoff winner could not resume after positive drain: %v", err)
 			}
@@ -969,7 +1122,7 @@ func drillRowQ29SharedControlCAS(t *testing.T, r *drillRig) string {
 			}
 		}
 	}
-	return "Q-29: ordinary absent-revoke resolution won and its terminal cancel was in immutable recovery capture; recovery-first rejected delayed ordinary cancel and resolved only through prepared recovery progress; mixed recovery-admission/lineage-fence CAS was forced in both winner orders; stale old completion/grant retries were refused after terminal clearance and fresh ownership"
+	return "Q-29: ordinary absent-revoke resolution and recovery admission were both held pending at transport; the cancel won the authoritative CAS and its terminal record was included in immutable recovery capture; recovery-first rejected delayed ordinary cancel and resolved only through prepared recovery progress; mixed recovery-admission/lineage-fence CAS was forced in both winner orders; stale old completion/grant retries were refused after terminal clearance and fresh ownership"
 }
 
 func findTerminalPayload(t *testing.T, fx *pp10ContinuityFixture, kind authority.Kind, key, value string) json.RawMessage {
@@ -1012,6 +1165,34 @@ func findLineageGrant(t *testing.T, fx *pp10ContinuityFixture, id string, genera
 	}
 	t.Fatal("lineage grant for exact handoff owner not found")
 	return authority.Record{}, nil
+}
+
+func lineageAssertGrantSourceTarget(t *testing.T, fx, target *pp10ContinuityFixture, owner authority.HeadInfo) {
+	t.Helper()
+	_, raw := findLineageGrant(t, fx, owner.ControlSlot.ID, owner.ControlSlot.Generation)
+	var grant authority.LineageGrantPayload
+	if err := json.Unmarshal(raw, &grant); err != nil {
+		t.Fatal(err)
+	}
+	var proof struct {
+		Source struct {
+			SystemIdentifier string           `json:"system_identifier"`
+			Database         string           `json:"database"`
+			Schema           string           `json:"schema"`
+			Lineage          authority.Digest `json:"lineage"`
+		} `json:"source"`
+		TargetImage string `json:"target_image"`
+		ControlID   string `json:"control_id"`
+		ControlKind string `json:"control_kind"`
+		Generation  uint64 `json:"generation"`
+	}
+	if err := json.Unmarshal(grant.DrainEvidence, &proof); err != nil {
+		t.Fatalf("read back structured drain proof: %v", err)
+	}
+	source := lineageDrillSource(t, fx)
+	if grant.TargetImage != lineageDrillSysID(t, target) || proof.TargetImage != grant.TargetImage || proof.Source.SystemIdentifier != source.SystemID || proof.Source.Database != source.Database || proof.Source.Schema != source.Schema || proof.Source.Lineage != fx.lineage.Digest() || proof.ControlID != owner.ControlSlot.ID || proof.ControlKind != "handoff" || proof.Generation != owner.ControlSlot.Generation {
+		t.Fatalf("durable handoff grant lost independent source/target binding: target=%q proof=%+v", grant.TargetImage, proof)
+	}
 }
 
 type pp10DropCompletionACK struct {
