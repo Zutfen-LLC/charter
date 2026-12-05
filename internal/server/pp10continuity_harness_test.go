@@ -85,13 +85,19 @@ type pp10AuditCounts struct {
 }
 
 func newPP10ContinuityFixture(t *testing.T) *pp10ContinuityFixture {
+	t.Helper()
+	return newPP10ContinuityFixtureFromReads(t, newReadsHTTP(t))
+}
+
+// Organization policy is fixture input, fixed before authority bootstrap. This
+// helper does not edit or rebind an already acknowledged authority image.
+func newPP10ContinuityFixtureFromReads(t *testing.T, f *membershipHTTP) *pp10ContinuityFixture {
 	// Harness pools carry a charter_test_<schema> application name; the
 	// drain's idle census excludes them explicitly (production excludes
 	// nothing — see recovery.DrainIdleExcludePrefix).
 	recovery.DrainIdleExcludePrefix = "charter_test_"
 	t.Cleanup(func() { recovery.DrainIdleExcludePrefix = "" })
 	t.Helper()
-	f := newReadsHTTP(t)
 	dir := t.TempDir()
 	op, err := authority.GenerateOperatorKey()
 	if err != nil {
