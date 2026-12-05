@@ -706,7 +706,18 @@ func drillRowQ24O1LineageCommit(t *testing.T, r *drillRig) string {
 	second := target.http.grant(t, target.http.propose(t))
 	secondMember := pp10Surface{"M", membershipReadPath(target.http.e.p1, second.ID), second.ID, "synthetic_membership_audit", "use", "id"}
 	forward := pp10InstallAppendPause(t, target, r, authority.KindIntent, true)
-	baseline := target.counts().Allow
+	// Count only the read-action allow rows: the same-lineage revoke is
+	// itself a legitimate gated transition whose success audit
+	// (action='revoke', outcome='allow') must not be conflated with a
+	// queued release serving protected output.
+	allowUse := func() int {
+		var n int
+		if err := target.http.e.st.DB.QueryRow(target.http.ctx, `SELECT count(*) FROM synthetic_membership_audit WHERE tenant_id=$1 AND action='use' AND outcome='allow'`, target.http.e.tenant).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	baseline := allowUse()
 	revokeDone := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
 		revokeDone <- target.http.send(target.http.ctx, "erin", http.MethodPost, membershipRevokePath(second.ID), "")
@@ -748,8 +759,8 @@ func drillRowQ24O1LineageCommit(t *testing.T, r *drillRig) string {
 	case <-time.After(10 * time.Second):
 		t.Fatal("Q-24(c) release queued behind O1 did not terminate")
 	}
-	if readResponse.Code == http.StatusOK || strings.Contains(readResponse.Body.String(), "protected fixture body") || target.counts().Allow != baseline {
-		t.Fatalf("Q-24(c) release committed protected output after O1: status=%d allow_before=%d allow_after=%d", readResponse.Code, baseline, target.counts().Allow)
+	if readResponse.Code == http.StatusOK || strings.Contains(readResponse.Body.String(), "protected fixture body") || allowUse() != baseline {
+		t.Fatalf("Q-24(c) release committed protected output after O1: status=%d allow_before=%d allow_after=%d", readResponse.Code, baseline, allowUse())
 	}
 	var appendStatus int
 	select {
