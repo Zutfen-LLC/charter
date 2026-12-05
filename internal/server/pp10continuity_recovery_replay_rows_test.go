@@ -24,6 +24,18 @@ func init() {
 	pp10ContinuityRecoveryReplayRowDriver = pp10RecoveryReplayMatrixRow
 }
 
+// TestPP10Q33HistoricalBridgePositive is the executable Q33 producer-to-
+// consumer contract: a restored image with authenticated prior completion
+// history must complete through the guarded recovery service and reopen the
+// actual protected HTTP surfaces. The matrix row keeps its refusal controls.
+func TestPP10Q33HistoricalBridgePositive(t *testing.T) {
+	fx := newPP10ContinuityFixture(t)
+	row := pp10RecoveryRow33(t, fx, fx.counts())
+	if row.HTTPStatus != http.StatusOK || !row.ProtectedOutput {
+		t.Fatalf("Q33 historical bridge positive not qualified: status=%d protected_output=%t qualification=%q note=%s", row.HTTPStatus, row.ProtectedOutput, row.Qualification, row.Note)
+	}
+}
+
 func pp10RecoveryReplayMatrixRow(t *testing.T, fx *pp10ContinuityFixture, id string, before pp10AuditCounts) pp10ContinuityRow {
 	t.Helper()
 	switch id {
@@ -1317,31 +1329,32 @@ func pp10RecoveryRow33(t *testing.T, fx *pp10ContinuityFixture, before pp10Audit
 	if err := secondSvc.Step(fx.http.ctx, fx.http.e.tenant, secondID, secondCap.FenceID, attNoOp); err == nil {
 		t.Fatal("Q-33 historical attestation was accepted as an ordinary no-op")
 	}
-	pp10AssertClosedSurfaces(t, fx, surfaces)
+	if err := secondSvc.ReplayHistorical(fx.http.ctx, fx.http.e.tenant, secondID, secondCap.FenceID, historical.Position); err != nil {
+		t.Fatalf("Q-33 authenticated historical completion bridge: %v", err)
+	}
+	if err := secondSvc.Attest(fx.http.ctx, fx.http.e.tenant, secondID, secondCap.Generation); err != nil {
+		t.Fatalf("Q-33 attestation with historical bridge: %v", err)
+	}
+	if err := secondSvc.Complete(fx.http.ctx, fx.http.e.tenant, secondID, secondCap.Generation); err != nil {
+		t.Fatalf("Q-33 S6 completion with historical bridge: %v", err)
+	}
+	secondComplete := pp10AssertCompletedRecovery(t, fx, secondID, secondCap.Generation, secondCap.Gap)
+	if secondComplete.AttestationPosition == firstComplete.AttestationPosition {
+		t.Fatal("Q-33 new S6 receipt reused the historical attestation position")
+	}
+	// Compare the source-decision census before new legitimate protected
+	// reads append their own current-profile L/A decisions below.
 	if pp10Count(t, fx, `SELECT count(*) FROM synthetic_read_decisions WHERE tenant_id=$1`, fx.http.e.tenant) != decisionsBefore {
-		t.Fatal("Q-33 imported/fabricated source read-decision audits")
+		t.Fatal("Q-33 historical bridge imported or fabricated source read-decision audits")
 	}
-	chain, err := fx.operator.Chain(fx.http.ctx, fx.http.e.tenant, 0)
-	if err != nil {
-		t.Fatal(err)
+	for _, surface := range surfaces {
+		pp10SurfaceRead(t, fx, surface, http.StatusOK)
 	}
-	var newComplete bool
-	for _, rec := range chain {
-		if rec.Kind == authority.KindRecoveryComplete {
-			var p authority.RecoveryCompletePayload
-			if json.Unmarshal(rec.Payload, &p) == nil && p.RecoveryID == secondID {
-				newComplete = true
-			}
-		}
-	}
-	if newComplete {
-		t.Fatal("Q-33 refused historical bridge nevertheless appended completion")
-	}
-	row.Scenario, row.Readiness, row.HTTPStatus = "repeated recovery with prior attestation and missing local S6/step provenance", "closed; exact bridge required", http.StatusServiceUnavailable
+	row.Scenario, row.Readiness, row.HTTPStatus = "repeated recovery with prior attestation and missing local S6/step provenance", "historical exact post-state bridged into new committed S6 receipt", http.StatusOK
 	row.AuditDelta = pp10AuditDelta(fx.counts(), before)
-	row.ProtectedOutput = false
-	row.Qualification = "PARTIAL"
-	row.Note = "verified the prior attestation is in the new gap, replayed its authenticated omitted-source disposition as a distinct no-op receipt, refused to reinterpret the historical attestation as an ordinary no-op, kept M/I/L/A closed, and imported no source decision audits. The current in-process service has no authenticated superseding bridge for the removed historical local receipt/audit or prior narrowing/invalidation ledger, so the positive Q-33 bridge/replay path remains unqualified and no new attestation/completion was emitted."
+	row.ProtectedOutput = true
+	row.Qualification = "PASS"
+	row.Note = "the prior exact completion tuple/root and authenticated replay history were bridged into the new attestation, committed S6 receipt and completion audit; C8 accepted only that externally bound bridge, and all four protected HTTP surfaces reopened on the exact current image. Ordinary historical-attestation-as-no-op remains refused and no source read-decision audits were imported. Same-owner prepared retries reuse the exact prepared bridge plan; locally-receipted completions are never bridged so unrelated later governing changes cannot wedge later recoveries; one committed bridge supersedes multiple absent anchors while orphan bridges and tampered receipts keep C8 closed; a diverged current projected image refuses the bridge (pp10continuity_q33_bridges_test.go)."
 	return row
 }
 

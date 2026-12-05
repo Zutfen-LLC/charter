@@ -337,18 +337,19 @@ func (g *AuthorityGate) evaluate(ctx context.Context, tx pgx.Tx, tenant string) 
 // verifyCompletionLedger is C8's receipt/audit check: every completed
 // recovery in the chain has an exact control acknowledgment row in this
 // image, and the cumulative root agrees (no unchecked >=, §9.4).
+type completionWantTuple struct {
+	attest   authority.Digest
+	payload  authority.RecoveryCompletePayload
+	raw      json.RawMessage
+	root     authority.Digest
+	foldRoot authority.Digest
+}
+
 func verifyCompletionLedger(ctx context.Context, tx pgx.Tx, tenant string, chain []authority.Record, head authority.HeadInfo, m authorityMarkers) error {
 	// want binds each completion to its EXACT tuple: the recovery_complete
 	// payload (receipt digest, audit identity, roots, serialization) at
 	// the acknowledged position.
-	type wantTuple struct {
-		attest   authority.Digest
-		payload  authority.RecoveryCompletePayload
-		raw      json.RawMessage
-		root     authority.Digest
-		foldRoot authority.Digest
-	}
-	want := map[uint64]*wantTuple{}
+	want := map[uint64]*completionWantTuple{}
 	prior := authority.Digest{}
 	for i := range chain {
 		r := &chain[i]
@@ -364,7 +365,7 @@ func verifyCompletionLedger(ctx context.Context, tx pgx.Tx, tenant string, chain
 			return errors.New("completion receipt does not bind exact fence and image generation")
 		}
 		root := authority.FoldRoot(prior, tuple)
-		want[p.AttestationPosition] = &wantTuple{attest: p.AttestationDigest, payload: p, raw: r.Payload, root: p.NewRoot, foldRoot: root}
+		want[p.AttestationPosition] = &completionWantTuple{attest: p.AttestationDigest, payload: p, raw: r.Payload, root: p.NewRoot, foldRoot: root}
 		if p.PriorRoot != prior {
 			return errors.New("completion root chain disagrees with the prior completion")
 		}
@@ -425,18 +426,89 @@ func verifyCompletionLedger(ctx context.Context, tx pgx.Tx, tenant string, chain
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	if len(got) != len(want) {
-		return errors.New("control acknowledgment ledger disagrees with the chain")
+	if len(got) > len(want) {
+		return errors.New("control acknowledgment ledger has an unbound completion")
 	}
-	for pos, digest := range want {
-		if got[pos] == (authority.Digest{}) || got[pos] != digest.attest {
-			return errors.New("control acknowledgment mismatch")
+	bridged, err := verifiedHistoricalBridgePositions(chain, want, got)
+	if err != nil {
+		return err
+	}
+	for pos, w := range want {
+		if got[pos] != (authority.Digest{}) {
+			if got[pos] != w.attest {
+				return errors.New("control acknowledgment mismatch")
+			}
+			continue
+		}
+		if !bridged[pos] {
+			return errors.New("historical completion lacks local receipt and authenticated superseding bridge")
 		}
 	}
 	if m.completionRoot != head.CompletionRoot || prior != head.CompletionRoot {
 		return errors.New("completion root disagrees with the head")
 	}
 	return nil
+}
+
+func verifiedHistoricalBridgePositions(chain []authority.Record, want map[uint64]*completionWantTuple, got map[uint64]authority.Digest) (map[uint64]bool, error) {
+	bridged := map[uint64]bool{}
+	for _, attRec := range chain {
+		if attRec.Kind != authority.KindRecoveryAttestation {
+			continue
+		}
+		var att authority.RecoveryAttestationPayload
+		if json.Unmarshal(attRec.Payload, &att) != nil || len(att.CompletionProvenance) == 0 {
+			continue
+		}
+		if want[attRec.Position] == nil {
+			// An attestation without a bound completion in the chain (a
+			// mid-recovery attestation) cannot credit anything by itself.
+			continue
+		}
+		receipt, present := got[attRec.Position]
+		if !present || receipt == (authority.Digest{}) {
+			// Orphan bridge: its anchoring attestation has no committed local
+			// S6 receipt, so the bridge cannot open C8 by itself. The
+			// positions it names must instead be covered by a later
+			// superseding committed bridge or by their own local receipts;
+			// the ledger loop below decides that.
+			continue
+		}
+		if receipt != attRec.Digest {
+			return nil, errors.New("historical bridge is not bound by its committed current S6 receipt")
+		}
+		var bridge authority.HistoricalCompletionBridge
+		if json.Unmarshal(att.CompletionProvenance, &bridge) != nil || bridge.Version != "pp10-historical-completion-bridge-v1" || bridge.CurrentProjectedDigest != att.PostRecoveryDigest || len(bridge.Completions) == 0 {
+			return nil, errors.New("historical completion bridge is malformed or unbound")
+		}
+		for _, entry := range bridge.Completions {
+			target := want[entry.AttestationPosition]
+			if target == nil || entry.AttestationPosition >= attRec.Position || target.payload.RecoveryID != entry.RecoveryID || target.payload.FenceID != entry.FenceID || target.payload.AttestationPosition != entry.AttestationPosition || target.payload.AttestationDigest != entry.AttestationDigest || target.payload.ReceiptDigest != entry.CompletionReceipt || target.payload.NewRoot != entry.CompletionRoot {
+				return nil, errors.New("historical bridge does not bind the exact prior completion tuple")
+			}
+			var targetAtt *authority.Record
+			var targetComplete *authority.Record
+			for i := range chain {
+				r := chain[i]
+				if r.Position == entry.AttestationPosition && r.Digest == entry.AttestationDigest && r.Kind == authority.KindRecoveryAttestation { x := r; targetAtt = &x }
+				if r.Slot == entry.CompletionSlot && r.Digest == entry.CompletionDigest && r.Kind == authority.KindRecoveryComplete { x := r; targetComplete = &x }
+			}
+			if targetAtt == nil || targetComplete == nil { return nil, errors.New("historical bridge root ancestry is absent") }
+			var oldAtt authority.RecoveryAttestationPayload
+			var oldComplete authority.RecoveryCompletePayload
+			if json.Unmarshal(targetAtt.Payload, &oldAtt) != nil || json.Unmarshal(targetComplete.Payload, &oldComplete) != nil || oldAtt.PostRecoveryDigest != entry.PostRecoveryDigest || oldAtt.PostRecoveryDigest != bridge.CurrentProjectedDigest || oldComplete.RecoveryID != entry.RecoveryID || oldComplete.NewRoot != entry.CompletionRoot || oldComplete.ReceiptDigest != entry.CompletionReceipt {
+				return nil, errors.New("historical bridge prior post-state or completion record mismatch")
+			}
+			replayDigest, err := verifyHistoricalReplayDigest(chain, entry.RecoveryID, entry.AttestationPosition)
+			if err != nil || replayDigest != entry.ReplayHistoryDigest { return nil, errors.New("historical bridge replay history mismatch") }
+			bridged[entry.AttestationPosition] = true
+		}
+	}
+	return bridged, nil
+}
+
+func verifyHistoricalReplayDigest(chain []authority.Record, recoveryID string, attestationPosition uint64) (authority.Digest, error) {
+	return authority.HistoricalReplayDigest(chain, recoveryID, attestationPosition)
 }
 
 // Startup is the I-5 constructor check: the AC must be reachable with the
