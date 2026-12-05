@@ -41,16 +41,31 @@ func buildHistoricalCompletionBridge(chain []authority.Record, current authority
 	var bridge authority.HistoricalCompletionBridge
 	bridge.Version = "pp10-historical-completion-bridge-v1"
 	bridge.CurrentProjectedDigest = current
-	// One bounded pass: the attestation index and every recovery's
-	// replay-history digest, so per-completion resolution is a lookup
-	// instead of a chain rescan (near-linear in chain length).
+	// One bounded pass: the attestation index and the replay-history digests
+	// of exactly the receipt-absent completions being bridged (the set the
+	// original per-completion verification covered), so per-completion
+	// resolution is a lookup instead of a chain rescan (near-linear in chain
+	// length) without newly verifying unrelated recoveries.
 	attestationsByPosition := map[uint64]authority.Record{}
 	for i := range chain {
 		if chain[i].Kind == authority.KindRecoveryAttestation {
 			attestationsByPosition[chain[i].Position] = chain[i]
 		}
 	}
-	replayDigests, err := authority.HistoricalReplayDigests(chain)
+	targeted := map[string]bool{}
+	for i := range chain {
+		if chain[i].Kind != authority.KindRecoveryComplete {
+			continue
+		}
+		var completion authority.RecoveryCompletePayload
+		if json.Unmarshal(chain[i].Payload, &completion) != nil {
+			continue
+		}
+		if !localReceipts[completion.AttestationPosition] {
+			targeted[completion.RecoveryID] = true
+		}
+	}
+	replayDigests, err := authority.HistoricalReplayDigestsFor(chain, targeted)
 	if err != nil {
 		return nil, err
 	}

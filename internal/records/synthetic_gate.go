@@ -451,9 +451,12 @@ func verifyCompletionLedger(ctx context.Context, tx pgx.Tx, tenant string, chain
 }
 
 func verifiedHistoricalBridgePositions(chain []authority.Record, want map[uint64]*completionWantTuple, got map[uint64]authority.Digest) (map[uint64]bool, error) {
-	// One bounded pass builds the position/slot indexes and every recovery's
-	// replay-history digest, so bridge resolution stays near-linear in chain
-	// length instead of rescanning the chain per completion and per entry.
+	// One bounded pass builds the position/slot indexes and the replay-history
+	// digests of exactly the recoveries whose completions committed bridges
+	// name, so bridge resolution stays near-linear in chain length instead of
+	// rescanning the chain per completion and per entry. Recoveries outside
+	// that set are not verified here, exactly as the per-recovery verifier was
+	// only ever invoked for bridged entries.
 	attestationsByPosition := map[uint64]authority.Record{}
 	completionsBySlot := map[uint64]authority.Record{}
 	for i := range chain {
@@ -464,7 +467,31 @@ func verifiedHistoricalBridgePositions(chain []authority.Record, want map[uint64
 			completionsBySlot[chain[i].Slot] = chain[i]
 		}
 	}
-	replayDigests, err := authority.HistoricalReplayDigests(chain)
+	targeted := map[string]bool{}
+	for i := range chain {
+		if chain[i].Kind != authority.KindRecoveryAttestation {
+			continue
+		}
+		var att authority.RecoveryAttestationPayload
+		if json.Unmarshal(chain[i].Payload, &att) != nil || len(att.CompletionProvenance) == 0 {
+			continue
+		}
+		if want[chain[i].Position] == nil {
+			continue
+		}
+		receipt, present := got[chain[i].Position]
+		if !present || receipt == (authority.Digest{}) || receipt != chain[i].Digest {
+			continue
+		}
+		var bridge authority.HistoricalCompletionBridge
+		if json.Unmarshal(att.CompletionProvenance, &bridge) != nil {
+			continue
+		}
+		for _, entry := range bridge.Completions {
+			targeted[entry.RecoveryID] = true
+		}
+	}
+	replayDigests, err := authority.HistoricalReplayDigestsFor(chain, targeted)
 	if err != nil {
 		return nil, err
 	}

@@ -89,14 +89,16 @@ func HistoricalReplayDigest(chain []Record, recoveryID string, attestationPositi
 	return Digest(sha256.Sum256(material)), nil
 }
 
-// HistoricalReplayDigests verifies the prepared/progress history preceding
-// EVERY attestation in the chain in one bounded pass and returns each
-// recovery's replay-history digest keyed by its attestation position. The
-// semantics match HistoricalReplayDigest per recovery (including an empty
-// history digesting the empty material); the single traversal keeps bridge
-// validation linear in chain length instead of rescanning the prefix once
-// per completion. Callers must authenticate the chain.
-func HistoricalReplayDigests(chain []Record) (map[uint64]Digest, error) {
+// HistoricalReplayDigestsFor verifies the prepared/progress history
+// preceding the attestation of every recovery in `only` in one bounded pass
+// and returns each targeted recovery's replay-history digest keyed by its
+// attestation position. The semantics match calling HistoricalReplayDigest
+// once per targeted recovery (including an empty history digesting the empty
+// material); recoveries outside `only` are not verified, exactly as the
+// per-recovery callers never verified them. The single traversal keeps
+// bridge validation linear in chain length instead of rescanning the prefix
+// once per completion. Callers must authenticate the chain.
+func HistoricalReplayDigestsFor(chain []Record, only map[string]bool) (map[uint64]Digest, error) {
 	type history struct {
 		prepareDigest  map[string]Digest
 		preparePayload map[string]ReplayPreparePayload
@@ -121,6 +123,9 @@ func HistoricalReplayDigests(chain []Record) (map[uint64]Digest, error) {
 			var p ReplayPreparePayload
 			if json.Unmarshal(rec.Payload, &p) != nil {
 				return nil, errors.New("historical prepare is malformed")
+			}
+			if !only[p.RecoveryID] {
+				continue
 			}
 			h := state[p.RecoveryID]
 			if h == nil {
@@ -147,6 +152,9 @@ func HistoricalReplayDigests(chain []Record) (map[uint64]Digest, error) {
 			if json.Unmarshal(rec.Payload, &p) != nil {
 				return nil, errors.New("historical progress is malformed")
 			}
+			if !only[p.RecoveryID] {
+				continue
+			}
 			h := state[p.RecoveryID]
 			if h == nil {
 				return nil, errors.New("historical progress does not bind its exact prepare")
@@ -166,6 +174,9 @@ func HistoricalReplayDigests(chain []Record) (map[uint64]Digest, error) {
 			var att RecoveryAttestationPayload
 			if json.Unmarshal(rec.Payload, &att) != nil || att.RecoveryID == "" || att.Generation == 0 || att.FenceID == "" {
 				return nil, errors.New("historical attestation identity is invalid")
+			}
+			if !only[att.RecoveryID] {
+				continue
 			}
 			if attested[att.RecoveryID] {
 				return nil, errors.New("historical attestation identity is invalid")

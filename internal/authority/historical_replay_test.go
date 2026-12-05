@@ -132,7 +132,11 @@ func TestHistoricalReplayDigestsEquivalence(t *testing.T) {
 		position++
 		positions[spec.rid] = position - 1
 	}
-	got, err := HistoricalReplayDigests(chain)
+	all := map[string]bool{}
+	for rid := range positions {
+		all[rid] = true
+	}
+	got, err := HistoricalReplayDigestsFor(chain, all)
 	if err != nil {
 		t.Fatalf("one-pass traversal failed: %v", err)
 	}
@@ -179,7 +183,7 @@ func TestHistoricalReplayDigestsEquivalence(t *testing.T) {
 				bad = append(bad, bad[len(bad)-1])
 				renumberSlots(bad)
 			}
-			if _, err := HistoricalReplayDigests(bad); err == nil {
+			if _, err := HistoricalReplayDigestsFor(bad, map[string]bool{"r1": true, "r2": true, "r3": true}); err == nil {
 				t.Fatalf("%s tamper accepted by the one-pass verifier", field)
 			}
 		})
