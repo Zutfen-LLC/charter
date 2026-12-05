@@ -4,6 +4,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -358,6 +359,7 @@ func pp10SurfaceRowQ10(t *testing.T, r *drillRig) string {
 			if head.AuthorityHead >= beforeAcked {
 				t.Fatalf("AC rollback not behind acknowledged PostgreSQL image: head=%d acked=%d", head.AuthorityHead, beforeAcked)
 			}
+			pp10RequireGateState(t, fx, records.GateClosedConflict)
 			unknownBefore := pp10RefusalUnknowns(t, fx)
 			body := pp10SurfaceRead(t, fx, target, http.StatusServiceUnavailable)
 			if body != "{\"error\":\"unavailable\"}\n" || pp10RefusalUnknowns(t, fx) != unknownBefore+1 {
@@ -370,6 +372,7 @@ func pp10SurfaceRowQ10(t *testing.T, r *drillRig) string {
 			if afterPosition != beforePosition || afterAcked != beforeAcked {
 				t.Fatalf("Q-10 refusal rewrote markers: %d/%d -> %d/%d", beforePosition, beforeAcked, afterPosition, afterAcked)
 			}
+			pp10AssertUnchangedAuthorityHead(t, fx, head)
 		})
 	}
 	return "for each M/I/L/A an AC data-directory rollback restored head below PostgreSQL ack; release returned exact 503/+1 unknown with no allow and unchanged position/acked (local store replay or controller q10-ac-snapshot/q10-ac-restore markers)"
@@ -594,9 +597,14 @@ func pp10SurfaceRowQ09(t *testing.T, r *drillRig) string {
 				})
 			}
 			gate := records.NewAuthorityGate(fx.serving)
+			startupBefore := fx.counts()
 			if h, err := NewSyntheticProtectedReadsGated(fx.http.ctx, fx.http.e.auth.Verifier, fx.http.identity, fx.http.service, fx.http.fixture.readback, gate); h != nil || err == nil {
 				t.Fatal("startup composition accepted an unreachable AC")
 			}
+			if after := fx.counts(); after != startupBefore {
+				t.Fatalf("Q-09 startup refusal wrote audit: before=%+v after=%+v", startupBefore, after)
+			}
+			pp10RequireGateState(t, fx, records.GateClosedUnverified)
 			before := pp10SurfaceAllows(t, fx, target)
 			unknownBefore := pp10RefusalUnknowns(t, fx)
 			body := pp10SurfaceRead(t, fx, target, http.StatusServiceUnavailable)
@@ -639,10 +647,16 @@ func pp10SurfaceRowQ01(t *testing.T, r *drillRig) string {
 func pp10SurfaceRowQ14(t *testing.T, r *drillRig) string {
 	fx := pp10SupplementFixture(t, r)
 	surfaces := pp10AllSurfaces(t, fx)
+	pp10RequireGateState(t, fx, records.GateOpenCurrent)
+	head, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, surface := range surfaces {
 		for _, mode := range []string{"insert", "commit", "suppressed"} {
 			surface, mode := surface, mode
 			t.Run(surface.ID+"/"+mode, func(t *testing.T) {
+				pp10RequireGateState(t, fx, records.GateOpenCurrent)
 				pp10InstallAuditFault(t, fx, surface, mode)
 				before := pp10SurfaceAllows(t, fx, surface)
 				rowsBefore := pp10SurfaceAuditRows(t, fx, surface)
@@ -656,12 +670,14 @@ func pp10SurfaceRowQ14(t *testing.T, r *drillRig) string {
 				if rowsAfter := pp10SurfaceAuditRows(t, fx, surface); rowsAfter != rowsBefore {
 					t.Fatalf("%s %s fault left scoped audit rows: %d -> %d", surface.ID, mode, rowsBefore, rowsAfter)
 				}
+				pp10AssertUnchangedAuthorityHead(t, fx, head)
 			})
 		}
 	}
 	if _, err := fx.http.e.st.DB.Exec(fx.http.ctx, `UPDATE synthetic_authority_position SET position=position+1,acked_position=acked_position+1 WHERE tenant_id=$1`, fx.http.e.tenant); err != nil {
 		t.Fatal(err)
 	}
+	pp10RequireGateState(t, fx, records.GateClosedConflict)
 	// Serving inherits INSERT from its group role; revoking a direct grant
 	// does not make the sink unwritable. Fail the actual fixture-local sink.
 	if _, err := fx.http.e.st.DB.Exec(fx.http.ctx, `CREATE FUNCTION pp10_refusal_unwritable() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture refusal audit unwritable'; END $$;
@@ -678,8 +694,37 @@ func pp10SurfaceRowQ14(t *testing.T, r *drillRig) string {
 		if body != "{\"error\":\"unavailable\"}\n" || pp10SurfaceAllows(t, fx, surface) != allowBefore || pp10RefusalUnknowns(t, fx) != unknownBefore {
 			t.Fatalf("%s closed refusal with unwritable continuity audit was not signal-only: body=%q unknown=%d->%d", surface.ID, body, unknownBefore, pp10RefusalUnknowns(t, fx))
 		}
+		pp10AssertUnchangedAuthorityHead(t, fx, head)
 	}
 	return "M/I/L/A each returned exact sanitized 503 with no protected bytes/no durable allow for actual insert, deferred commit, and silent database suppression; with gate closed and refusal audit INSERT revoked, every path remained 503 with no durable refusal row (signal-only)"
+}
+
+// A refusal cannot bootstrap or repair authority from PostgreSQL. Verify the
+// complete authenticated head and signed chain, not counters alone.
+func pp10AssertUnchangedAuthorityHead(t *testing.T, fx *pp10ContinuityFixture, before authority.HeadInfo) {
+	t.Helper()
+	after, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := json.Marshal(after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(a, b) {
+		t.Fatal("refusal mutated authenticated AC head or bootstrapped from PostgreSQL")
+	}
+	chain, err := fx.serving.Chain(fx.http.ctx, fx.http.e.tenant, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.serving.VerifyChain(chain, after); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func pp10InstallAuditFault(t *testing.T, fx *pp10ContinuityFixture, surface pp10Surface, mode string) {
