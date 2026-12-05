@@ -535,7 +535,7 @@ func (s *SyntheticInspection) classifyIntent(ctx context.Context, tx pgx.Tx, ten
 		// could carry it onto a matter holding grants issued for it), and
 		// an already-applied remap stays closed.
 		var matter string
-		err := tx.QueryRow(ctx, `SELECT matter_id::text, coalesce(extract(epoch from protected_membership_epoch),-1) FROM projects WHERE tenant_id=$1 AND id=$2`, tenant, tr.GrantID).Scan(&matter, new(float64))
+		err := tx.QueryRow(ctx, `SELECT matter_id::text, coalesce(protected_membership_epoch::float8,-1) FROM projects WHERE tenant_id=$1 AND id=$2`, tenant, tr.GrantID).Scan(&matter, new(float64))
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "cancel", "subject_absent", nil
 		}
@@ -553,7 +553,7 @@ func (s *SyntheticInspection) classifyIntent(ctx context.Context, tx pgx.Tx, ten
 			return "stay_closed", "", nil
 		}
 		var epoch float64
-		if qerr := tx.QueryRow(ctx, `SELECT coalesce(extract(epoch from protected_membership_epoch),-1) FROM projects WHERE tenant_id=$1 AND id=$2`, tenant, tr.GrantID).Scan(&epoch); qerr == nil && epoch != before.Epoch {
+		if qerr := tx.QueryRow(ctx, `SELECT coalesce(protected_membership_epoch::float8,-1) FROM projects WHERE tenant_id=$1 AND id=$2`, tenant, tr.GrantID).Scan(&epoch); qerr == nil && epoch != before.Epoch {
 			return "stay_closed", "remap_before_state_drifted", nil
 		}
 		if before.MatterID == "" || matter != before.MatterID {
