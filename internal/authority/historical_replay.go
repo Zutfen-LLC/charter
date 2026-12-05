@@ -88,3 +88,113 @@ func HistoricalReplayDigest(chain []Record, recoveryID string, attestationPositi
 	}
 	return Digest(sha256.Sum256(material)), nil
 }
+
+// HistoricalReplayDigests verifies the prepared/progress history preceding
+// EVERY attestation in the chain in one bounded pass and returns each
+// recovery's replay-history digest keyed by its attestation position. The
+// semantics match HistoricalReplayDigest per recovery (including an empty
+// history digesting the empty material); the single traversal keeps bridge
+// validation linear in chain length instead of rescanning the prefix once
+// per completion. Callers must authenticate the chain.
+func HistoricalReplayDigests(chain []Record) (map[uint64]Digest, error) {
+	type history struct {
+		prepareDigest  map[string]Digest
+		preparePayload map[string]ReplayPreparePayload
+		prepareOrder   map[string]int
+		progressState  map[string]ReplayProgressPayload
+		material       []byte
+		nextIndex      uint64
+		predecessor    string
+	}
+	historyProgress := func(h *history, stepID string) bool { _, ok := h.progressState[stepID]; return ok }
+	state := map[string]*history{}
+	attested := map[string]bool{}
+	out := map[uint64]Digest{}
+	var previousSlot uint64
+	for order, rec := range chain {
+		if rec.Slot == 0 || rec.Slot <= previousSlot {
+			return nil, errors.New("historical chain slot ordering is invalid")
+		}
+		previousSlot = rec.Slot
+		switch rec.Kind {
+		case KindReplayPrepare:
+			var p ReplayPreparePayload
+			if json.Unmarshal(rec.Payload, &p) != nil {
+				return nil, errors.New("historical prepare is malformed")
+			}
+			h := state[p.RecoveryID]
+			if h == nil {
+				h = &history{prepareDigest: map[string]Digest{}, preparePayload: map[string]ReplayPreparePayload{}, prepareOrder: map[string]int{}, progressState: map[string]ReplayProgressPayload{}}
+				state[p.RecoveryID] = h
+			}
+			if rec.Position != 0 || rec.Digest == ZeroDigest || p.StepID == "" || p.BeforeDigest == ZeroDigest || p.AfterDigest == ZeroDigest || p.StepIndex != h.nextIndex || p.Predecessor != h.predecessor {
+				return nil, errors.New("historical prepare identity or predecessor is invalid")
+			}
+			if _, exists := h.preparePayload[p.StepID]; exists {
+				return nil, errors.New("historical prepare is duplicated")
+			}
+			if h.predecessor != "" && !historyProgress(h, h.predecessor) {
+				return nil, errors.New("historical predecessor has no terminal progress")
+			}
+			h.prepareDigest[p.StepID] = rec.Digest
+			h.preparePayload[p.StepID] = p
+			h.prepareOrder[p.StepID] = order
+			h.nextIndex++
+			h.predecessor = p.StepID
+			h.material = append(h.material, rec.Digest[:]...)
+		case KindReplayProgress:
+			var p ReplayProgressPayload
+			if json.Unmarshal(rec.Payload, &p) != nil {
+				return nil, errors.New("historical progress is malformed")
+			}
+			h := state[p.RecoveryID]
+			if h == nil {
+				return nil, errors.New("historical progress does not bind its exact prepare")
+			}
+			digest, prepared := h.prepareDigest[p.StepID]
+			payload, same := h.preparePayload[p.StepID]
+			if !prepared || !same || historyProgress(h, p.StepID) || order <= h.prepareOrder[p.StepID] || rec.Position != 0 || rec.Digest == ZeroDigest || p.PrepareDigest != digest || p.AfterDigest != payload.AfterDigest || p.IntentID != payload.SourceIntentID {
+				return nil, errors.New("historical progress does not bind its exact prepare")
+			}
+			bytes := append(append([]byte(nil), p.PrepareDigest[:]...), p.AfterDigest[:]...)
+			if p.ReceiptDigest != Digest(sha256.Sum256(bytes)) {
+				return nil, errors.New("historical progress receipt digest is invalid")
+			}
+			h.progressState[p.StepID] = p
+			h.material = append(h.material, rec.Digest[:]...)
+		case KindRecoveryAttestation:
+			var att RecoveryAttestationPayload
+			if json.Unmarshal(rec.Payload, &att) != nil || att.RecoveryID == "" || att.Generation == 0 || att.FenceID == "" {
+				return nil, errors.New("historical attestation identity is invalid")
+			}
+			if attested[att.RecoveryID] {
+				return nil, errors.New("historical attestation identity is invalid")
+			}
+			attested[att.RecoveryID] = true
+			h := state[att.RecoveryID]
+			if h == nil {
+				// An attestation with no replay steps digests the empty
+				// material, exactly as the per-recovery verifier does.
+				out[rec.Position] = Digest(sha256.Sum256(nil))
+				continue
+			}
+			for stepID, payload := range h.preparePayload {
+				if payload.FenceID != att.FenceID || payload.Generation != att.Generation {
+					return nil, errors.New("historical prepare identity or predecessor is invalid")
+				}
+				_ = stepID
+			}
+			for _, progress := range h.progressState {
+				if progress.Generation != att.Generation || progress.FenceID != att.FenceID {
+					return nil, errors.New("historical progress does not bind its exact prepare")
+				}
+			}
+			if len(h.preparePayload) != len(h.progressState) {
+				return nil, errors.New("historical replay history is incomplete")
+			}
+			out[rec.Position] = Digest(sha256.Sum256(h.material))
+			delete(state, att.RecoveryID)
+		}
+	}
+	return out, nil
+}

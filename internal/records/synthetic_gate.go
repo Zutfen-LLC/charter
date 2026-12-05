@@ -451,6 +451,23 @@ func verifyCompletionLedger(ctx context.Context, tx pgx.Tx, tenant string, chain
 }
 
 func verifiedHistoricalBridgePositions(chain []authority.Record, want map[uint64]*completionWantTuple, got map[uint64]authority.Digest) (map[uint64]bool, error) {
+	// One bounded pass builds the position/slot indexes and every recovery's
+	// replay-history digest, so bridge resolution stays near-linear in chain
+	// length instead of rescanning the chain per completion and per entry.
+	attestationsByPosition := map[uint64]authority.Record{}
+	completionsBySlot := map[uint64]authority.Record{}
+	for i := range chain {
+		switch chain[i].Kind {
+		case authority.KindRecoveryAttestation:
+			attestationsByPosition[chain[i].Position] = chain[i]
+		case authority.KindRecoveryComplete:
+			completionsBySlot[chain[i].Slot] = chain[i]
+		}
+	}
+	replayDigests, err := authority.HistoricalReplayDigests(chain)
+	if err != nil {
+		return nil, err
+	}
 	bridged := map[uint64]bool{}
 	for _, attRec := range chain {
 		if attRec.Kind != authority.KindRecoveryAttestation {
@@ -486,30 +503,27 @@ func verifiedHistoricalBridgePositions(chain []authority.Record, want map[uint64
 			if target == nil || entry.AttestationPosition >= attRec.Position || target.payload.RecoveryID != entry.RecoveryID || target.payload.FenceID != entry.FenceID || target.payload.AttestationPosition != entry.AttestationPosition || target.payload.AttestationDigest != entry.AttestationDigest || target.payload.ReceiptDigest != entry.CompletionReceipt || target.payload.NewRoot != entry.CompletionRoot {
 				return nil, errors.New("historical bridge does not bind the exact prior completion tuple")
 			}
-			var targetAtt *authority.Record
-			var targetComplete *authority.Record
-			for i := range chain {
-				r := chain[i]
-				if r.Position == entry.AttestationPosition && r.Digest == entry.AttestationDigest && r.Kind == authority.KindRecoveryAttestation { x := r; targetAtt = &x }
-				if r.Slot == entry.CompletionSlot && r.Digest == entry.CompletionDigest && r.Kind == authority.KindRecoveryComplete { x := r; targetComplete = &x }
+			targetAtt, attFound := attestationsByPosition[entry.AttestationPosition]
+			if !attFound || targetAtt.Digest != entry.AttestationDigest || targetAtt.Kind != authority.KindRecoveryAttestation {
+				return nil, errors.New("historical bridge root ancestry is absent")
 			}
-			if targetAtt == nil || targetComplete == nil { return nil, errors.New("historical bridge root ancestry is absent") }
+			targetComplete, completeFound := completionsBySlot[entry.CompletionSlot]
+			if !completeFound || targetComplete.Digest != entry.CompletionDigest || targetComplete.Kind != authority.KindRecoveryComplete {
+				return nil, errors.New("historical bridge root ancestry is absent")
+			}
 			var oldAtt authority.RecoveryAttestationPayload
 			var oldComplete authority.RecoveryCompletePayload
 			if json.Unmarshal(targetAtt.Payload, &oldAtt) != nil || json.Unmarshal(targetComplete.Payload, &oldComplete) != nil || oldAtt.PostRecoveryDigest != entry.PostRecoveryDigest || oldAtt.PostRecoveryDigest != bridge.CurrentProjectedDigest || oldComplete.RecoveryID != entry.RecoveryID || oldComplete.NewRoot != entry.CompletionRoot || oldComplete.ReceiptDigest != entry.CompletionReceipt {
 				return nil, errors.New("historical bridge prior post-state or completion record mismatch")
 			}
-			replayDigest, err := verifyHistoricalReplayDigest(chain, entry.RecoveryID, entry.AttestationPosition)
-			if err != nil || replayDigest != entry.ReplayHistoryDigest { return nil, errors.New("historical bridge replay history mismatch") }
+			replayDigest, digested := replayDigests[entry.AttestationPosition]
+			if !digested || replayDigest != entry.ReplayHistoryDigest { return nil, errors.New("historical bridge replay history mismatch") }
 			bridged[entry.AttestationPosition] = true
 		}
 	}
 	return bridged, nil
 }
 
-func verifyHistoricalReplayDigest(chain []authority.Record, recoveryID string, attestationPosition uint64) (authority.Digest, error) {
-	return authority.HistoricalReplayDigest(chain, recoveryID, attestationPosition)
-}
 
 // Startup is the I-5 constructor check: the AC must be reachable with the
 // pinned genesis; the constructor refuses otherwise (matching #71's

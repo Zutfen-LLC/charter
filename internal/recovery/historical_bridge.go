@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 
 	"github.com/Zutfen-LLC/charter/internal/authority"
 	"github.com/jackc/pgx/v5"
@@ -31,12 +30,6 @@ func localReceiptPositions(ctx context.Context, tx pgx.Tx, tenant string) (map[u
 	return out, rows.Err()
 }
 
-// historicalReplayDigest verifies the append-only prepared/progress history for
-// one completed recovery and returns a digest of the exact authenticated rows.
-func historicalReplayDigest(chain []authority.Record, recoveryID string, attestationPosition uint64) (authority.Digest, error) {
-	return authority.HistoricalReplayDigest(chain, recoveryID, attestationPosition)
-}
-
 // buildHistoricalCompletionBridge authenticates completions whose local S6
 // receipts are absent from the current image and returns the bridge bound by
 // a later attestation. Completions whose attestation position carries a
@@ -48,6 +41,19 @@ func buildHistoricalCompletionBridge(chain []authority.Record, current authority
 	var bridge authority.HistoricalCompletionBridge
 	bridge.Version = "pp10-historical-completion-bridge-v1"
 	bridge.CurrentProjectedDigest = current
+	// One bounded pass: the attestation index and every recovery's
+	// replay-history digest, so per-completion resolution is a lookup
+	// instead of a chain rescan (near-linear in chain length).
+	attestationsByPosition := map[uint64]authority.Record{}
+	for i := range chain {
+		if chain[i].Kind == authority.KindRecoveryAttestation {
+			attestationsByPosition[chain[i].Position] = chain[i]
+		}
+	}
+	replayDigests, err := authority.HistoricalReplayDigests(chain)
+	if err != nil {
+		return nil, err
+	}
 	priorRoot := authority.Digest{}
 	for _, rec := range chain {
 		if rec.Kind != authority.KindRecoveryComplete {
@@ -62,16 +68,11 @@ func buildHistoricalCompletionBridge(chain []authority.Record, current authority
 			return nil, errors.New("historical completion tuple or root chain is invalid")
 		}
 		priorRoot = completion.NewRoot
-		var attRec *authority.Record
-		for i := range chain {
-			if chain[i].Position == completion.AttestationPosition && chain[i].Digest == completion.AttestationDigest && chain[i].Kind == authority.KindRecoveryAttestation {
-				x := chain[i]
-				attRec = &x
-			}
-		}
-		if attRec == nil {
+		attRecord, attFound := attestationsByPosition[completion.AttestationPosition]
+		if !attFound || attRecord.Digest != completion.AttestationDigest || attRecord.Kind != authority.KindRecoveryAttestation {
 			return nil, errors.New("historical completion attestation link is absent")
 		}
+		attRec := &attRecord
 		var att authority.RecoveryAttestationPayload
 		if json.Unmarshal(attRec.Payload, &att) != nil || att.RecoveryID != completion.RecoveryID || att.Generation != completion.Generation || att.FenceID != completion.FenceID {
 			return nil, errors.New("historical completion does not bind its exact attestation")
@@ -87,9 +88,9 @@ func buildHistoricalCompletionBridge(chain []authority.Record, current authority
 		if att.PostRecoveryDigest != current {
 			return nil, errors.New("historical post-state differs from the current projected image")
 		}
-		replayDigest, err := historicalReplayDigest(chain, completion.RecoveryID, attRec.Position)
-		if err != nil {
-			return nil, fmt.Errorf("historical completion replay history: %w", err)
+		replayDigest, digestFound := replayDigests[attRec.Position]
+		if !digestFound {
+			return nil, errors.New("historical completion replay history: attestation is absent")
 		}
 		bridge.Completions = append(bridge.Completions, authority.HistoricalCompletionBridgeEntry{
 			RecoveryID: completion.RecoveryID, FenceID: completion.FenceID,
