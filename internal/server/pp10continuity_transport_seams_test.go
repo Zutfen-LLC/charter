@@ -51,8 +51,8 @@ func TestPP10Q30ACKLossInterleaveNative(t *testing.T) {
 	if err != nil {
 		t.Fatalf("original authenticated operator could not read durable completion: %v", err)
 	}
-	if completed.ControlSlot.Kind != "" || completed.CompletionCount != 1 {
-		t.Fatalf("durable completion state incorrect: slot=%q count=%d", completed.ControlSlot.Kind, completed.CompletionCount)
+	if completed.ControlSlot != (authority.ControlSlot{}) || completed.RecoveryActive || completed.CompletionCount != 1 || completed.CompletionRoot == authority.ZeroDigest {
+		t.Fatalf("durable completion state incorrect: slot=%+v active=%t count=%d", completed.ControlSlot, completed.RecoveryActive, completed.CompletionCount)
 	}
 	if client != original || client != fx.operator {
 		t.Fatal("operator transport seam replaced the fixture client")
