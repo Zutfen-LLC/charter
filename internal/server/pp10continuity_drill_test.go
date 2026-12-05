@@ -24,6 +24,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -330,7 +331,15 @@ func drillReconcile(t *testing.T, fx *pp10ContinuityFixture, stepID, grantTable,
 		t.Fatal("drain accepted without custody-verified termination or admission-barrier proof")
 	}
 	h, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
-	if err != nil || !h.RecoveryActive || h.ControlSlot.ID != rid || h.ControlSlot.Generation != gen {
+	var fenced *authority.APIError
+	if err != nil && !errors.As(err, &fenced) {
+		t.Fatalf("unproven recovery head read: %v", err)
+	}
+	// A fenced serving lineage still receives its head snapshot by design
+	// (§5.4/§10: the gate classifies CLOSED_LINEAGE from the snapshot), so
+	// the forbidden marker itself is not a holding failure — the control
+	// slot in the returned snapshot must still show the exact owner.
+	if !h.RecoveryActive || h.ControlSlot.ID != rid || h.ControlSlot.Generation != gen {
 		t.Fatalf("unproven recovery did not remain held by its exact owner: err=%v", err)
 	}
 	return fmt.Sprintf("recovery %s generation %d remains active/HOLD CLOSED: no external positive-drain proof was available; no capture, replay, attestation or completion was claimed (requested step %s: %s)", rid, gen, stepID, rationale)
