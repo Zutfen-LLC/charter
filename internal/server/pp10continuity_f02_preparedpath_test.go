@@ -258,7 +258,7 @@ func f02WaitParkedRelease(t *testing.T, fx *pp10ContinuityFixture, done <-chan *
 		var parked, rowWait int
 		err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT
 			(SELECT count(*) FROM pg_stat_activity a WHERE a.state='active' AND a.wait_event_type='Lock' AND a.wait_event='advisory' AND a.pid<>pg_backend_pid()
-				AND ((a.query LIKE 'INSERT INTO synthetic_%'
+				AND ((a.usename = $2 AND a.query LIKE 'INSERT INTO synthetic_%'
 					AND $1 = ANY(pg_blocking_pids(a.pid)))
 				OR (a.usename = $2 AND a.query LIKE '%pg_advisory_xact_lock(hashtextextended%'
 					AND EXISTS (SELECT 1 FROM pg_stat_activity b WHERE b.pid = ANY(pg_blocking_pids(a.pid))
@@ -811,7 +811,7 @@ func f02WaitTransitionParked(t *testing.T, fx *pp10ContinuityFixture, done <-cha
 		// cannot satisfy either branch.
 		var phaseOne, advisory int
 		err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT
-			count(*) FILTER (WHERE a.query LIKE 'UPDATE synthetic_authority_position%'
+			count(*) FILTER (WHERE a.usename = $2 AND a.query LIKE 'UPDATE synthetic_authority_position%'
 				AND $1 = ANY(pg_blocking_pids(a.pid))),
 			count(*) FILTER (WHERE a.usename = $2 AND a.query LIKE '%pg_advisory_xact_lock(hashtextextended%'
 				AND EXISTS (SELECT 1 FROM pg_stat_activity b WHERE b.pid = ANY(pg_blocking_pids(a.pid))
@@ -1155,21 +1155,23 @@ func TestF02PreparedPathOrdinaryWindowWins(t *testing.T) {
 						t.Fatalf("control-owner fence terminated before its row-lock wait was observed: err=%v slot=%q", res.err, res.slot)
 					default:
 					}
-					// Bind the whole chain to this test's blocker by
-					// identity: the fence contender (its FOR NO KEY UPDATE
-					// boundary attempt) must be blocked by the ordinary
-					// worker, which is itself blocked by THIS test's
+					// Bind every party in the chain by identity: the fence
+					// contender is a guarded-pool-role session making its
+					// FOR NO KEY UPDATE boundary attempt; it must be
+					// blocked by the ordinary worker, a serving-pool-role
+					// session, which is itself blocked by THIS test's
 					// blocker connection (matched by backend PID).
 					var blocked int
 					err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT count(*) FROM pg_stat_activity a
 						WHERE a.state='active' AND a.wait_event_type='Lock' AND a.wait_event='transactionid' AND a.pid<>pg_backend_pid()
-						AND a.query LIKE '%FOR NO KEY UPDATE%'
+						AND a.usename = $3 AND a.query LIKE '%FOR NO KEY UPDATE%'
 						AND EXISTS (SELECT 1 FROM pg_stat_activity o
 							WHERE o.pid = ANY(pg_blocking_pids(a.pid))
+							AND o.usename = $2
 							AND o.wait_event_type='Lock' AND o.wait_event='advisory'
 							AND (o.query LIKE 'INSERT INTO synthetic%' OR o.query LIKE 'UPDATE synthetic_authority_position%')
 							AND $1 = ANY(pg_blocking_pids(o.pid)))`,
-						parkBlockerPID).Scan(&blocked)
+						parkBlockerPID, probe.serveUser, probe.guardUser).Scan(&blocked)
 					if err == nil && blocked > 0 {
 						blockedSeen = true
 						break
