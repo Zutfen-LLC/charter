@@ -167,6 +167,25 @@ type drainEvidence struct {
 	Declaration       DrainOptions     `json:"declaration"`
 }
 
+// transactionCensus uses the same cross-role, database-scoped lock census at
+// both proof and fence time. Production excludes no client-selectable name;
+// the test-only prefix adds a parameterized name predicate only when set.
+func transactionCensus(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}) (prepared, idle int, err error) {
+	if err = q.QueryRow(ctx, `SELECT count(*) FROM pg_prepared_xacts WHERE database=current_database()`).Scan(&prepared); err != nil {
+		return
+	}
+	query := `SELECT count(*) FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid=l.pid WHERE l.locktype='virtualxid' AND l.mode='ExclusiveLock' AND l.pid<>pg_backend_pid() AND a.datname=current_database() AND a.usename IS NOT NULL`
+	var args []any
+	if DrainIdleExcludePrefix != "" {
+		query += ` AND coalesce(a.application_name,'') NOT LIKE $1`
+		args = append(args, DrainIdleExcludePrefix+"%")
+	}
+	err = q.QueryRow(ctx, query, args...).Scan(&idle)
+	return
+}
+
 // Drain refuses absent a verified termination/isolation declaration and fresh
 // empty PostgreSQL evidence. It makes no timeout or reachability-based claim.
 func (s *Service) Drain(ctx context.Context, tenant, recoveryID string, opts DrainOptions) (json.RawMessage, error) {
@@ -190,42 +209,14 @@ func (s *Service) Drain(ctx context.Context, tenant, recoveryID string, opts Dra
 	if opts.OldLineageDigest != admission.PriorLineage || opts.OldLineageDigest == authority.ZeroDigest || !positiveDrain || len(opts.Evidence) == 0 || !json.Valid(opts.Evidence) {
 		return deny(errors.New("positive drain proof unavailable; recovery remains closed"))
 	}
-	var prepared, idle int
+	// Count every login transaction, including other roles, via visible locks.
+	// Production excludes no client-selectable name; the test seam alone adds
+	// a parameterized application-name predicate. Prepared transactions count too.
+	prepared, idle, err := transactionCensus(ctx, s.PG)
+	if err != nil {
+		return deny(err)
+	}
 	var sysid string
-	if err = s.PG.QueryRow(ctx, `SELECT count(*) FROM pg_prepared_xacts WHERE database=current_database()`).Scan(&prepared); err != nil {
-		return deny(err)
-	}
-	// The census counts sessions holding an OPEN TRANSACTION through
-	// pg_locks rather than pg_stat_activity.state: state (like the other
-	// per-backend statistics) is masked to NULL for sessions owned by
-	// other roles, so a state-based census executed by the recovery
-	// writer login is structurally blind to the serving pools' backends
-	// in the production posture. pg_locks is visible to every role, and
-	// the joined application_name is unmasked, so the harness exclusion
-	// keeps working. An ExclusiveLock virtualxid is held for the whole
-	// lifetime of a transaction (read-only sessions included), so this
-	// counts every idle-in-transaction backend plus any backend actively
-	// inside a transaction — both are outstanding transaction state and
-	// both must refuse the drain. The census is scoped to THIS database:
-	// the drain's evidence binds the drained image, not the rest of the
-	// cluster. Login-user sessions only: usename is unmasked across roles
-	// (backend_type and state are masked for other roles' sessions, which
-	// the Q-27 native census test proves), and usename is NULL precisely
-	// for internal machinery — autovacuum and other maintenance workers
-	// never own drained workload state and cannot spuriously refuse a
-	// drain, while every login-user transaction — the transaction owner
-	// being a client login session — is still counted fail-closed.
-	// The idle census is strict in production: no session is excluded by
-	// a client-settable application_name. Harness fixtures opt into the
-	// charter_test_ exclusion explicitly via DrainIdleExcludePrefix
-	// (test-only; the zero value excludes nothing).
-	excl := "'-'" // matches no application_name
-	if DrainIdleExcludePrefix != "" {
-		excl = "'" + DrainIdleExcludePrefix + "%'"
-	}
-	if err = s.PG.QueryRow(ctx, `SELECT count(*) FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid=l.pid WHERE l.locktype='virtualxid' AND l.mode='ExclusiveLock' AND l.pid<>pg_backend_pid() AND a.datname=current_database() AND a.usename IS NOT NULL AND coalesce(a.application_name,'') NOT LIKE `+excl).Scan(&idle); err != nil {
-		return deny(err)
-	}
 	if err = s.PG.QueryRow(ctx, `SELECT system_identifier::text FROM pg_control_system()`).Scan(&sysid); err != nil {
 		return deny(err)
 	}
@@ -308,18 +299,10 @@ func (s *Service) CaptureAndFence(ctx context.Context, tenant, recoveryID string
 	if err = tx.QueryRow(ctx, `SELECT system_identifier::text FROM pg_control_system()`).Scan(&liveSysID); err != nil || liveSysID != proof.DatabaseID {
 		return nil, errors.New("recovery fence refused: database identity differs from verified drain")
 	}
-	var livePrepared, liveIdle int
-	if err = tx.QueryRow(ctx, `SELECT count(*) FROM pg_prepared_xacts WHERE database=current_database()`).Scan(&livePrepared); err != nil {
-		return nil, err
-	}
-	// Same privilege-safe open-transaction census as Drain: pg_locks is
-	// visible to every role while pg_stat_activity.state is masked for
-	// other roles' sessions; the census binds this database only.
-	excl := "'-'"
-	if DrainIdleExcludePrefix != "" {
-		excl = "'" + DrainIdleExcludePrefix + "%'"
-	}
-	if err = tx.QueryRow(ctx, `SELECT count(*) FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid=l.pid WHERE l.locktype='virtualxid' AND l.mode='ExclusiveLock' AND l.pid<>pg_backend_pid() AND a.datname=current_database() AND a.usename IS NOT NULL AND coalesce(a.application_name,'') NOT LIKE `+excl).Scan(&liveIdle); err != nil {
+	// Use the same cross-role census as Drain. Production excludes no
+	// client-selectable name; the test seam adds a parameterized predicate.
+	livePrepared, liveIdle, err := transactionCensus(ctx, tx)
+	if err != nil {
 		return nil, err
 	}
 	if livePrepared != 0 || liveIdle != 0 {
@@ -1077,7 +1060,7 @@ func (s *Service) resumeCompletionAppend(ctx context.Context, tenant, recoveryID
 
 // DrainIdleExcludePrefix is a test-only seam: harness fixtures whose pools
 // carry a charter_test_ application name set it so their housekeeping
-// sessions are not counted as outstanding operator work. The production
-// zero value excludes nothing — a live backend cannot dodge the census by
-// setting its own application_name.
+// sessions are not counted as outstanding operator work. Only a non-empty
+// prefix adds a parameterized predicate; production excludes nothing by
+// client-selectable application_name.
 var DrainIdleExcludePrefix string

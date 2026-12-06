@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: Apache-2.0
+package recovery
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"os"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Zutfen-LLC/charter/internal/authority"
+	"github.com/Zutfen-LLC/charter/internal/handoff"
+	"github.com/Zutfen-LLC/charter/internal/store"
+	"github.com/Zutfen-LLC/charter/internal/testdb"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type strictFixture struct {
+	pool       *pgxpool.Pool
+	svc        *Service
+	ac         *authority.Client
+	tenant, id string
+	generation uint64
+	opts       DrainOptions
+}
+
+func newStrictFixture(t *testing.T) strictFixture {
+	t.Helper()
+	if DrainIdleExcludePrefix != "" {
+		t.Fatal("production prefix must be unset")
+	}
+	ctx := context.Background()
+	pool := testdb.New(t)
+	tenant, err := (&store.Store{DB: pool}).CreateTenant(ctx, "https://fixture.invalid", "strict-census", "strict census")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return makeStrictBoundFixture(t, pool, tenant)
+}
+func makeStrictBoundFixture(t *testing.T, pool *pgxpool.Pool, tenant string) strictFixture {
+	t.Helper()
+	ctx := context.Background()
+	// Use the protocol fixture's construction without setting its prefix seam.
+	dir := t.TempDir()
+	op, err := authority.GenerateOperatorKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	genesis, err := authority.Provision(dir, "strict-census", op.Public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := authority.NewServer(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sock := dir + "/ac.sock"
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() { _ = srv.Serve(ln) }()
+	vk, err := authority.ParseKey(genesis.VerifyingKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ac := authority.NewClient("http://ac/", genesis.DeploymentID, genesis.GenesisDigest, vk, authority.UnixTransport(sock)).WithOperator(op)
+	key, err := authority.GenerateLineageKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootstrap, err := handoff.NewService(ac, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = bootstrap.Bootstrap(ctx, tenant, key.Digest()); err != nil {
+		t.Fatal(err)
+	}
+	guarded := guardedRecoveryWriterPool(t, pool)
+	svc, err := NewService(ac, guarded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, generation, err := svc.Admission(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strictFixture{pool, svc, ac, tenant, id, generation, DrainOptions{OldLineageDigest: key.Digest(), EngineTerminated: true, TerminationVerified: true, Evidence: json.RawMessage(`{"custody":"verified"}`)}}
+}
+func strictConn(t *testing.T, f strictFixture, name string) *pgx.Conn {
+	t.Helper()
+	cfg, err := pgx.ParseConfig(os.Getenv("CHARTER_TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.RuntimeParams["search_path"] = f.pool.Config().ConnConfig.RuntimeParams["search_path"]
+	cfg.RuntimeParams["application_name"] = name
+	conn, err := pgx.ConnectConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
+	var owner, writer string
+	if err = conn.QueryRow(context.Background(), "select current_user").Scan(&owner); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.svc.PG.QueryRow(context.Background(), "select current_user").Scan(&writer); err != nil {
+		t.Fatal(err)
+	}
+	if owner == writer {
+		t.Fatal("roles are not distinct")
+	}
+	return conn
+}
+func strictExec(t *testing.T, c *pgx.Conn, q string) {
+	t.Helper()
+	if _, err := c.Exec(context.Background(), q); err != nil {
+		t.Fatal(err)
+	}
+}
+func allowCount(t *testing.T, f strictFixture) int {
+	t.Helper()
+	var n int
+	if err := f.pool.QueryRow(context.Background(), `SELECT count(*) FROM synthetic_recovery_audit WHERE tenant_id=$1 AND action='drain' AND outcome='allow' AND recovery_id=$2`, f.tenant, f.id).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+func TestStrictDrainDashRefusal(t *testing.T) {
+	f := newStrictFixture(t)
+	c := strictConn(t, f, "-")
+	strictExec(t, c, "BEGIN")
+	strictExec(t, c, "SELECT 1")
+	_, err := f.svc.Drain(context.Background(), f.tenant, f.id, f.opts)
+	if err == nil {
+		t.Error("drain wrongly accepted dash open transaction")
+	}
+	if n := allowCount(t, f); n != 0 {
+		t.Errorf("refused drain persisted allow rows=%d", n)
+	}
+}
+func TestStrictCaptureDashRefusal(t *testing.T) {
+	f := newStrictFixture(t)
+	ctx := context.Background()
+	if _, err := f.svc.Drain(ctx, f.tenant, f.id, f.opts); err != nil {
+		t.Fatalf("clean drain: %v", err)
+	}
+	before, err := f.ac.Head(ctx, f.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chainBefore, err := f.ac.Chain(ctx, f.tenant, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := strictConn(t, f, "-")
+	strictExec(t, c, "BEGIN")
+	strictExec(t, c, "SELECT 1")
+	_, err = f.svc.CaptureAndFence(ctx, f.tenant, f.id, f.generation)
+	if err == nil {
+		t.Error("capture wrongly proceeded with dash transaction")
+	}
+	after, err := f.ac.Head(ctx, f.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chainAfter, err := f.ac.Chain(ctx, f.tenant, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(before, after) || !reflect.DeepEqual(chainBefore, chainAfter) {
+		t.Error("capture changed authority head or chain on refusal")
+	}
+	for _, r := range chainAfter {
+		if r.Kind == authority.KindRecoveryFence {
+			t.Error("capture appended recovery fence on refusal")
+		}
+	}
+	if err = c.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.svc.Drain(ctx, f.tenant, f.id, f.opts); err != nil {
+		t.Fatalf("drain after termination: %v", err)
+	}
+	cap, err := f.svc.CaptureAndFence(ctx, f.tenant, f.id, f.generation)
+	if err != nil {
+		t.Fatalf("capture after termination: %v", err)
+	}
+	if cap.FenceID == "" {
+		t.Error("missing fence id")
+	}
+	chainFinal, err := f.ac.Chain(ctx, f.tenant, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, r := range chainFinal {
+		if r.Kind == authority.KindRecoveryFence {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("successful capture did not append a recovery fence")
+	}
+}
+func TestStrictCensusMatrix(t *testing.T) {
+	f := newStrictFixture(t)
+	ctx := context.Background()
+	for _, tc := range []struct{ name, app, begin, query string }{
+		{"empty", "", "BEGIN", "SELECT 1"}, {"dash", "-", "BEGIN", "SELECT 1"}, {"ordinary", "ordinary", "BEGIN", "SELECT 1"}, {"fixture", "charter_test_x", "BEGIN", "SELECT 1"}, {"percent", "%", "BEGIN", "SELECT 1"}, {"underscore", "_", "BEGIN", "SELECT 1"}, {"embedded_percent", "a%b", "BEGIN", "SELECT 1"}, {"read_only", "read-only", "BEGIN READ ONLY", "SELECT 1"}, {"write", "writer", "BEGIN", "CREATE TEMP TABLE strict_write (id int)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := strictConn(t, f, tc.app)
+			strictExec(t, c, tc.begin)
+			strictExec(t, c, tc.query)
+			_, err := f.svc.Drain(ctx, f.tenant, f.id, f.opts)
+			if err == nil {
+				t.Errorf("drain accepted open transaction app=%q", tc.app)
+			}
+			if err = c.Close(ctx); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	t.Run("active_write", func(t *testing.T) {
+		c := strictConn(t, f, "active-writer")
+		strictExec(t, c, "BEGIN")
+		strictExec(t, c, "CREATE TEMP TABLE strict_active_write (id int)")
+		runCtx, cancel := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() {
+			_, err := c.Exec(runCtx, "INSERT INTO strict_active_write SELECT 1 FROM pg_sleep(20)")
+			done <- err
+		}()
+		defer func() { cancel(); <-done; _ = c.Close(context.Background()) }()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			var active bool
+			err := f.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid=$1 AND state='active' AND query LIKE 'INSERT INTO strict_active_write%')`, c.PgConn().PID()).Scan(&active)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if active {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("write did not become active")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if _, err := f.svc.Drain(ctx, f.tenant, f.id, f.opts); err == nil {
+			t.Error("active write transaction accepted")
+		}
+	})
+	t.Run("idle_no_transaction", func(t *testing.T) {
+		c := strictConn(t, f, "idle")
+		if _, err := f.svc.Drain(ctx, f.tenant, f.id, f.opts); err != nil {
+			t.Fatalf("idle connection refused: %v", err)
+		}
+		_ = c.Close(ctx)
+	})
+	t.Run("prepared", func(t *testing.T) {
+		c := strictConn(t, f, "prepared")
+		strictExec(t, c, "BEGIN")
+		strictExec(t, c, "SELECT 1")
+		strictExec(t, c, "PREPARE TRANSACTION 'charter_f01_strict_prepared'")
+		t.Cleanup(func() { _, _ = f.pool.Exec(ctx, "ROLLBACK PREPARED 'charter_f01_strict_prepared'") })
+		_, err := f.svc.Drain(ctx, f.tenant, f.id, f.opts)
+		if err == nil || !strings.Contains(err.Error(), "outstanding transaction") {
+			t.Errorf("prepared transaction not refused: %v", err)
+		}
+		strictExec(t, c, "ROLLBACK PREPARED 'charter_f01_strict_prepared'")
+		_ = c.Close(ctx)
+	})
+}
+func TestStrictCensusFixturePrefix(t *testing.T) {
+	f := newStrictFixture(t)
+	ctx := context.Background()
+	DrainIdleExcludePrefix = "charter_test_"
+	t.Cleanup(func() { DrainIdleExcludePrefix = "" })
+	c := strictConn(t, f, "charter_test_x")
+	strictExec(t, c, "BEGIN")
+	strictExec(t, c, "SELECT 1")
+	if _, err := f.svc.Drain(ctx, f.tenant, f.id, f.opts); err != nil {
+		t.Fatalf("prefixed transaction refused: %v", err)
+	}
+	other := strictConn(t, f, "foreign")
+	strictExec(t, other, "BEGIN")
+	strictExec(t, other, "SELECT 1")
+	if _, err := f.svc.Drain(ctx, f.tenant, f.id, f.opts); err == nil {
+		t.Error("non-prefixed transaction accepted")
+	}
+}
