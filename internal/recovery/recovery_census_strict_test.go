@@ -418,6 +418,19 @@ END $$`)
 		_ = c.Close(ctx)
 	})
 	t.Run("prepared", func(t *testing.T) {
+		// PREPARE TRANSACTION requires max_prepared_transactions > 0.
+		// The shared CI service container runs with it disabled, where
+		// pg_prepared_xacts is always empty and the subtest fixture
+		// cannot be constructed; the prepared-census refusal is
+		// exercised on prepared-capable substrates (the dual-tagged
+		// suite and the drill's D-15 rows on dedicated PostgreSQL).
+		var maxPrepared int
+		if err := f.pool.QueryRow(ctx, `SELECT current_setting('max_prepared_transactions')::integer`).Scan(&maxPrepared); err != nil {
+			t.Fatal(err)
+		}
+		if maxPrepared == 0 {
+			t.Skip("prepared transactions disabled on this substrate (max_prepared_transactions=0); prepared-census refusal exercised on prepared-capable substrates")
+		}
 		c := strictConn(t, f, "prepared")
 		strictExec(t, c, "BEGIN")
 		strictExec(t, c, "SELECT 1")
