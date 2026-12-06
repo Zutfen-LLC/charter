@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"net/url"
 	"os"
 	"reflect"
 	"strings"
@@ -16,14 +17,15 @@ import (
 
 	"github.com/Zutfen-LLC/charter/internal/authority"
 	"github.com/Zutfen-LLC/charter/internal/handoff"
+	"github.com/Zutfen-LLC/charter/internal/migrate"
 	"github.com/Zutfen-LLC/charter/internal/store"
-	"github.com/Zutfen-LLC/charter/internal/testdb"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type strictFixture struct {
+	dsn        string
 	pool       *pgxpool.Pool
 	svc        *Service
 	ac         *authority.Client
@@ -37,15 +39,111 @@ func newStrictFixture(t *testing.T) strictFixture {
 	if DrainIdleExcludePrefix != "" {
 		t.Fatal("production prefix must be unset")
 	}
+	dsn := strictDatabaseDSN(t)
+	pool := strictPool(t, dsn)
 	ctx := context.Background()
-	pool := testdb.New(t)
 	tenant, err := (&store.Store{DB: pool}).CreateTenant(ctx, "https://fixture.invalid", "strict-census", "strict census")
 	if err != nil {
 		t.Fatal(err)
 	}
-	return makeStrictBoundFixture(t, pool, tenant)
+	return makeStrictBoundFixture(t, pool, dsn, tenant)
 }
-func makeStrictBoundFixture(t *testing.T, pool *pgxpool.Pool, tenant string) strictFixture {
+
+// strictDatabaseDSN provisions a database dedicated to this fixture. The
+// strict census is database-scoped by production design, so clean-state
+// assertions (no outstanding transactions, revocable catalog privileges)
+// are only meaningful on a database no other concurrently executing
+// package shares: `go test ./...` runs packages in parallel against the
+// single CI database. The schema-per-test mechanism does not isolate
+// pg_stat_activity or database-wide PUBLIC privileges, so the fixture
+// owns a whole database instead.
+func strictDatabaseDSN(t *testing.T) string {
+	t.Helper()
+	base := os.Getenv("CHARTER_TEST_DATABASE_URL")
+	if base == "" {
+		t.Skip("CHARTER_TEST_DATABASE_URL not set; skipping DB test")
+	}
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		t.Fatal(err)
+	}
+	dbname := "charter_strict_" + hex.EncodeToString(b[:])
+	admin, err := pgx.Connect(context.Background(), base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close(context.Background())
+	if _, err := admin.Exec(context.Background(), "CREATE DATABASE "+pgx.Identifier{dbname}.Sanitize()); err != nil {
+		t.Fatalf("strict fixture database: %v", err)
+	}
+	// Registered before any fixture pool exists (LIFO: runs after every
+	// pool in this test has closed). WITH (FORCE) terminates any
+	// connection a failed assertion path left behind, so teardown cannot
+	// wedge on it; a drop failure fails the test.
+	t.Cleanup(func() {
+		cleanup, err := pgx.Connect(context.Background(), base)
+		if err != nil {
+			t.Errorf("strict fixture database cleanup connect: %v", err)
+			return
+		}
+		defer cleanup.Close(context.Background())
+		if _, err := cleanup.Exec(context.Background(), "DROP DATABASE IF EXISTS "+pgx.Identifier{dbname}.Sanitize()+" WITH (FORCE)"); err != nil {
+			t.Errorf("strict fixture database cleanup: %v", err)
+		}
+	})
+	u, err := url.Parse(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Path = "/" + dbname
+	return u.String()
+}
+
+// strictPool is testdb.New's schema-per-test construction parameterized
+// by DSN, so it can target the fixture's dedicated database.
+func strictPool(t *testing.T, dsn string) *pgxpool.Pool {
+	t.Helper()
+	ctx := context.Background()
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		t.Fatal(err)
+	}
+	schema := "charter_test_" + hex.EncodeToString(b[:])
+	adminCfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminCfg.ConnConfig.RuntimeParams["application_name"] = "charter_test_admin"
+	admin, err := pgxpool.NewWithConfig(ctx, adminCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.Exec(ctx, `CREATE SCHEMA `+schema); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema
+	cfg.ConnConfig.RuntimeParams["application_name"] = schema
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		pool.Close()
+		if _, err := admin.Exec(context.Background(), `DROP SCHEMA `+schema+` CASCADE`); err != nil {
+			t.Errorf("strict fixture schema teardown: %v", err)
+		}
+		admin.Close()
+	})
+	if _, err := migrate.Up(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	return pool
+}
+func makeStrictBoundFixture(t *testing.T, pool *pgxpool.Pool, dsn string, tenant string) strictFixture {
 	t.Helper()
 	ctx := context.Background()
 	// Use the protocol fixture's construction without setting its prefix seam.
@@ -85,7 +183,7 @@ func makeStrictBoundFixture(t *testing.T, pool *pgxpool.Pool, tenant string) str
 	if err = bootstrap.Bootstrap(ctx, tenant, key.Digest()); err != nil {
 		t.Fatal(err)
 	}
-	guarded := guardedRecoveryWriterPool(t, pool)
+	guarded := guardedRecoveryWriterPool(t, pool, dsn)
 	svc, err := NewService(ac, guarded)
 	if err != nil {
 		t.Fatal(err)
@@ -94,11 +192,11 @@ func makeStrictBoundFixture(t *testing.T, pool *pgxpool.Pool, tenant string) str
 	if err != nil {
 		t.Fatal(err)
 	}
-	return strictFixture{pool, svc, ac, tenant, id, generation, DrainOptions{OldLineageDigest: key.Digest(), EngineTerminated: true, TerminationVerified: true, Evidence: json.RawMessage(`{"custody":"verified"}`)}}
+	return strictFixture{dsn: dsn, pool: pool, svc: svc, ac: ac, tenant: tenant, id: id, generation: generation, opts: DrainOptions{OldLineageDigest: key.Digest(), EngineTerminated: true, TerminationVerified: true, Evidence: json.RawMessage(`{"custody":"verified"}`)}}
 }
 func strictConn(t *testing.T, f strictFixture, name string) *pgx.Conn {
 	t.Helper()
-	cfg, err := pgx.ParseConfig(os.Getenv("CHARTER_TEST_DATABASE_URL"))
+	cfg, err := pgx.ParseConfig(f.dsn)
 	if err != nil {
 		t.Fatal(err)
 	}

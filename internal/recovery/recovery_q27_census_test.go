@@ -19,8 +19,11 @@ import (
 // writer login: a distinct role that is a member of
 // charter_synthetic_recovery only. The drain census must hold with the
 // service running under this login while the serving pools run under the
-// fixture owner login (a different role).
-func guardedRecoveryWriterPool(t *testing.T, pool *pgxpool.Pool) *pgxpool.Pool {
+// fixture owner login (a different role). The writer pool connects to the
+// same database as the fixture pool (dsn; the shared CI database for the
+// cross-role census fixtures, the fixture-owned database for the strict
+// fixtures that assert exclusive database state).
+func guardedRecoveryWriterPool(t *testing.T, pool *pgxpool.Pool, dsn string) *pgxpool.Pool {
 	t.Helper()
 	schema := pool.Config().ConnConfig.RuntimeParams["search_path"]
 	if schema == "" {
@@ -61,7 +64,7 @@ func guardedRecoveryWriterPool(t *testing.T, pool *pgxpool.Pool) *pgxpool.Pool {
 	if _, err := pool.Exec(context.Background(), "GRANT USAGE ON SCHEMA "+pgx.Identifier{schema}.Sanitize()+" TO "+pgx.Identifier{login}.Sanitize()); err != nil {
 		t.Fatalf("guarded recovery writer schema usage: %v", err)
 	}
-	cfg, err := pgxpool.ParseConfig(os.Getenv("CHARTER_TEST_DATABASE_URL"))
+	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +102,7 @@ func TestDrainCensusCountsForeignRoleOpenTransactions(t *testing.T) {
 		t.Fatal(err)
 	}
 	operator, _, lineage := startRecoveryAC(t, tenant)
-	guarded := guardedRecoveryWriterPool(t, pool)
+	guarded := guardedRecoveryWriterPool(t, pool, os.Getenv("CHARTER_TEST_DATABASE_URL"))
 	svc, err := NewService(operator, guarded)
 	if err != nil {
 		t.Fatal(err)
