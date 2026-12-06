@@ -454,7 +454,9 @@ func RunFenceAppend(ctx context.Context, ac FenceAC, db *pgxpool.Pool, kind, opI
 			// A typed refusal with an unverifiable chain: the refusal is
 			// terminal for these bytes, but a landed same-identity record
 			// cannot be excluded — retain the marker and fail closed.
-			return nil, fmt.Errorf("%s fence append refused (%v) but the chain could not be verified to exclude execution (marker retained): %w", kind, aerr, ErrFenceAppendUnresolved)
+			// The refusal stays wrapped in the error chain (%w) so callers
+			// can still extract the exact authenticated APIError.
+			return nil, fmt.Errorf("%s fence append refused (%w) but the chain could not be verified to exclude execution (marker retained): %w", kind, aerr, ErrFenceAppendUnresolved)
 		} else {
 			// A typed refusal with a verified chain that shows neither
 			// execution nor an irrevocable conflict: this ATTEMPT's refusal
@@ -463,7 +465,9 @@ func RunFenceAppend(ctx context.Context, ac FenceAC, db *pgxpool.Pool, kind, opI
 			// an attempt-specific refusal (for example a nonce displaced by
 			// an unrelated request) proves nothing about later attempts.
 			// Retain the marker and fail closed; a re-drive resolves it.
-			return nil, fmt.Errorf("%s fence append refused without a terminal disposition (marker retained; re-drive resolves it): %v: %w", kind, aerr, ErrFenceAppendUnresolved)
+			// The exact authenticated refusal remains extractable from the
+			// error chain (%w) while the outcome stays unresolved-class.
+			return nil, fmt.Errorf("%s fence append refused without a terminal disposition (marker retained; re-drive resolves it): %w: %w", kind, aerr, ErrFenceAppendUnresolved)
 		}
 	}
 	if cerr := clear(); cerr != nil {
