@@ -286,16 +286,25 @@ PY
       ;;
     q10-ac-snapshot)
       # The Q-10 surfaces row rolls the AC's durable store back below the
-      # PostgreSQL acked position: capture the store directory now.
+      # PostgreSQL acked position. The store is written by the AC container
+      # (root), so the copy goes through the docker daemon like the pgA
+      # snapshots: stop, docker cp out, restart.
+      docker stop drill-ac >/dev/null
       rm -rf "$W/ac-snapshot"
-      cp -a "$ACSTORE" "$W/ac-snapshot"
+      docker cp drill-ac:/store "$W/ac-snapshot" 2>/dev/null || {
+        docker start drill-ac >/dev/null; log "ac snapshot failed"; exit 1; }
+      docker start drill-ac >/dev/null
+      sleep 2
       log "AC store snapshot taken (q10)"
       ;;
     q10-ac-restore)
-      # Swap the live store for the snapshot and restart the AC on it.
+      # Empty the live store through a helper container (exec cannot run on
+      # a stopped container), restore the snapshot wholesale, restart the
+      # AC on it — the physical rollback the row asserts.
       docker stop drill-ac >/dev/null
-      rm -rf "$ACSTORE"
-      cp -a "$W/ac-snapshot" "$ACSTORE"
+      docker run --rm --volumes-from drill-ac golang:1.26-bookworm \
+        sh -c 'rm -rf /store/*' >/dev/null 2>&1 || true
+      docker cp "$W/ac-snapshot/." drill-ac:/store/
       docker start drill-ac >/dev/null
       sleep 2
       log "AC store restored to the pre-append snapshot (q10)"
