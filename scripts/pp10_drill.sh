@@ -284,6 +284,22 @@ PY
       sleep 2
       log "AC host restarted (durable store preserved)"
       ;;
+    q10-ac-snapshot)
+      # The Q-10 surfaces row rolls the AC's durable store back below the
+      # PostgreSQL acked position: capture the store directory now.
+      rm -rf "$W/ac-snapshot"
+      cp -a "$ACSTORE" "$W/ac-snapshot"
+      log "AC store snapshot taken (q10)"
+      ;;
+    q10-ac-restore)
+      # Swap the live store for the snapshot and restart the AC on it.
+      docker stop drill-ac >/dev/null
+      rm -rf "$ACSTORE"
+      cp -a "$W/ac-snapshot" "$ACSTORE"
+      docker start drill-ac >/dev/null
+      sleep 2
+      log "AC store restored to the pre-append snapshot (q10)"
+      ;;
     *)
       log "unknown marker: $name"; return 1
       ;;
