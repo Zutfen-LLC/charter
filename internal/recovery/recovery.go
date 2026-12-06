@@ -77,16 +77,25 @@ func (s *Service) audit(ctx context.Context, tenant, action, outcome string, d [
 // Admission allocates the next generation from the durable AC completion
 // frontier. The AC control-slot CAS remains the ultimate uniqueness authority.
 // The admission is the lineage FENCE transition, so it serializes on the
-// tenant row boundary (records.AcquireTenantBoundary): the same boundary the
-// ordinary resolver holds across its in-transaction authority recheck and
-// Phase 1 commit, and every guarded recovery write already takes. While the
-// row lock is held by a live transaction the admission waits behind it and
-// fails closed if it cannot acquire the boundary; the one exception is
-// in-doubt prepared state, which the D-15 contract requires fencing over (a
-// live transaction queued behind the prepared holder cannot yet be inside
-// its recheck window; a prepared holder that resolves during the append
-// leaves at worst the crash-equivalent pending row the guarded recovery
-// disposition owns).
+// tenant row boundary (records.AcquireTenantBoundary): the same boundary
+// every authority-sensitive ordinary window — the resolver, fresh
+// governing transitions and protected releases — takes (row lock plus
+// the tenant's recheck advisory lock) across its in-transaction
+// authority recheck and commit, and every guarded recovery write
+// already takes. While the row lock is held by a live transaction the
+// admission waits behind it and fails closed if it cannot acquire the
+// boundary; a live transaction queued behind an in-doubt prepared
+// holder is classified the same way. The one exception is the in-doubt
+// prepared state itself, which the D-15 contract requires fencing
+// over: there the bypass holds the tenant's recheck advisory lock
+// across the authority append, so any ordinary window that reaches the
+// advisory after the bypass waits for the append to land and its
+// recheck then refuses, and an ordinary window that already holds the
+// advisory makes the bypass itself wait for that window's commit — one
+// of the two orders always holds, by construction and independent of
+// transport latency. A prepared holder that resolves during the append
+// leaves at worst the crash-equivalent pending row the guarded
+// recovery disposition owns.
 func (s *Service) Admission(ctx context.Context, tenant string) (string, uint64, error) {
 	release, err := records.AcquireTenantBoundary(ctx, s.PG, tenant)
 	if err != nil {
