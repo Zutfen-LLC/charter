@@ -244,15 +244,21 @@ func TestStrictCensusMatrix(t *testing.T) {
 		// test-held advisory lock through a BEFORE trigger, so the
 		// transaction is actively inside a write when the census runs —
 		// no timing reliance.
-		f.pool.Exec(ctx, `CREATE TABLE strict_active_write(id int)`)
+		exec := func(q string) {
+			t.Helper()
+			if _, err := f.pool.Exec(ctx, q); err != nil {
+				t.Fatalf("active-write fixture setup (%s): %v", q, err)
+			}
+		}
+		exec(`CREATE TABLE strict_active_write(id int)`)
 		t.Cleanup(func() { _, _ = f.pool.Exec(ctx, `DROP TABLE strict_active_write`) })
-		f.pool.Exec(ctx, `CREATE OR REPLACE FUNCTION strict_park_write() RETURNS trigger LANGUAGE plpgsql AS $$
+		exec(`CREATE OR REPLACE FUNCTION strict_park_write() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   PERFORM pg_advisory_xact_lock(743402, 918273);
   RETURN NEW;
 END $$`)
 		t.Cleanup(func() { _, _ = f.pool.Exec(ctx, `DROP FUNCTION strict_park_write()`) })
-		f.pool.Exec(ctx, `CREATE TRIGGER strict_park_write BEFORE INSERT ON strict_active_write FOR EACH ROW EXECUTE FUNCTION strict_park_write()`)
+		exec(`CREATE TRIGGER strict_park_write BEFORE INSERT ON strict_active_write FOR EACH ROW EXECUTE FUNCTION strict_park_write()`)
 		blocker, err := f.pool.Acquire(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -281,16 +287,19 @@ END $$`)
 			inserted <- err
 		}()
 		deadline := time.Now().Add(5 * time.Second)
+		parked := false
 		for time.Now().Before(deadline) {
-			var parked bool
 			err := f.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid=$1 AND state='active' AND wait_event_type='Lock' AND wait_event='advisory')`, c.PgConn().PID()).Scan(&parked)
-			if err == nil && parked {
-				break
-			}
 			if err != nil {
 				t.Fatal(err)
 			}
+			if parked {
+				break
+			}
 			time.Sleep(10 * time.Millisecond)
+		}
+		if !parked {
+			t.Fatal("active write insert never parked on the test-held advisory lock")
 		}
 		if _, err := f.svc.Drain(ctx, f.tenant, f.id, f.opts); err == nil {
 			t.Error("active write transaction accepted")
@@ -343,5 +352,85 @@ func TestStrictCensusFixturePrefix(t *testing.T) {
 	strictExec(t, other, "SELECT 1")
 	if _, err := f.svc.Drain(ctx, f.tenant, f.id, f.opts); err == nil {
 		t.Error("non-prefixed transaction accepted")
+	}
+}
+
+// TestStrictCensusQueryFailureDeny injects a real permission error into each
+// census query (the lock census and the prepared-transaction census) and
+// proves both census sites fail closed: Drain refuses with the drain deny
+// audit row written, and CaptureAndFence returns the error before fencing
+// with no authority effect.
+func TestStrictCensusQueryFailureDeny(t *testing.T) {
+	for _, tc := range []struct{ name, view string }{
+		{"lock_census", "pg_catalog.pg_locks"},
+		{"prepared_census", "pg_catalog.pg_prepared_xacts"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStrictFixture(t)
+			ctx := context.Background()
+			// Legitimate drain evidence first, so the fence path reaches
+			// its live census rather than the missing-proof refusal.
+			if _, err := f.svc.Drain(ctx, f.tenant, f.id, f.opts); err != nil {
+				t.Fatalf("clean drain: %v", err)
+			}
+			var writer string
+			if err := f.svc.PG.QueryRow(ctx, "select current_user").Scan(&writer); err != nil {
+				t.Fatal(err)
+			}
+			if writer == "charter" {
+				t.Fatal("recovery writer is the fixture superuser; injection would not bind")
+			}
+			exec := func(q string) {
+				t.Helper()
+				if _, err := f.pool.Exec(ctx, q); err != nil {
+					t.Fatalf("census failure fixture (%s): %v", q, err)
+				}
+			}
+			exec("REVOKE SELECT ON " + tc.view + " FROM PUBLIC")
+			t.Cleanup(func() {
+				if _, err := f.pool.Exec(ctx, "GRANT SELECT ON "+tc.view+" TO PUBLIC"); err != nil {
+					t.Errorf("census failure restore (%s): %v", tc.view, err)
+				}
+			})
+			_, err := f.svc.Drain(ctx, f.tenant, f.id, f.opts)
+			if err == nil {
+				t.Fatalf("drain succeeded with the %s query unreadable", tc.name)
+			}
+			var denied int
+			if derr := f.pool.QueryRow(ctx, `SELECT count(*) FROM synthetic_recovery_audit WHERE tenant_id=$1 AND action='drain' AND outcome='deny'`, f.tenant).Scan(&denied); derr != nil {
+				t.Fatal(derr)
+			}
+			if denied < 1 {
+				t.Error("census failure wrote no drain deny audit row")
+			}
+			before, herr := f.ac.Head(ctx, f.tenant)
+			if herr != nil {
+				t.Fatal(herr)
+			}
+			chainBefore, cerr := f.ac.Chain(ctx, f.tenant, 0)
+			if cerr != nil {
+				t.Fatal(cerr)
+			}
+			_, ferr := f.svc.CaptureAndFence(ctx, f.tenant, f.id, f.generation)
+			if ferr == nil {
+				t.Fatalf("capture fenced despite the %s query being unreadable", tc.name)
+			}
+			after, aerr := f.ac.Head(ctx, f.tenant)
+			if aerr != nil {
+				t.Fatal(aerr)
+			}
+			chainAfter, cherr := f.ac.Chain(ctx, f.tenant, 0)
+			if cherr != nil {
+				t.Fatal(cherr)
+			}
+			if !reflect.DeepEqual(before, after) || !reflect.DeepEqual(chainBefore, chainAfter) {
+				t.Error("census failure changed authority state")
+			}
+			for _, r := range chainAfter {
+				if r.Kind == authority.KindRecoveryFence {
+					t.Error("census failure appended a recovery fence")
+				}
+			}
+		})
 	}
 }

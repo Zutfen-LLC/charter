@@ -35,18 +35,13 @@ func guardedRecoveryWriterPool(t *testing.T, pool *pgxpool.Pool) *pgxpool.Pool {
 	if _, err := pool.Exec(context.Background(), "CREATE ROLE "+pgx.Identifier{login}.Sanitize()+" LOGIN PASSWORD '"+password+"'"); err != nil {
 		t.Fatalf("guarded recovery writer role: %v", err)
 	}
-	if _, err := pool.Exec(context.Background(), "GRANT charter_synthetic_recovery TO "+pgx.Identifier{login}.Sanitize()); err != nil {
-		t.Fatalf("guarded recovery writer membership: %v", err)
-	}
-	if _, err := pool.Exec(context.Background(), "GRANT USAGE ON SCHEMA "+pgx.Identifier{schema}.Sanitize()+" TO "+pgx.Identifier{login}.Sanitize()); err != nil {
-		t.Fatalf("guarded recovery writer schema usage: %v", err)
-	}
 	// The role is cluster-wide state: it outlives the per-test schema, so
-	// it must be dropped explicitly. Registered before the pool's Close so
-	// LIFO cleanup closes the guarded pool first, while the fixture owner
-	// pool (which performs the drop) is still open and before the schema
-	// teardown. Best-effort on failure paths: a leftover role never blocks
-	// a verdict, but a normal run leaves none behind.
+	// it must be dropped explicitly. Registered immediately after creation
+	// (before the grants, so a failed grant still cleans the role up) and
+	// before the pool's Close, so LIFO cleanup closes the guarded pool
+	// first, while the fixture owner pool (which performs the drop) is
+	// still open and before the schema teardown. A cleanup failure fails
+	// the test: a leaked role must never pass silently.
 	t.Cleanup(func() {
 		for _, q := range []string{
 			"REVOKE USAGE ON SCHEMA " + pgx.Identifier{schema}.Sanitize() + " FROM " + pgx.Identifier{login}.Sanitize(),
@@ -54,11 +49,17 @@ func guardedRecoveryWriterPool(t *testing.T, pool *pgxpool.Pool) *pgxpool.Pool {
 			"DROP ROLE " + pgx.Identifier{login}.Sanitize(),
 		} {
 			if _, err := pool.Exec(context.Background(), q); err != nil {
-				t.Logf("guarded recovery writer role cleanup (%s): %v", login, err)
+				t.Errorf("guarded recovery writer role cleanup (%s): %v", login, err)
 				return
 			}
 		}
 	})
+	if _, err := pool.Exec(context.Background(), "GRANT charter_synthetic_recovery TO "+pgx.Identifier{login}.Sanitize()); err != nil {
+		t.Fatalf("guarded recovery writer membership: %v", err)
+	}
+	if _, err := pool.Exec(context.Background(), "GRANT USAGE ON SCHEMA "+pgx.Identifier{schema}.Sanitize()+" TO "+pgx.Identifier{login}.Sanitize()); err != nil {
+		t.Fatalf("guarded recovery writer schema usage: %v", err)
+	}
 	cfg, err := pgxpool.ParseConfig(os.Getenv("CHARTER_TEST_DATABASE_URL"))
 	if err != nil {
 		t.Fatal(err)

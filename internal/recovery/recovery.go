@@ -181,8 +181,12 @@ type drainEvidence struct {
 // THIS database (the drain's evidence binds the drained image, not the rest
 // of the cluster) and to login-user sessions: usename is NULL precisely for
 // internal machinery — autovacuum and other maintenance workers never own
-// drained workload state — while every login-user transaction is counted
-// fail-closed. Production excludes no client-selectable application_name;
+// drained workload state. Every login-user session whose pg_stat_activity
+// row is present with unmasked datname and usename (the supported posture;
+// those identity columns are not masked across roles) is counted
+// fail-closed; an absent activity row would fall outside this predicate —
+// a reachability property of the join itself, unchanged by the strictness
+// correction. Production excludes no client-selectable application_name;
 // the test-only prefix adds a parameterized name predicate only when set.
 func transactionCensus(ctx context.Context, q interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
