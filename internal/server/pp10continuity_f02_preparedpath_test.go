@@ -490,17 +490,35 @@ func TestF02PreparedPathFreshTransitionRefusesUnderLandedFence(t *testing.T) {
 			// before its gate evaluation; pre-fix it reaches and parks at
 			// Phase 1 (intent already durable). Observe the frontier on
 			// whichever park point is reached.
-			f02WaitTransitionParked(t, fx, revokeDone)
-			// Observe the frontier through the lineage-authenticated
-			// serving client: its nonce stream is independent of the
-			// operator client whose append is parked mid-flight (the AC
-			// enforces one monotonic operator nonce stream — any
-			// operator-keyed request during the hold would invalidate the
-			// held append's proof).
-			if head, err := fx.serving.Head(ctx, fx.http.e.tenant); err == nil {
-				t.Logf("FRONTIER observation at the park point: unresolved intents=%v (pre-fix: the durable ordinary intent; post-fix: none — the transition has not passed the advisory lock)", head.UnresolvedIntents)
-			} else {
-				t.Logf("FRONTIER observation: serving head unavailable (%v)", err)
+			parkKind := f02WaitTransitionParked(t, fx, revokeDone)
+			// The frontier observation must succeed and is asserted per
+			// park point. It uses the lineage-authenticated serving
+			// client: its nonce stream is independent of the operator
+			// client whose append is parked mid-flight (the AC enforces
+			// one monotonic operator nonce stream — any operator-keyed
+			// request during the hold would invalidate the held
+			// append's proof).
+			head, ferr := fx.serving.Head(ctx, fx.http.e.tenant)
+			if ferr != nil {
+				t.Fatalf("FRONTIER observation: serving head unavailable: %v", ferr)
+			}
+			switch parkKind {
+			case "phase1":
+				// Pre-fix tree: the ordinary intent is durable on the
+				// chain while Phase 1 is uncommitted and the fence
+				// append is still held — exactly the maintainer-named
+				// frontier.
+				if len(head.UnresolvedIntents) != 1 {
+					t.Fatalf("FRONTIER at the Phase 1 park: unresolved intents=%v, want exactly the durable ordinary intent", head.UnresolvedIntents)
+				}
+				t.Logf("FRONTIER at the Phase 1 park: durable ordinary intent %v", head.UnresolvedIntents[0])
+			case "advisory":
+				// Post-fix tree: the transition has not passed the
+				// advisory lock, so no intent exists.
+				if len(head.UnresolvedIntents) != 0 {
+					t.Fatalf("FRONTIER at the advisory park: unresolved intents=%v, want none (the transition has not passed the advisory lock)", head.UnresolvedIntents)
+				}
+				t.Logf("FRONTIER at the advisory park: no intent (the transition has not passed the advisory lock)")
 			}
 			pauseReleased = true
 			close(pause.release)
@@ -591,25 +609,39 @@ END $$`)
 // f02WaitTransitionParked waits until the fresh transition has either
 // parked on the tenant recheck advisory lock (post-fix) or completed
 // without parking (pre-fix fast path).
-func f02WaitTransitionParked(t *testing.T, fx *pp10ContinuityFixture, done <-chan *httptest.ResponseRecorder) {
+// f02WaitTransitionParked waits until the fresh transition has either
+// parked at its recheck advisory lock (the post-fix park point, before
+// gate evaluation) or at its Phase 1 position UPDATE (the pre-fix park
+// point, after the intent is durable), and reports which park point was
+// reached. Completion before any park and a missed deadline are test
+// failures.
+func f02WaitTransitionParked(t *testing.T, fx *pp10ContinuityFixture, done <-chan *httptest.ResponseRecorder) string {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
 		case <-done:
-			return
+			t.Fatal("fresh transition completed without parking at either park point")
 		default:
 		}
-		var parked int
-		err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT count(*) FROM pg_stat_activity
-			WHERE state='active' AND wait_event_type='Lock' AND wait_event='advisory' AND pid<>pg_backend_pid()
-			AND (query LIKE '%pg_advisory_xact_lock(hashtext%' OR query LIKE 'UPDATE synthetic_authority_position%')`).Scan(&parked)
-		if err == nil && parked > 0 {
-			return
+		var phaseOne, advisory int
+		err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT
+			count(*) FILTER (WHERE query LIKE 'UPDATE synthetic_authority_position%'),
+			count(*) FILTER (WHERE query LIKE '%pg_advisory_xact_lock(hashtext%')
+			FROM pg_stat_activity
+			WHERE state='active' AND wait_event_type='Lock' AND wait_event='advisory' AND pid<>pg_backend_pid()`).Scan(&phaseOne, &advisory)
+		if err == nil {
+			if phaseOne > 0 {
+				return "phase1"
+			}
+			if advisory > 0 {
+				return "advisory"
+			}
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatal("fresh transition neither parked (advisory or Phase 1) nor completed before the deadline")
+	return ""
 }
 
 func f02GrantRevoked(t *testing.T, fx *pp10ContinuityFixture, grant string) bool {
@@ -783,5 +815,269 @@ func TestF02PreparedPathPendingForwardingUnderHeldFence(t *testing.T) {
 	}
 	if len(head.UnresolvedIntents) != 0 {
 		t.Errorf("forwarding left unresolved intents: %v", head.UnresolvedIntents)
+	}
+}
+
+// TestF02PreparedPathOrdinaryWindowWins stages the ordinary-commit-first
+// (ordinary-window-wins) serialization order at the shared tenant
+// boundary, for BOTH ordinary window kinds (a protected release and a
+// fresh governing transition) and BOTH control owners (recovery
+// admission and the handoff lineage fence). While the ordinary
+// transaction holds its row-plus-advisory window mid-flight, the
+// control-owner fence is observed BLOCKED on the tenants row behind the
+// ordinary window and has appended nothing (no fence record, no control
+// slot). The ordinary window then commits within its bounded budget and
+// the fence lands only after it, with the ordinary's committed effects
+// surviving (the release's allow row binds its pre-fence governing
+// state; the transition's revocation record precedes the fence on the
+// chain). Note the prepared-holder bypass cannot co-exist with an open
+// ordinary window by construction — an ordinary window holds the
+// tenants row, so a fence arriving then queues behind a live holder
+// rather than taking the bypass — and the ordinary window itself is
+// bounded (5s), so a fence that cannot acquire the boundary within its
+// bounded retries fails closed without appending.
+func TestF02PreparedPathOrdinaryWindowWins(t *testing.T) {
+	for _, controller := range f02Controllers {
+		for _, window := range []string{"release", "transition"} {
+			t.Run(controller.name+"-"+window, func(t *testing.T) {
+				fx := newPP10ContinuityFixture(t)
+				surfaces := pp10AllSurfaces(t, fx)
+				member := surfaces[0]
+				ctx, cancel := context.WithTimeout(fx.http.ctx, 90*time.Second)
+				defer cancel()
+				tenant := fx.http.e.tenant
+
+				// Park the ordinary window mid-flight: the release at its
+				// allow-audit insert, the transition at its Phase 1
+				// boundary. Either park point is strictly inside the
+				// row-plus-advisory recheck-to-commit window.
+				var unblock func()
+				ordinaryDone := make(chan *httptest.ResponseRecorder, 1)
+				if window == "release" {
+					unblock = f02ParkAllowInserts(t, fx)
+					go func() {
+						ordinaryDone <- fx.http.send(ctx, "alice", http.MethodGet, member.Path, "")
+					}()
+					f02WaitParkedRelease(t, fx, ordinaryDone)
+				} else {
+					unblock = f02ParkPhaseOne(t, fx)
+					go func() {
+						ordinaryDone <- fx.http.send(ctx, "erin", http.MethodPost, membershipBase+"grants/"+member.Grant+"/revoke", "")
+					}()
+					if got := f02WaitTransitionParked(t, fx, ordinaryDone); got != "phase1" {
+						t.Fatalf("fresh transition parked at %q, want the Phase 1 park point (no control owner is active yet)", got)
+					}
+				}
+
+				// fenceAttempt runs one control-owner fence call and
+				// reports its error and the control slot kind after it.
+				fenceAttempt := func() (error, string) {
+					if controller.name == "admission" {
+						svc, err := recovery.NewService(fx.operator, fx.guarded)
+						if err != nil {
+							t.Fatal(err)
+						}
+						_, _, aerr := svc.Admission(ctx, tenant)
+						head, herr := fx.operator.Head(ctx, tenant)
+						if herr != nil {
+							t.Fatal(herr)
+						}
+						return aerr, head.ControlSlot.Kind
+					}
+					next, err := authority.GenerateLineageKey()
+					if err != nil {
+						t.Fatal(err)
+					}
+					herr := fx.handoff.Handoff(ctx, tenant, fx.lineage.Digest(), next.Digest(), handoff.DrainEvidence{})
+					head, herr2 := fx.operator.Head(ctx, tenant)
+					if herr2 != nil {
+						t.Fatal(herr2)
+					}
+					return herr, head.ControlSlot.Kind
+				}
+
+				// Start the control-owner fence. It queues behind the
+				// ordinary window's tenants row lock.
+				type fenceResult struct {
+					err  error
+					slot string
+				}
+				fenceDone := make(chan fenceResult, 1)
+				go func() {
+					err, slot := fenceAttempt()
+					fenceDone <- fenceResult{err, slot}
+				}()
+
+				// Observe the fence BLOCKED on the tenants row behind the
+				// ordinary window (its boundary session waits on the row
+				// lock, never on an advisory trigger). While it is
+				// blocked the fence has appended nothing.
+				blockedDeadline := time.Now().Add(5 * time.Second)
+				blockedSeen := false
+				for !blockedSeen && time.Now().Before(blockedDeadline) {
+					var blocked int
+					err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT count(*) FROM pg_stat_activity
+						WHERE state='active' AND wait_event_type='Lock' AND wait_event='transactionid' AND pid<>pg_backend_pid()
+						AND query LIKE '%FOR NO KEY UPDATE%'`).Scan(&blocked)
+					if err == nil && blocked > 0 {
+						blockedSeen = true
+						break
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+				if !blockedSeen {
+					t.Fatal("control-owner fence never queued behind the ordinary window's tenants row lock")
+				}
+				head, err := fx.operator.Head(ctx, tenant)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if head.ControlSlot.Kind != "" {
+					t.Fatalf("fence took the control slot while the ordinary window was in flight: %+v", head.ControlSlot)
+				}
+				chain, err := fx.operator.Chain(ctx, tenant, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fenceCount := 0
+				for _, r := range chain {
+					if r.Kind == authority.KindRecoveryFence || r.Kind == authority.KindLineageFence || r.Kind == authority.KindRecoveryAdmission {
+						fenceCount++
+					}
+				}
+				// fenceCountBaseline includes the fixture bootstrap's
+				// lineage fence; while the ordinary window is open, no NEW
+				// fence record may appear.
+				fenceCountBaseline := fenceCount
+				t.Logf("fence records while the ordinary window is in flight: %d (baseline incl. the bootstrap fence)", fenceCount)
+
+				// The ordinary window commits within its bounded budget;
+				// only then can the fence land, and the ordinary's effects
+				// survive it.
+				unblock()
+				var revokeIndex int = -1
+				var transitionRefused bool
+				select {
+				case resp := <-ordinaryDone:
+					if window == "release" {
+						if resp.Code != http.StatusOK {
+							t.Fatalf("release returned code=%d, want 200", resp.Code)
+						}
+						if n := pp10SurfaceAllows(t, fx, member); n != 1 {
+							t.Fatalf("release allow rows=%d, want 1", n)
+						}
+					} else if resp.Code == http.StatusOK || resp.Code == http.StatusNoContent {
+						// The whole transition won the race: its Phase 2
+						// record precedes the fence on the chain.
+						if !f02GrantRevoked(t, fx, member.Grant) {
+							t.Fatal("revocation did not apply")
+						}
+						chain, cerr := fx.operator.Chain(ctx, tenant, 0)
+						if cerr != nil {
+							t.Fatal(cerr)
+						}
+						for i, r := range chain {
+							if r.Kind == authority.KindRevoke {
+								revokeIndex = i
+							}
+						}
+						if revokeIndex < 0 {
+							t.Fatal("revocation record not found on the chain")
+						}
+					} else if resp.Code == http.StatusServiceUnavailable {
+						// The fence-wins order: Phase 1 (the governing
+						// commit) landed BEFORE the fence — the grant is
+						// already revoked — and the Phase 2 publication is
+						// refused under the active fence with exactly one
+						// pending row for the guarded auto-resolution
+						// (Q-02/Q-03). Both orderings are legal; either
+						// way the ordinary governing commit precedes the
+						// fence.
+						transitionRefused = true
+					} else {
+						t.Fatalf("revocation returned code=%d, want 200/204 (transition won) or 503 (fence won, pending work)", resp.Code)
+					}
+				case <-time.After(15 * time.Second):
+					t.Fatal("ordinary window never completed")
+				}
+				if window == "transition" && !f02GrantRevoked(t, fx, member.Grant) {
+					t.Fatal("the Phase 1 governing commit (grant revocation) did not land before the fence")
+				}
+
+				select {
+				case res := <-fenceDone:
+					// A fence append that loses its CAS to the ordinary
+					// window's own record is the exact-retry contract:
+					// nothing landed over the ordinary record. Retry with
+					// a fresh CAS; the fence must then land.
+					ferr, slot := res.err, res.slot
+					for attempt := 0; ; attempt++ {
+						if ferr != nil && strings.Contains(ferr.Error(), "cas_stale") {
+							if slot != "" {
+								t.Fatalf("CAS-failed fence left control state behind: %q", slot)
+							}
+							if attempt >= 2 {
+								t.Fatalf("fence append kept losing the CAS after the ordinary commit: %v", ferr)
+							}
+							t.Logf("fence append lost the CAS to the ordinary record (exact-retry shape); retrying (attempt %d)", attempt+1)
+							ferr, slot = fenceAttempt()
+							continue
+						}
+						if controller.name == "admission" {
+							if ferr != nil {
+								t.Fatalf("admission after the ordinary commit: %v", ferr)
+							}
+						} else if ferr == nil {
+							t.Fatal("handoff completed without positive drain evidence")
+						}
+						break
+					}
+				case <-time.After(15 * time.Second):
+					t.Fatal("control-owner fence never terminated")
+				}
+				head, err = fx.operator.Head(ctx, tenant)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := "recovery"
+				if controller.name == "handoff" {
+					want = "handoff"
+				}
+				if head.ControlSlot.Kind != want {
+					t.Fatalf("fence control slot=%q, want %q", head.ControlSlot.Kind, want)
+				}
+				chain, err = fx.operator.Chain(ctx, tenant, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fenceIndex := -1
+				fenceCountAfter := 0
+				for i, r := range chain {
+					if r.Kind == authority.KindRecoveryFence || r.Kind == authority.KindLineageFence || r.Kind == authority.KindRecoveryAdmission {
+						fenceIndex = i
+						fenceCountAfter++
+					}
+				}
+				if fenceIndex < 0 || fenceCountAfter != fenceCountBaseline+1 {
+					t.Fatalf("fence did not land exactly once after the ordinary commit: before=%d after=%d", fenceCountBaseline, fenceCountAfter)
+				}
+				if window == "release" {
+					if n := pp10SurfaceAllows(t, fx, member); n != 1 {
+						t.Fatalf("release allow rows after the fence=%d, want 1 (the pre-fence committed allow row survives)", n)
+					}
+				} else if !transitionRefused {
+					if fenceIndex < revokeIndex {
+						t.Fatalf("fence record (chain index %d) precedes the committed revocation (index %d)", fenceIndex, revokeIndex)
+					}
+				}
+				pendingAfter, _ := f02AuthorityState(t, fx)
+				if window == "transition" && transitionRefused && pendingAfter != 1 {
+					t.Errorf("fence-wins refusal left %d pending rows, want exactly 1 (the guarded auto-resolution shape)", pendingAfter)
+				}
+				if window == "release" && pendingAfter != 0 {
+					t.Errorf("pending rows after the sequence=%d, want 0", pendingAfter)
+				}
+			})
+		}
 	}
 }
