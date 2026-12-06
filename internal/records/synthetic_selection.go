@@ -101,7 +101,7 @@ func (s *SyntheticInspection) transaction(ctx context.Context, p store.Principal
 	// or the fence waits for this transaction's whole recheck-to-commit
 	// window. No release can commit an allow row under a fence that landed
 	// through the prepared-holder path (Q-24's ordering invariant).
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, p.TenantID); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 7264))`, p.TenantID); err != nil {
 		return ErrSyntheticUnavailable
 	}
 	active, err := syntheticActive(ctx, tx, p.TenantID, p.UserID)

@@ -90,7 +90,7 @@ func AcquireTenantBoundary(ctx context.Context, db *pgxpool.Pool, tenant string)
 			if aerr != nil {
 				return nil, aerr
 			}
-			if _, err := atx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, tenant); err != nil {
+			if _, err := atx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 7264))`, tenant); err != nil {
 				atx.Rollback(context.Background()) //nolint:errcheck
 				return nil, err
 			}

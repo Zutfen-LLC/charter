@@ -149,7 +149,7 @@ func (s *SyntheticInspection) transition(ctx context.Context, actor store.Princi
 	// refusal a clean gate refusal instead of an aborted append, and keeps
 	// every authority-sensitive window uniform with the resolver's
 	// two-order construction.
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, tenant); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 7264))`, tenant); err != nil {
 		return ErrSyntheticUnavailable
 	}
 	active, err := syntheticActive(ctx, tx, tenant, p.UserID)
@@ -500,8 +500,10 @@ func (s *SyntheticInspection) resolveIntent(ctx context.Context, tenant string, 
 	// this advisory across its authority append, so the recheck either
 	// waits for that append to land (and then aborts on the active
 	// fence) or the fence waits for this transaction's whole
-	// recheck-to-Phase-1 window (and linearizes after the commit).
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, tenant); err != nil {
+	// recheck-to-Phase-1 window (and linearizes after the commit). The
+	// 64-bit hashtextextended key keeps distinct tenants on distinct
+	// advisory locks (the 32-bit hashtext space admitted collisions).
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 7264))`, tenant); err != nil {
 		return
 	}
 	m, err := readAuthorityMarkers(ctx, tx, tenant)

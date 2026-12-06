@@ -394,6 +394,15 @@ func TestF02PreparedPathReleaseRefusesUnderLandedFence(t *testing.T) {
 				readDone <- fx.http.send(ctx, "alice", http.MethodGet, surface.Path, "")
 			}()
 			f02WaitParkedRelease(t, fx, readDone)
+			// While the fence append is still held, the release must not
+			// have completed: no allow commit can land under an in-flight
+			// fence append (post-fix it waits on the recheck advisory
+			// lock; pre-fix it is parked at its allow-audit insert).
+			select {
+			case resp := <-readDone:
+				t.Fatalf("release completed while the fence append was still held (code=%d)", resp.Code)
+			default:
+			}
 			// The fence append lands while the release is inside its window.
 			pauseReleased = true
 			close(pause.release)
@@ -421,89 +430,162 @@ func TestF02PreparedPathReleaseRefusesUnderLandedFence(t *testing.T) {
 
 // TestF02PreparedPathFreshTransitionRefusesUnderLandedFence stages the
 // same interleaving for an ordinary fresh governing transition (a grant
-// revocation). Required ordering: the transition must refuse under the
-// landed fence with no mutation, no pending row and no new intent. The
-// pre-fix code instead let the transition run its whole window (its
-// Phase 0 append made the held fence append lose its CAS, so no fence
-// landed and the revocation succeeded) — this regression pins the
-// construction-based ordering for the mutation path.
+// revocation) under BOTH control owners. A BEFORE UPDATE trigger on
+// synthetic_authority_position parks the transition deterministically at
+// its Phase 1 boundary, so the pre-fix tree demonstrates the exact
+// maintainer-named frontier: the ordinary intent is durable on the chain
+// (observed through the operator client) while Phase 1 is uncommitted and
+// the fence append is still held; the held append then loses its CAS to
+// the durable intent, so no fence lands — the fresh-transition defect
+// hypothesis is behaviorally refuted by the append CAS. The post-fix tree
+// parks the transition earlier, on the recheck advisory lock before its
+// gate evaluation, and the required ordering holds: the transition
+// refuses under the landed fence with no mutation, no pending row and no
+// new intent.
 func TestF02PreparedPathFreshTransitionRefusesUnderLandedFence(t *testing.T) {
 	syntheticErrorDetail = func(err error) { t.Logf("SANITIZED-503 underlying: %v", err) }
 	t.Cleanup(func() { syntheticErrorDetail = nil })
-	records.SetGateStateDebug(func(state records.GateState, tenant, detail string) {
-		t.Logf("GATE-CLOSED state=%s tenant=%s detail=%s", state, tenant, detail)
-	})
-	t.Cleanup(func() { records.SetGateStateDebug(func(records.GateState, string, string) {}) })
-	fx := newPP10ContinuityFixture(t)
-	surfaces := pp10AllSurfaces(t, fx)
-	member := surfaces[0]
-	revokedBefore := f02GrantRevoked(t, fx, member.Grant)
-	pendingBefore, positionBefore := f02AuthorityState(t, fx)
+	for _, controller := range f02Controllers {
+		t.Run(controller.name, func(t *testing.T) {
+			fx := newPP10ContinuityFixture(t)
+			records.SetGateStateDebug(func(state records.GateState, tenant, detail string) {
+				t.Logf("GATE-CLOSED state=%s detail=%s", state, detail)
+			})
+			surfaces := pp10AllSurfaces(t, fx)
+			member := surfaces[0]
+			revokedBefore := f02GrantRevoked(t, fx, member.Grant)
+			pendingBefore, positionBefore := f02AuthorityState(t, fx)
 
-	resolveHolder := f02PreparedHolder(t, fx)
-	base := authority.UnixTransport(fx.listener.Addr().String())
-	pause := &f02AppendPause{base: base, kind: authority.KindRecoveryAdmission, arrived: make(chan struct{}, 1), release: make(chan struct{})}
-	fx.operatorTransport.Use(pause)
-	t.Cleanup(func() { fx.operatorTransport.Use(base) })
+			// Park the transition at its Phase 1 boundary (the
+			// position UPDATE) so the intent-durable-before-Phase-1
+			// frontier is observable on the pre-fix tree.
+			parkPark := f02ParkPhaseOne(t, fx)
 
-	ctx, cancel := context.WithTimeout(fx.http.ctx, 60*time.Second)
-	defer cancel()
-	controller := f02Controllers[0]
-	fenceApplied := controller.start(ctx, t, fx)
-	pauseReleased := false
-	defer func() {
-		if !pauseReleased {
+			resolveHolder := f02PreparedHolder(t, fx)
+			base := authority.UnixTransport(fx.listener.Addr().String())
+			pause := &f02AppendPause{base: base, kind: fenceKindOf(controller.name), arrived: make(chan struct{}, 1), release: make(chan struct{})}
+			fx.operatorTransport.Use(pause)
+			t.Cleanup(func() { fx.operatorTransport.Use(base) })
+
+			ctx, cancel := context.WithTimeout(fx.http.ctx, 60*time.Second)
+			defer cancel()
+			fenceApplied := controller.start(ctx, t, fx)
+			pauseReleased := false
+			defer func() {
+				if !pauseReleased {
+					close(pause.release)
+				}
+			}()
+			select {
+			case <-pause.arrived:
+			case <-time.After(20 * time.Second):
+				t.Fatal("fence authority append never reached the transport")
+			}
+			resolveHolder()
+			revokeDone := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				revokeDone <- fx.http.send(ctx, "erin", http.MethodPost, membershipBase+"grants/"+member.Grant+"/revoke", "")
+			}()
+			// Post-fix the transition parks on the recheck advisory lock
+			// before its gate evaluation; pre-fix it reaches and parks at
+			// Phase 1 (intent already durable). Observe the frontier on
+			// whichever park point is reached.
+			f02WaitTransitionParked(t, fx, revokeDone)
+			// Observe the frontier through the lineage-authenticated
+			// serving client: its nonce stream is independent of the
+			// operator client whose append is parked mid-flight (the AC
+			// enforces one monotonic operator nonce stream — any
+			// operator-keyed request during the hold would invalidate the
+			// held append's proof).
+			if head, err := fx.serving.Head(ctx, fx.http.e.tenant); err == nil {
+				t.Logf("FRONTIER observation at the park point: unresolved intents=%v (pre-fix: the durable ordinary intent; post-fix: none — the transition has not passed the advisory lock)", head.UnresolvedIntents)
+			} else {
+				t.Logf("FRONTIER observation: serving head unavailable (%v)", err)
+			}
+			pauseReleased = true
 			close(pause.release)
+			if !fenceApplied() {
+				t.Fatal("fence did not land through the prepared-holder path")
+			}
+			var resp *httptest.ResponseRecorder
+			select {
+			case resp = <-revokeDone:
+			case <-time.After(15 * time.Second):
+				t.Fatal("revocation never terminated")
+			}
+			if resp.Code != http.StatusServiceUnavailable {
+				t.Errorf("fresh transition under a landed %s fence returned code=%d, want 503 (sanitized refusal)", controller.name, resp.Code)
+			}
+			if revoked := f02GrantRevoked(t, fx, member.Grant); revoked != revokedBefore {
+				t.Error("fresh transition mutated the grant row under the landed fence")
+			}
+			pending, position := f02AuthorityState(t, fx)
+			if pending != pendingBefore {
+				t.Errorf("fresh transition left a pending row under the landed fence: before=%d after=%d", pendingBefore, pending)
+			}
+			if position != positionBefore {
+				t.Errorf("fresh transition advanced the authority position under the landed fence: before=%d after=%d", positionBefore, position)
+			}
+			// The serving lineage's own Head is refused under the active
+			// fence (fenced lineage); the operator client observes the
+			// control state.
+			head, err := fx.operator.Head(ctx, fx.http.e.tenant)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(head.UnresolvedIntents) != 0 {
+				t.Errorf("fresh transition appended an intent under the landed fence: %v", head.UnresolvedIntents)
+			}
+			parkPark()
+		})
+	}
+}
+
+// f02ParkPhaseOne parks an ordinary transition at its Phase 1 boundary:
+// a BEFORE UPDATE trigger on synthetic_authority_position takes a
+// test-held advisory lock, so the transition stops deterministically
+// after its Phase 0 intent append is durable and before its Phase 1
+// commit. The returned release function unparks it (idempotent).
+func f02ParkPhaseOne(t *testing.T, fx *pp10ContinuityFixture) (release func()) {
+	t.Helper()
+	ctx := fx.http.ctx
+	exec := func(q string) {
+		t.Helper()
+		if _, err := fx.http.e.st.DB.Exec(ctx, q); err != nil {
+			t.Fatalf("phase-one park fixture (%s): %v", q, err)
 		}
-	}()
-	select {
-	case <-pause.arrived:
-	case <-time.After(20 * time.Second):
-		t.Fatal("admission authority append never reached the transport")
 	}
-	resolveHolder()
-	revokeDone := make(chan *httptest.ResponseRecorder, 1)
-	go func() {
-		revokeDone <- fx.http.send(ctx, "erin", http.MethodPost, membershipBase+"grants/"+member.Grant+"/revoke", "")
-	}()
-	// The transition either parks on the tenant recheck advisory lock
-	// (post-fix, before its gate evaluation) or runs its window freely
-	// (pre-fix, completing quickly). Wait deterministically for either
-	// shape so the fence release happens strictly inside the window.
-	f02WaitTransitionParked(t, fx, revokeDone)
-	pauseReleased = true
-	close(pause.release)
-	if !fenceApplied() {
-		t.Fatal("fence did not land through the prepared-holder path")
-	}
-	var resp *httptest.ResponseRecorder
-	select {
-	case resp = <-revokeDone:
-	case <-time.After(15 * time.Second):
-		t.Fatal("revocation never terminated")
-	}
-	if resp.Code != http.StatusServiceUnavailable {
-		t.Errorf("fresh transition under a landed admission fence returned code=%d, want 503 (sanitized refusal)", resp.Code)
-	}
-	if revoked := f02GrantRevoked(t, fx, member.Grant); revoked != revokedBefore {
-		t.Error("fresh transition mutated the grant row under the landed fence")
-	}
-	pending, position := f02AuthorityState(t, fx)
-	if pending != pendingBefore {
-		t.Errorf("fresh transition left a pending row under the landed fence: before=%d after=%d", pendingBefore, pending)
-	}
-	if position != positionBefore {
-		t.Errorf("fresh transition advanced the authority position under the landed fence: before=%d after=%d", positionBefore, position)
-	}
-	// The serving lineage's own Head is refused under the active fence
-	// (fenced lineage); the operator client observes the control state.
-	head, err := fx.operator.Head(ctx, fx.http.e.tenant)
+	exec(`CREATE OR REPLACE FUNCTION f02_park_phase_one() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_advisory_xact_lock(743402, 918274);
+  RETURN NEW;
+END $$`)
+	t.Cleanup(func() { _, _ = fx.http.e.st.DB.Exec(ctx, `DROP FUNCTION IF EXISTS f02_park_phase_one()`) })
+	exec(`CREATE TRIGGER f02_park_phase_one BEFORE UPDATE ON synthetic_authority_position FOR EACH ROW EXECUTE FUNCTION f02_park_phase_one()`)
+	t.Cleanup(func() {
+		_, _ = fx.http.e.st.DB.Exec(ctx, `DROP TRIGGER IF EXISTS f02_park_phase_one ON synthetic_authority_position`)
+	})
+	blocker, err := fx.http.records.Acquire(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(head.UnresolvedIntents) != 0 {
-		t.Errorf("fresh transition appended an intent under the landed fence: %v", head.UnresolvedIntents)
+	if _, err := blocker.Exec(ctx, "BEGIN"); err != nil {
+		t.Fatal(err)
 	}
+	if _, err := blocker.Exec(ctx, "SELECT pg_advisory_xact_lock(743402, 918274)"); err != nil {
+		t.Fatal(err)
+	}
+	var released bool
+	release = func() {
+		if released {
+			return
+		}
+		released = true
+		_, _ = blocker.Exec(ctx, "COMMIT")
+		blocker.Release()
+	}
+	t.Cleanup(release)
+	return release
 }
 
 // f02WaitTransitionParked waits until the fresh transition has either
@@ -521,12 +603,13 @@ func f02WaitTransitionParked(t *testing.T, fx *pp10ContinuityFixture, done <-cha
 		var parked int
 		err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT count(*) FROM pg_stat_activity
 			WHERE state='active' AND wait_event_type='Lock' AND wait_event='advisory' AND pid<>pg_backend_pid()
-			AND query LIKE '%pg_advisory_xact_lock(hashtext%'`).Scan(&parked)
+			AND (query LIKE '%pg_advisory_xact_lock(hashtext%' OR query LIKE 'UPDATE synthetic_authority_position%')`).Scan(&parked)
 		if err == nil && parked > 0 {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+	t.Fatal("fresh transition neither parked (advisory or Phase 1) nor completed before the deadline")
 }
 
 func f02GrantRevoked(t *testing.T, fx *pp10ContinuityFixture, grant string) bool {
@@ -544,4 +627,161 @@ func f02AuthorityState(t *testing.T, fx *pp10ContinuityFixture) (pending, positi
 		t.Fatal(err)
 	}
 	return
+}
+
+// TestF02PreparedPathPreFenceCompletionPreserved exercises the ordinary-
+// commit-first order: a release that completes its whole window BEFORE the
+// control-owner fence starts remains legal — the allow row binds the
+// pre-fence governing state, the fence then lands normally, and both
+// effects coexist. Legal pre-fence completion is preserved by the
+// correction.
+func TestF02PreparedPathPreFenceCompletionPreserved(t *testing.T) {
+	fx := newPP10ContinuityFixture(t)
+	surfaces := pp10AllSurfaces(t, fx)
+	surface := surfaces[0]
+	pp10SurfaceRead(t, fx, surface, 200)
+	svc, err := recovery.NewService(fx.operator, fx.guarded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := fx.http.ctx
+	id, _, err := svc.Admission(ctx, fx.http.e.tenant)
+	if err != nil {
+		t.Fatalf("admission after a completed release: %v", err)
+	}
+	head, err := fx.operator.Head(ctx, fx.http.e.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if head.ControlSlot.Kind != "recovery" || head.ControlSlot.ID != id {
+		t.Fatalf("admission did not take the control slot: %+v", head.ControlSlot)
+	}
+	if n := pp10SurfaceAllows(t, fx, surface); n != 1 {
+		t.Fatalf("pre-fence allow rows=%d want=1 (the ordering release)", n)
+	}
+}
+
+// TestF02PreparedPathPendingForwardingUnderHeldFence interleaves the
+// pending-completion forwarding and acknowledgment entrypoints with a held
+// prepared-holder fence append: pending work (a revocation interrupted
+// after its Phase 1 commit) is forwarded while the control owner's append
+// is held at the transport. The forwarding append lands (its CAS expected
+// the pre-fence slot), so the held fence append loses its CAS and the
+// admission FAILS without fencing — the Q-28 stale-append refusal — and
+// the pending work is resolved and acknowledged normally.
+func TestF02PreparedPathPendingForwardingUnderHeldFence(t *testing.T) {
+	fx := newPP10ContinuityFixture(t)
+	surfaces := pp10AllSurfaces(t, fx)
+	member := surfaces[0]
+	ctx, cancel := context.WithTimeout(fx.http.ctx, 60*time.Second)
+	defer cancel()
+	tenant := fx.http.e.tenant
+
+	// Interrupt a revocation after its Phase 1 commit: pending row plus
+	// unresolved intent, no authority record yet.
+	records.TransitionFault = func(afterPhase int) bool { return afterPhase == 1 }
+	t.Cleanup(func() { records.TransitionFault = nil })
+	fx.http.call(t, "erin", http.MethodPost, membershipBase+"grants/"+member.Grant+"/revoke", "", http.StatusServiceUnavailable)
+	pendingCount := func() int {
+		t.Helper()
+		var n int
+		if err := fx.http.e.st.DB.QueryRow(ctx, `SELECT count(*) FROM synthetic_authority_pending WHERE tenant_id=$1`, tenant).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if pendingCount() != 1 {
+		t.Fatalf("interrupted revocation left %d pending rows, want 1", pendingCount())
+	}
+
+	gate := records.NewAuthorityGate(fx.serving)
+	if err := gate.Startup(ctx); err != nil {
+		t.Fatal(err)
+	}
+	inspection, err := records.NewGatedSyntheticInspectionStore(ctx, fx.http.service, fx.http.fixture.readback, gate)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resolveHolder := f02PreparedHolder(t, fx)
+	base := authority.UnixTransport(fx.listener.Addr().String())
+	pause := &f02AppendPause{base: base, kind: authority.KindRecoveryAdmission, arrived: make(chan struct{}, 1), release: make(chan struct{})}
+	fx.operatorTransport.Use(pause)
+	t.Cleanup(func() { fx.operatorTransport.Use(base) })
+
+	svc, err := recovery.NewService(fx.operator, fx.guarded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admissionDone := make(chan error, 1)
+	go func() {
+		_, _, aerr := svc.Admission(ctx, tenant)
+		admissionDone <- aerr
+	}()
+	pauseReleased := false
+	defer func() {
+		if !pauseReleased {
+			close(pause.release)
+		}
+	}()
+	select {
+	case <-pause.arrived:
+	case <-time.After(20 * time.Second):
+		t.Fatal("admission authority append never reached the transport")
+	}
+	resolveHolder()
+
+	// Forward the pending work while the fence append is held.
+	resolveDone := make(chan struct{})
+	go func() {
+		defer close(resolveDone)
+		inspection.ResolveOutstanding(ctx, tenant)
+	}()
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) && pendingCount() != 0 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if pendingCount() != 0 {
+		t.Fatal("pending forwarding never resolved the interrupted revocation")
+	}
+	select {
+	case <-resolveDone:
+	case <-time.After(15 * time.Second):
+		t.Fatal("resolver never terminated")
+	}
+	if revoked := f02GrantRevoked(t, fx, member.Grant); !revoked {
+		t.Error("forwarded revocation did not apply")
+	}
+
+	// The held fence append now loses its CAS to the forwarded record:
+	// the admission fails closed without fencing.
+	pauseReleased = true
+	close(pause.release)
+	select {
+	case err := <-admissionDone:
+		if err == nil {
+			t.Fatal("admission fenced over pending work it did not capture")
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("admission never terminated")
+	}
+	head, err := fx.operator.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if head.ControlSlot.Kind != "" || head.RecoveryActive {
+		t.Fatalf("failed admission left control state behind: %+v", head.ControlSlot)
+	}
+	chain, err := fx.operator.Chain(ctx, tenant, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range chain {
+		if r.Kind == authority.KindRecoveryFence {
+			t.Error("failed admission appended a recovery fence")
+		}
+	}
+	if len(head.UnresolvedIntents) != 0 {
+		t.Errorf("forwarding left unresolved intents: %v", head.UnresolvedIntents)
+	}
 }
