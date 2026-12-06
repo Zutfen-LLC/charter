@@ -43,14 +43,15 @@ func guardedRecoveryWriterPool(t *testing.T, pool *pgxpool.Pool) *pgxpool.Pool {
 	// still open and before the schema teardown. A cleanup failure fails
 	// the test: a leaked role must never pass silently.
 	t.Cleanup(func() {
+		// Attempt every cleanup step and report each failure: a failed
+		// REVOKE must not skip the DROP ROLE attempt.
 		for _, q := range []string{
 			"REVOKE USAGE ON SCHEMA " + pgx.Identifier{schema}.Sanitize() + " FROM " + pgx.Identifier{login}.Sanitize(),
 			"REVOKE charter_synthetic_recovery FROM " + pgx.Identifier{login}.Sanitize(),
 			"DROP ROLE " + pgx.Identifier{login}.Sanitize(),
 		} {
 			if _, err := pool.Exec(context.Background(), q); err != nil {
-				t.Errorf("guarded recovery writer role cleanup (%s): %v", login, err)
-				return
+				t.Errorf("guarded recovery writer role cleanup step (%s): %v", q, err)
 			}
 		}
 	})

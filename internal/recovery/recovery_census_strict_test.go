@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"reflect"
@@ -18,6 +19,7 @@ import (
 	"github.com/Zutfen-LLC/charter/internal/store"
 	"github.com/Zutfen-LLC/charter/internal/testdb"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -361,9 +363,9 @@ func TestStrictCensusFixturePrefix(t *testing.T) {
 // audit row written, and CaptureAndFence returns the error before fencing
 // with no authority effect.
 func TestStrictCensusQueryFailureDeny(t *testing.T) {
-	for _, tc := range []struct{ name, view string }{
-		{"lock_census", "pg_catalog.pg_locks"},
-		{"prepared_census", "pg_catalog.pg_prepared_xacts"},
+	for _, tc := range []struct{ name, view, short string }{
+		{"lock_census", "pg_catalog.pg_locks", "pg_locks"},
+		{"prepared_census", "pg_catalog.pg_prepared_xacts", "pg_prepared_xacts"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newStrictFixture(t)
@@ -380,6 +382,16 @@ func TestStrictCensusQueryFailureDeny(t *testing.T) {
 			if writer == "charter" {
 				t.Fatal("recovery writer is the fixture superuser; injection would not bind")
 			}
+			// The fixture database is exclusively owned by this serial
+			// package run: no concurrent suite executes against it while
+			// the database-wide PUBLIC privilege is revoked here.
+			var publicHadSelect bool
+			if err := f.pool.QueryRow(ctx, "SELECT has_table_privilege('public', $1, 'SELECT')", tc.view).Scan(&publicHadSelect); err != nil {
+				t.Fatal(err)
+			}
+			if !publicHadSelect {
+				t.Fatalf("%s is not publicly readable in the fixture posture; the injection would not bind", tc.view)
+			}
 			exec := func(q string) {
 				t.Helper()
 				if _, err := f.pool.Exec(ctx, q); err != nil {
@@ -388,14 +400,38 @@ func TestStrictCensusQueryFailureDeny(t *testing.T) {
 			}
 			exec("REVOKE SELECT ON " + tc.view + " FROM PUBLIC")
 			t.Cleanup(func() {
-				if _, err := f.pool.Exec(ctx, "GRANT SELECT ON "+tc.view+" TO PUBLIC"); err != nil {
+				// Restore the captured prior privilege state exactly
+				// (conditional, so an initially-revoked state is never
+				// granted) and verify the restoration.
+				restore := "REVOKE SELECT ON " + tc.view + " FROM PUBLIC"
+				if publicHadSelect {
+					restore = "GRANT SELECT ON " + tc.view + " TO PUBLIC"
+				}
+				if _, err := f.pool.Exec(ctx, restore); err != nil {
 					t.Errorf("census failure restore (%s): %v", tc.view, err)
 				}
+				var restored bool
+				if err := f.pool.QueryRow(ctx, "SELECT has_table_privilege('public', $1, 'SELECT')", tc.view).Scan(&restored); err != nil {
+					t.Errorf("census failure restore check (%s): %v", tc.view, err)
+				} else if restored != publicHadSelect {
+					t.Errorf("census failure restore (%s): public select=%v want=%v", tc.view, restored, publicHadSelect)
+				}
 			})
-			_, err := f.svc.Drain(ctx, f.tenant, f.id, f.opts)
-			if err == nil {
-				t.Fatalf("drain succeeded with the %s query unreadable", tc.name)
+			requireCensusPermissionError := func(stage string, err error) {
+				t.Helper()
+				if err == nil {
+					t.Fatalf("%s succeeded with the %s query unreadable", stage, tc.name)
+				}
+				var pgErr *pgconn.PgError
+				if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
+					t.Fatalf("%s error is not the injected census permission failure: %v", stage, err)
+				}
+				if !strings.Contains(pgErr.Message, tc.short) {
+					t.Fatalf("%s permission error names neither the target catalog view (%s): %v", stage, tc.view, pgErr.Message)
+				}
 			}
+			_, err := f.svc.Drain(ctx, f.tenant, f.id, f.opts)
+			requireCensusPermissionError("drain", err)
 			var denied int
 			if derr := f.pool.QueryRow(ctx, `SELECT count(*) FROM synthetic_recovery_audit WHERE tenant_id=$1 AND action='drain' AND outcome='deny'`, f.tenant).Scan(&denied); derr != nil {
 				t.Fatal(derr)
@@ -412,9 +448,7 @@ func TestStrictCensusQueryFailureDeny(t *testing.T) {
 				t.Fatal(cerr)
 			}
 			_, ferr := f.svc.CaptureAndFence(ctx, f.tenant, f.id, f.generation)
-			if ferr == nil {
-				t.Fatalf("capture fenced despite the %s query being unreadable", tc.name)
-			}
+			requireCensusPermissionError("capture", ferr)
 			after, aerr := f.ac.Head(ctx, f.tenant)
 			if aerr != nil {
 				t.Fatal(aerr)
