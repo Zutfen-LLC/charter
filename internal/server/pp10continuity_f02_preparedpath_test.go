@@ -896,6 +896,20 @@ func TestF02PreparedPathOrdinaryWindowWins(t *testing.T) {
 					return herr, head.ControlSlot.Kind
 				}
 
+				// Pre-contender fence-record baseline (includes the
+				// fixture bootstrap's lineage fence).
+				chainBefore, err := fx.operator.Chain(ctx, tenant, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fenceCountBaseline := 0
+				for _, r := range chainBefore {
+					if r.Kind == authority.KindRecoveryFence || r.Kind == authority.KindLineageFence || r.Kind == authority.KindRecoveryAdmission {
+						fenceCountBaseline++
+					}
+				}
+				t.Logf("pre-contender fence records: %d (baseline incl. the bootstrap fence)", fenceCountBaseline)
+
 				// Start the control-owner fence. It queues behind the
 				// ordinary window's tenants row lock.
 				type fenceResult struct {
@@ -908,17 +922,30 @@ func TestF02PreparedPathOrdinaryWindowWins(t *testing.T) {
 					fenceDone <- fenceResult{err, slot}
 				}()
 
-				// Observe the fence BLOCKED on the tenants row behind the
-				// ordinary window (its boundary session waits on the row
-				// lock, never on an advisory trigger). While it is
-				// blocked the fence has appended nothing.
+				// Observe the fence contender BLOCKED on the tenants row
+				// behind the ordinary window. The observation is bound to
+				// the tested pair: the waiting session's FOR NO KEY UPDATE
+				// query must be blocked BY the parked ordinary session
+				// itself (which is parked on the test trigger's advisory
+				// lock), so an unrelated waiter cannot satisfy the poll.
+				// A contender that terminates before its wait was
+				// observed is a test failure.
 				blockedDeadline := time.Now().Add(5 * time.Second)
 				blockedSeen := false
 				for !blockedSeen && time.Now().Before(blockedDeadline) {
+					select {
+					case res := <-fenceDone:
+						t.Fatalf("control-owner fence terminated before its row-lock wait was observed: err=%v slot=%q", res.err, res.slot)
+					default:
+					}
 					var blocked int
-					err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT count(*) FROM pg_stat_activity
-						WHERE state='active' AND wait_event_type='Lock' AND wait_event='transactionid' AND pid<>pg_backend_pid()
-						AND query LIKE '%FOR NO KEY UPDATE%'`).Scan(&blocked)
+					err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT count(*) FROM pg_stat_activity a
+						WHERE a.state='active' AND a.wait_event_type='Lock' AND a.wait_event='transactionid' AND a.pid<>pg_backend_pid()
+						AND a.query LIKE '%FOR NO KEY UPDATE%'
+						AND EXISTS (SELECT 1 FROM pg_stat_activity b
+							WHERE b.pid = ANY(pg_blocking_pids(a.pid))
+							AND b.wait_event_type='Lock' AND b.wait_event='advisory'
+							AND (b.query LIKE 'INSERT INTO synthetic%' OR b.query LIKE 'UPDATE synthetic_authority_position%'))`).Scan(&blocked)
 					if err == nil && blocked > 0 {
 						blockedSeen = true
 						break
@@ -939,17 +966,16 @@ func TestF02PreparedPathOrdinaryWindowWins(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				fenceCount := 0
+				fenceCountQueued := 0
 				for _, r := range chain {
 					if r.Kind == authority.KindRecoveryFence || r.Kind == authority.KindLineageFence || r.Kind == authority.KindRecoveryAdmission {
-						fenceCount++
+						fenceCountQueued++
 					}
 				}
-				// fenceCountBaseline includes the fixture bootstrap's
-				// lineage fence; while the ordinary window is open, no NEW
-				// fence record may appear.
-				fenceCountBaseline := fenceCount
-				t.Logf("fence records while the ordinary window is in flight: %d (baseline incl. the bootstrap fence)", fenceCount)
+				if fenceCountQueued != fenceCountBaseline {
+					t.Fatalf("fence records while the contender is queued behind the ordinary window: %d, pre-contender baseline %d (no new fence record may appear)", fenceCountQueued, fenceCountBaseline)
+				}
+				t.Logf("fence records while the contender is queued: %d (equals the pre-contender baseline)", fenceCountQueued)
 
 				// The ordinary window commits within its bounded budget;
 				// only then can the fence land, and the ordinary's effects
