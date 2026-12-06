@@ -194,6 +194,7 @@ func verifySyntheticACL(ctx context.Context, db *pgxpool.Pool, user, kind, schem
 	reads = slices.Concat(reads, []string{
 		"synthetic_authority_position", "synthetic_authority_pending", "synthetic_grant_invalidations",
 		"synthetic_recovery_steps", "synthetic_control_acknowledgments", "synthetic_recovery_audit",
+		"synthetic_fence_pending",
 	})
 	writes = maps.Clone(writes)
 	writes["synthetic_authority_position"] = map[string][]string{"INSERT": {"*"}, "UPDATE": {"position", "acked_position", "acked_digest", "completion_root"}}

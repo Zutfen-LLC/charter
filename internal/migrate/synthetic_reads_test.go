@@ -80,7 +80,7 @@ func TestSyntheticProtectedReadsExactPredecessor(t *testing.T) {
 	before := snapshot()
 	applied, err := migrate.Up(ctx, pool)
 	must(err)
-	if !slices.Equal(applied, []string{next, "0018_authority_continuity.sql", "0019_release_authority_binding.sql", "0020_recovery_drain_binding.sql", "0021_governing_authority_reads.sql", "0022_guarded_epoch_writer.sql"}) {
+	if !slices.Equal(applied, []string{next, "0018_authority_continuity.sql", "0019_release_authority_binding.sql", "0020_recovery_drain_binding.sql", "0021_governing_authority_reads.sql", "0022_guarded_epoch_writer.sql", "0023_fence_append_pending.sql"}) {
 		t.Fatalf("unexpected migration delta: %v", applied)
 	}
 	if got := snapshot(); got != before {

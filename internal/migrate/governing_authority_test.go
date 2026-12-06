@@ -105,14 +105,14 @@ func TestGoverningAuthorityExactPredecessorAndRerun(t *testing.T) {
       (a.privilege_type='SELECT' AND c.relname IN ('synthetic_preserve_duties','synthetic_inspection_policy_revisions','synthetic_inspection_requests','synthetic_membership_policies','synthetic_membership_requests','synthetic_membership_grants','synthetic_read_policies','synthetic_read_requests','synthetic_read_grants','synthetic_grant_invalidations','tenant_roles')) OR
       (c.relname='audit_log' AND a.privilege_type='INSERT') OR
       (c.relname='audit_log_id_seq' AND a.privilege_type='USAGE')))
-   )) ORDER BY c.relname) FROM pg_class c WHERE c.relnamespace=current_schema()::regnamespace AND c.relkind IN ('r','S','v'))
+   )) ORDER BY c.relname) FROM pg_class c WHERE c.relnamespace=current_schema()::regnamespace AND c.relkind IN ('r','S','v') AND c.relname<>'synthetic_fence_pending')
   )::text`, next).Scan(&result))
 		return result
 	}
 	before := snapshot()
 	applied, err := migrate.Up(ctx, db)
 	must(err)
-	if !slices.Equal(applied, []string{next, "0022_guarded_epoch_writer.sql"}) {
+	if !slices.Equal(applied, []string{next, "0022_guarded_epoch_writer.sql", "0023_fence_append_pending.sql"}) {
 		t.Fatalf("successor delta=%v", applied)
 	}
 	if snapshot() != before {

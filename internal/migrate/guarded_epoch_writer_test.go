@@ -40,7 +40,7 @@ func guardedEpochPreservationSnapshot(t *testing.T, q interface {
  (SELECT jsonb_agg(to_jsonb(a) ORDER BY id) FROM audit_log a),
  (SELECT jsonb_agg(to_jsonb(m) ORDER BY version) FROM schema_migrations m WHERE version<'0022_guarded_epoch_writer.sql'),
  (SELECT jsonb_agg(jsonb_build_array(relname,`+guardedEpochOrdinaryACL+`) ORDER BY relname)
-  FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relkind IN ('r','S','v')),
+  FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relkind IN ('r','S','v') AND relname<>'synthetic_fence_pending'),
  (SELECT jsonb_agg(jsonb_build_array(c.relname,n.attname,(
    SELECT coalesce(jsonb_agg(jsonb_build_array(a.grantor::regrole::text,coalesce(g.rolname,'PUBLIC'),a.privilege_type,a.is_grantable)
     ORDER BY a.grantor,coalesce(g.rolname,'PUBLIC'),a.privilege_type,a.is_grantable),'[]'::jsonb)
@@ -49,7 +49,7 @@ func guardedEpochPreservationSnapshot(t *testing.T, q interface {
     AND a.privilege_type='UPDATE' AND NOT a.is_grantable)
   )) ORDER BY c.relname,n.attnum)
   FROM pg_attribute n JOIN pg_class c ON c.oid=n.attrelid
-  WHERE c.relnamespace=current_schema()::regnamespace AND c.relkind IN ('r','v') AND n.attnum>0 AND NOT n.attisdropped)
+  WHERE c.relnamespace=current_schema()::regnamespace AND c.relkind IN ('r','v') AND n.attnum>0 AND NOT n.attisdropped AND c.relname<>'synthetic_fence_pending')
  )::text`).Scan(&raw)
 	if err != nil {
 		t.Fatal(err)
@@ -180,7 +180,7 @@ func TestGuardedEpochWriterExactPredecessorAndRerun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(applied, []string{next}) {
+	if !slices.Equal(applied, []string{next, "0023_fence_append_pending.sql"}) {
 		t.Fatalf("migration delta=%v", applied)
 	}
 	if guardedEpochPreservationSnapshot(t, db) != preservationBefore {

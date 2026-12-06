@@ -152,6 +152,14 @@ func (s *SyntheticInspection) transition(ctx context.Context, actor store.Princi
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 7264))`, tenant); err != nil {
 		return ErrSyntheticUnavailable
 	}
+	// The durable pending-fence marker (F03): while a control-owner fence
+	// append is in flight or unresolved, no fresh transition may pass its
+	// authority recheck — the marker is durable, so the refusal holds even
+	// if the controller cancelled, crashed, or lost its PostgreSQL
+	// lock-owning session while the signed append may still linearize.
+	if err := refuseUnderPendingFence(ctx, tx, tenant); err != nil {
+		return err
+	}
 	active, err := syntheticActive(ctx, tx, tenant, p.UserID)
 	if err != nil || !active {
 		if err == nil {
@@ -506,6 +514,13 @@ func (s *SyntheticInspection) resolveIntent(ctx context.Context, tenant string, 
 	// hash collides; the 32-bit hashtext space admitted practical
 	// collisions).
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 7264))`, tenant); err != nil {
+		return
+	}
+	// The durable pending-fence marker (F03): while a control-owner fence
+	// append is in flight or unresolved, the intent stays unresolved and the
+	// guarded recovery disposition owns it (D-7) — no Phase-1 re-drive can
+	// commit across an ambiguous append outcome.
+	if skipUnderPendingFence(ctx, tx, tenant) {
 		return
 	}
 	m, err := readAuthorityMarkers(ctx, tx, tenant)

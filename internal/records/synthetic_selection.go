@@ -104,6 +104,15 @@ func (s *SyntheticInspection) transaction(ctx context.Context, p store.Principal
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 7264))`, p.TenantID); err != nil {
 		return ErrSyntheticUnavailable
 	}
+	// The durable pending-fence marker (F03): while a control-owner fence
+	// append (recovery admission or handoff lineage fence) is in flight or
+	// unresolved, this window fails closed before its authority recheck —
+	// the marker is durable, so the refusal holds even if the controller
+	// cancelled, crashed, or lost its PostgreSQL lock-owning session while
+	// the signed append may still linearize.
+	if err := refuseUnderPendingFence(ctx, tx, p.TenantID); err != nil {
+		return err
+	}
 	active, err := syntheticActive(ctx, tx, p.TenantID, p.UserID)
 	if err != nil {
 		return ErrSyntheticUnavailable

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -36,13 +37,17 @@ import (
 // no-op only when the tenant row was absent (nothing was locked); when
 // the boundary was bypassed it commits the advisory-lock transaction,
 // releasing the tenant's recheck advisory lock the bypass held across
-// the caller's append.
-func AcquireTenantBoundary(ctx context.Context, db *pgxpool.Pool, tenant string) (func(), error) {
+// the caller's append. The returned probe reports whether the boundary's
+// lock-owning session is still alive: the pending-fence protocol calls it
+// after committing its marker and before issuing the append, so a session
+// lost in between aborts the append instead of letting a fence land inside
+// an ordinary window whose marker-free recheck already passed.
+func AcquireTenantBoundary(ctx context.Context, db *pgxpool.Pool, tenant string) (func(), func() error, error) {
 	const attempts = 3
 	for attempt := 0; ; attempt++ {
 		tx, err := db.Begin(ctx)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		var locked bool
 		_, lockErr := tx.Exec(ctx, `SET LOCAL lock_timeout = '2s'`)
@@ -53,9 +58,9 @@ func AcquireTenantBoundary(ctx context.Context, db *pgxpool.Pool, tenant string)
 			// No tenant row in this image: no lock target, no wait. The
 			// caller proceeds without a boundary; nothing can race.
 			if err := tx.Rollback(ctx); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
-			return func() {}, nil
+			return func() {}, func() error { return nil }, nil
 		}
 		if lockErr != nil {
 			// The wait timed out and aborted this transaction. Classify
@@ -63,11 +68,11 @@ func AcquireTenantBoundary(ctx context.Context, db *pgxpool.Pool, tenant string)
 			tx.Rollback(context.Background()) //nolint:errcheck
 			prepared, cerr := rowLockHolderPrepared(ctx, db, tenant)
 			if cerr != nil {
-				return nil, cerr
+				return nil, nil, cerr
 			}
 			if !prepared {
 				if attempt >= attempts-1 {
-					return nil, fmt.Errorf("tenant boundary is held by a live transaction or queued behind unresolved prepared state: %w", lockErr)
+					return nil, nil, fmt.Errorf("tenant boundary is held by a live transaction or queued behind unresolved prepared state: %w", lockErr)
 				}
 				continue
 			}
@@ -91,17 +96,47 @@ func AcquireTenantBoundary(ctx context.Context, db *pgxpool.Pool, tenant string)
 			// fence through this path, whatever the transport latency.
 			atx, aerr := db.Begin(ctx)
 			if aerr != nil {
-				return nil, aerr
+				return nil, nil, aerr
 			}
 			if _, err := atx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 7264))`, tenant); err != nil {
 				atx.Rollback(context.Background()) //nolint:errcheck
-				return nil, err
+				return nil, nil, err
 			}
-			return func() { _ = atx.Commit(context.Background()) }, nil
+			probe := boundaryProbe(atx, func() (string, []any) {
+				return `SELECT pg_advisory_xact_lock(hashtextextended($1, 7264))`, []any{tenant}
+			})
+			return func() { _ = atx.Commit(context.Background()) }, probe, nil
 		}
+		probe := boundaryProbe(tx, func() (string, []any) {
+			// The row-lock re-assert is a no-op for the transaction that
+			// already holds the lock (same transaction, re-lock).
+			return `SELECT true FROM tenants WHERE id=$1 FOR NO KEY UPDATE`, []any{tenant}
+		})
 		return func() {
 			_ = tx.Commit(context.Background())
-		}, nil
+		}, probe, nil
+	}
+}
+
+// boundaryProbe reports whether the boundary's lock-owning session is still
+// usable: a lost session (crash, termination, connection drop) makes the
+// probe error, which the pending-fence protocol treats as "the boundary no
+// longer serializes this append". The probe deliberately does not inherit
+// the acquisition context's lifetime and is bounded, so a cancelled or slow
+// caller cannot make a live boundary look lost, and a dead one is detected
+// promptly. It re-asserts the boundary's OWN lock — idempotent for the
+// transaction already holding it, an error on a dead session — instead of
+// executing an unrelated statement: an unrelated statement would replace
+// the session's last query text in pg_stat_activity, which observational
+// tooling (and the F02 park-detection census) uses to identify the
+// boundary's lock-owning transaction by its lock acquisition.
+func boundaryProbe(tx pgx.Tx, lock func() (string, []any)) func() error {
+	return func() error {
+		probeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		sql, args := lock()
+		_, err := tx.Exec(probeCtx, sql, args...)
+		return err
 	}
 }
 

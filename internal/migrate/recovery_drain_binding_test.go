@@ -57,7 +57,7 @@ func TestRecoveryDrainBindingExactPredecessorAndRerun(t *testing.T) {
 	must(db.QueryRow(ctx, `SELECT relacl::text FROM pg_class WHERE oid='synthetic_recovery_audit'::regclass`).Scan(&aclBefore))
 	applied, err := migrate.Up(ctx, db)
 	must(err)
-	if !slices.Equal(applied, []string{next, "0021_governing_authority_reads.sql", "0022_guarded_epoch_writer.sql"}) {
+	if !slices.Equal(applied, []string{next, "0021_governing_authority_reads.sql", "0022_guarded_epoch_writer.sql", "0023_fence_append_pending.sql"}) {
 		t.Fatalf("unexpected drain successor delta=%v", applied)
 	}
 	verify := func() {
