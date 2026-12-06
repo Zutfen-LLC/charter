@@ -123,7 +123,72 @@ func (s *Service) RetryAcknowledgment(ctx context.Context, tenant string) error 
 	return s.finish(ctx, tenant, fence, grant, next)
 }
 
+// adoptPendingFence resolves a pre-existing durable pending-fence marker for
+// this tenant before a handoff runs (F03 re-drive). A nil error means "no
+// marker, or the marker's fence irrevocably did not execute — proceed with a
+// fresh fence". An EXECUTED marker's landed fence is left on the chain for
+// run()'s re-own search; the marker itself is cleared after positive
+// resolution.
+func (s *Service) adoptPendingFence(ctx context.Context, tenant string) error {
+	m, err := records.PendingFence(ctx, s.PG, tenant)
+	if err != nil {
+		return fmt.Errorf("handoff: pending fence state unreadable: %w", err)
+	}
+	if m == nil {
+		return nil
+	}
+	if m.Kind != "handoff" {
+		return fmt.Errorf("handoff: %w: unresolved %s fence append %s", records.ErrFenceAppendForeign, m.Kind, m.OpID)
+	}
+	// Resolve under a FRESH tenant boundary (see recovery's adoption): the
+	// marker may exist because the original boundary session died before the
+	// marker committed, and an ordinary window may be mid-flight past a
+	// marker-free recheck — the boundary linearizes this adoption's append
+	// behind that window's commit or refusal instead of landing inside it.
+	release, _, berr := records.AcquireTenantBoundary(ctx, s.PG, tenant)
+	if berr != nil {
+		return fmt.Errorf("handoff: adoption boundary unavailable (an ordinary window or fence may hold it; resolve later): %w", berr)
+	}
+	defer release()
+	// Re-read under the boundary: the marker may have resolved meanwhile.
+	m2, err := records.PendingFence(ctx, s.PG, tenant)
+	if err != nil {
+		return fmt.Errorf("handoff: pending fence state unreadable: %w", err)
+	}
+	if m2 == nil {
+		return nil
+	}
+	if m2.Kind != "handoff" {
+		return fmt.Errorf("handoff: %w: unresolved %s fence append %s", records.ErrFenceAppendForeign, m2.Kind, m2.OpID)
+	}
+	m = m2
+	res := records.ResolveFencePending(ctx, s.AC, m)
+	switch res.Outcome {
+	case records.FenceResolvedExecuted:
+		if err := records.ClearFencePending(context.WithoutCancel(ctx), s.PG, tenant, m.OpID); err != nil {
+			return fmt.Errorf("handoff: landed fence %s could not clear its pending marker: %w", m.OpID, err)
+		}
+	case records.FenceResolvedNotExecuted:
+		if err := records.ClearFencePending(context.WithoutCancel(ctx), s.PG, tenant, m.OpID); err != nil {
+			return fmt.Errorf("handoff: unexecuted fence %s could not clear its pending marker: %w", m.OpID, err)
+		}
+	default:
+		return fmt.Errorf("handoff: fence %s append outcome unresolved; tenant held closed: %w", m.OpID, records.ErrFenceAppendUnresolved)
+	}
+	return nil
+}
+
 func (s *Service) run(ctx context.Context, tenant string, prior, next authority.Digest, evidence DrainEvidence, bootstrap bool) error {
+	// F03 re-drive adoption: a previous attempt may have crashed or timed
+	// out with its lineage-fence append's fate unresolved, leaving a durable
+	// pending-fence marker. Resolve it by exact identity first: an EXECUTED
+	// marker's landed fence is re-owned through the chain search below;
+	// irrevocable nonexecution clears it and a fresh fence proceeds; a
+	// foreign control class or an unresolvable outcome refuses without
+	// touching the marker (the tenant stays closed).
+	if err := s.adoptPendingFence(ctx, tenant); err != nil {
+		return err
+	}
 	head, err := s.AC.Head(ctx, tenant)
 	if err != nil {
 		return err
@@ -210,14 +275,25 @@ func (s *Service) run(ctx context.Context, tenant string, prior, next authority.
 		// window — by construction, independent of transport latency. The
 		// contract's fence-then-drain ordering and the positive-drain
 		// requirement for the grant are preserved.
-		release, berr := records.AcquireTenantBoundary(ctx, s.PG, tenant)
+		release, probe, berr := records.AcquireTenantBoundary(ctx, s.PG, tenant)
 		if berr != nil {
 			return berr
 		}
-		_, _, err = s.AC.Append(ctx, &authority.AppendRequest{Kind: authority.KindLineageFence, TenantID: tenant, Payload: b, ExpectedSlot: head.SlotHead + 1, ExpectedAuthorityHead: head.AuthorityHead})
+		// RunFenceAppend (F03) commits the durable pending-fence marker while
+		// this boundary is held, probes the boundary's liveness, issues the
+		// fence append, resolves any ambiguous transport outcome to a
+		// terminal disposition while the boundary is still held, and clears
+		// the marker only on positive resolution. An unresolved outcome
+		// retains the marker — the tenant stays closed for ordinary windows
+		// — and returns an error wrapping records.ErrFenceAppendUnresolved;
+		// a definitive refusal clears the marker and returns the refusal.
+		// The boundary is released exactly once on every path.
+		_, aerr := records.RunFenceAppend(ctx, s.AC, s.PG, "handoff", fence.HandoffID, fence.Generation,
+			&authority.AppendRequest{Kind: authority.KindLineageFence, TenantID: tenant, Payload: b,
+				ExpectedSlot: head.SlotHead + 1, ExpectedAuthorityHead: head.AuthorityHead}, probe)
 		release()
-		if err != nil {
-			return err
+		if aerr != nil {
+			return aerr
 		}
 	}
 	if grant == nil {

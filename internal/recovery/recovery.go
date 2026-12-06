@@ -97,29 +97,129 @@ func (s *Service) audit(ctx context.Context, tenant, action, outcome string, d [
 // leaves at worst the crash-equivalent pending row the guarded
 // recovery disposition owns.
 func (s *Service) Admission(ctx context.Context, tenant string) (string, uint64, error) {
-	release, err := records.AcquireTenantBoundary(ctx, s.PG, tenant)
+	// F03 re-drive adoption: a previous attempt may have crashed or timed
+	// out with its append's fate unresolved, leaving a durable pending-fence
+	// marker. Resolve it first, by exact identity: an EXECUTED marker is the
+	// landed admission and returns as this call's success; irrevocably
+	// NOT-EXECUTED clears it and a fresh admission proceeds; anything else
+	// (a foreign control class, or an unresolvable outcome) refuses without
+	// touching the marker.
+	if id, gen, err := s.adoptPendingFence(ctx, tenant); id != "" || err != nil {
+		return id, gen, err
+	}
+	release, probe, err := records.AcquireTenantBoundary(ctx, s.PG, tenant)
 	if err != nil {
 		return "", 0, err
 	}
-	defer release()
 	h, err := s.AC.Head(ctx, tenant)
 	if err != nil {
+		release()
 		return "", 0, err
 	}
 	id, err := randomID()
 	if err != nil {
+		release()
 		return "", 0, err
 	}
 	gen := h.CompletionCount + 1
-	_, _, aerr := s.append(ctx, tenant, authority.KindRecoveryAdmission, 0, authority.Digest{}, authority.RecoveryAdmissionPayload{RecoveryID: id, Generation: gen, PriorLineage: h.ActiveLineage}, nil)
+	// The exact append request, including the CAS view: the pending-fence
+	// marker records it verbatim, so the resolution retry and any re-drive
+	// re-issue the exact same content (identity is the content, not the
+	// per-attempt nonce).
+	req := &authority.AppendRequest{Kind: authority.KindRecoveryAdmission, TenantID: tenant,
+		Payload:      raw(authority.RecoveryAdmissionPayload{RecoveryID: id, Generation: gen, PriorLineage: h.ActiveLineage}),
+		ExpectedSlot: h.SlotHead + 1, ExpectedAuthorityHead: h.AuthorityHead}
+	// RunFenceAppend commits the durable marker while this boundary is
+	// held, probes the boundary's liveness, issues the append, resolves any
+	// ambiguous outcome to a terminal disposition while the boundary is
+	// still held, and clears the marker only on positive resolution
+	// (retaining it — and the tenant closed — when the outcome cannot be
+	// resolved).
+	_, aerr := records.RunFenceAppend(ctx, s.AC, s.PG, "recovery", id, gen, req, probe)
+	release()
 	if aerr != nil {
-		_ = s.audit(ctx, tenant, "refusal", "deny", []byte("admission"))
+		// The audits deliberately do not inherit the caller's cancellation:
+		// a cancelled controller must still record the durable outcome of
+		// the admission it issued.
+		auditCtx := context.WithoutCancel(ctx)
+		if errors.Is(aerr, records.ErrFenceAppendUnresolved) {
+			// The outcome is UNKNOWN, not refused: record the unknown
+			// refusal family, never a definitive deny, and hold the tenant
+			// closed behind the retained marker.
+			_ = s.audit(auditCtx, tenant, "refusal", "unknown", []byte("admission"))
+			return "", 0, aerr
+		}
+		_ = s.audit(auditCtx, tenant, "refusal", "deny", []byte("admission"))
 		return "", 0, aerr
 	}
-	if err := s.audit(ctx, tenant, "admission", "allow", []byte(id)); err != nil {
+	if err := s.audit(context.WithoutCancel(ctx), tenant, "admission", "allow", []byte(id)); err != nil {
 		return "", 0, err
 	}
 	return id, gen, nil
+}
+
+// adoptPendingFence resolves a pre-existing durable pending-fence marker for
+// this tenant before a fresh admission is attempted (F03 re-drive). An empty
+// id with a nil error means "no marker or irrevocably not executed — proceed
+// with a fresh admission".
+// adoptPendingFence resolves a pre-existing durable pending-fence marker for
+// this tenant (F03 re-drive). A nil error means "no marker, or the marker's
+// fence irrevocably did not execute — proceed with a fresh fence"; an
+// executed marker returns the landed admission's identity. The resolution
+// runs under a FRESH tenant boundary: the marker may exist precisely because
+// the original's boundary session died before the marker committed, and an
+// ordinary window may already be mid-flight past a marker-free recheck —
+// holding the boundary here linearizes the adoption's append behind that
+// window's commit (or its refusal) instead of landing inside it.
+func (s *Service) adoptPendingFence(ctx context.Context, tenant string) (string, uint64, error) {
+	m, err := records.PendingFence(ctx, s.PG, tenant)
+	if err != nil {
+		return "", 0, fmt.Errorf("recovery: pending fence state unreadable: %w", err)
+	}
+	if m == nil {
+		return "", 0, nil
+	}
+	if m.Kind != "recovery" {
+		return "", 0, fmt.Errorf("recovery: %w: unresolved %s fence append %s", records.ErrFenceAppendForeign, m.Kind, m.OpID)
+	}
+	release, _, berr := records.AcquireTenantBoundary(ctx, s.PG, tenant)
+	if berr != nil {
+		return "", 0, fmt.Errorf("recovery: adoption boundary unavailable (an ordinary window or fence may hold it; resolve later): %w", berr)
+	}
+	defer release()
+	// Re-read under the boundary: the marker may have resolved meanwhile.
+	m2, err := records.PendingFence(ctx, s.PG, tenant)
+	if err != nil {
+		return "", 0, fmt.Errorf("recovery: pending fence state unreadable: %w", err)
+	}
+	if m2 == nil {
+		return "", 0, nil
+	}
+	if m2.Kind != "recovery" {
+		return "", 0, fmt.Errorf("recovery: %w: unresolved %s fence append %s", records.ErrFenceAppendForeign, m2.Kind, m2.OpID)
+	}
+	m = m2
+	res := records.ResolveFencePending(ctx, s.AC, m)
+	switch res.Outcome {
+	case records.FenceResolvedExecuted:
+		if err := records.ClearFencePending(context.WithoutCancel(ctx), s.PG, tenant, m.OpID); err != nil {
+			return "", 0, fmt.Errorf("recovery: landed admission %s could not clear its pending marker: %w", m.OpID, err)
+		}
+		var p authority.RecoveryAdmissionPayload
+		if err := json.Unmarshal(res.Record.Payload, &p); err != nil {
+			return "", 0, fmt.Errorf("recovery: landed admission record malformed: %w", err)
+		}
+		if err := s.audit(context.WithoutCancel(ctx), tenant, "admission", "allow", []byte(p.RecoveryID)); err != nil {
+			return "", 0, err
+		}
+		return p.RecoveryID, p.Generation, nil
+	case records.FenceResolvedNotExecuted:
+		if err := records.ClearFencePending(context.WithoutCancel(ctx), s.PG, tenant, m.OpID); err != nil {
+			return "", 0, fmt.Errorf("recovery: unexecuted admission %s could not clear its pending marker: %w", m.OpID, err)
+		}
+		return "", 0, nil
+	}
+	return "", 0, fmt.Errorf("recovery: admission %s append outcome unresolved; tenant held closed: %w", m.OpID, records.ErrFenceAppendUnresolved)
 }
 
 func (s *Service) recoveryAdmission(ctx context.Context, tenant, recoveryID string, generation uint64) (authority.RecoveryAdmissionPayload, error) {
