@@ -501,8 +501,10 @@ func (s *SyntheticInspection) resolveIntent(ctx context.Context, tenant string, 
 	// waits for that append to land (and then aborts on the active
 	// fence) or the fence waits for this transaction's whole
 	// recheck-to-Phase-1 window (and linearizes after the commit). The
-	// 64-bit hashtextextended key keeps distinct tenants on distinct
-	// advisory locks (the 32-bit hashtext space admitted collisions).
+	// 64-bit hashtextextended key makes distinct tenants sharing the
+	// recheck advisory lock unlikely rather than impossible (any finite
+	// hash collides; the 32-bit hashtext space admitted practical
+	// collisions).
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 7264))`, tenant); err != nil {
 		return
 	}

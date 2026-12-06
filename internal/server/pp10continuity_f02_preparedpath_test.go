@@ -88,6 +88,18 @@ func f02PreparedHolder(t *testing.T, fx *pp10ContinuityFixture) (resolve func())
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Register the connection close immediately so any later setup or
+	// test failure cannot leak it; the resolve path reuses the same
+	// idempotent close.
+	var connClosed bool
+	closeConn := func() {
+		if connClosed {
+			return
+		}
+		connClosed = true
+		_ = conn.Close(context.Background())
+	}
+	t.Cleanup(closeConn)
 	ctx := context.Background()
 	var rnd [6]byte
 	if _, err := rand.Read(rnd[:]); err != nil {
@@ -108,13 +120,16 @@ func f02PreparedHolder(t *testing.T, fx *pp10ContinuityFixture) (resolve func())
 		return err
 	}
 	t.Cleanup(func() { _ = cleanup() })
+	var resolved bool
 	return func() {
+		if resolved {
+			return
+		}
+		resolved = true
 		if err := cleanup(); err != nil {
 			t.Logf("ROLLBACK PREPARED %s failed: %v", gid, err)
 		}
-		if err := conn.Close(ctx); err != nil {
-			t.Logf("prepared holder close failed: %v", err)
-		}
+		closeConn()
 	}
 }
 
@@ -143,17 +158,33 @@ BEGIN
 END $$`)
 	for _, table := range []string{"synthetic_membership_audit", "synthetic_inspection_audit", "synthetic_read_decisions"} {
 		fx.http.exec(t, `CREATE TRIGGER f02_park_allow BEFORE INSERT ON `+table+` FOR EACH ROW EXECUTE FUNCTION f02_park_allow()`)
+		// Register each trigger's removal immediately after its creation
+		// so a failure during setup cannot leave earlier triggers behind.
+		tbl := table
+		t.Cleanup(func() {
+			_, _ = fx.http.e.st.DB.Exec(fx.http.ctx, "DROP TRIGGER IF EXISTS f02_park_allow ON "+tbl)
+		})
 	}
 	t.Cleanup(func() {
-		for _, table := range []string{"synthetic_membership_audit", "synthetic_inspection_audit", "synthetic_read_decisions"} {
-			_, _ = fx.http.e.st.DB.Exec(fx.http.ctx, "DROP TRIGGER IF EXISTS f02_park_allow ON "+table)
-		}
 		_, _ = fx.http.e.st.DB.Exec(fx.http.ctx, "DROP FUNCTION IF EXISTS f02_park_allow()")
 	})
 	blocker, err := fx.http.records.Acquire(fx.http.ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Register the blocker release immediately after acquiring the
+	// connection, so a failure between BEGIN and the advisory
+	// acquisition cannot leak it. The release is idempotent.
+	var releasedOnce bool
+	release := func() {
+		if releasedOnce {
+			return
+		}
+		releasedOnce = true
+		_, _ = blocker.Exec(context.Background(), "COMMIT")
+		blocker.Release()
+	}
+	t.Cleanup(release)
 	ctx := context.Background()
 	if _, err := blocker.Exec(ctx, "BEGIN"); err != nil {
 		t.Fatal(err)
@@ -161,16 +192,6 @@ END $$`)
 	if _, err := blocker.Exec(ctx, fmt.Sprintf("SELECT pg_advisory_xact_lock(%d, %d)", f02ParkKey1, f02ParkKey2)); err != nil {
 		t.Fatal(err)
 	}
-	var releasedOnce bool
-	release := func() {
-		if releasedOnce {
-			return
-		}
-		releasedOnce = true
-		_, _ = blocker.Exec(ctx, "COMMIT")
-		blocker.Release()
-	}
-	t.Cleanup(release)
 	return release
 }
 
@@ -210,10 +231,21 @@ func f02WaitParkedRelease(t *testing.T, fx *pp10ContinuityFixture, done <-chan *
 			t.Fatalf("release completed before parking (code=%d body=%s)", resp.Code, resp.Body.String())
 		default:
 		}
+		// The parked observation is bound to this test's own parties: the
+		// pre-fix park is the allow-audit INSERT blocked by THIS test's
+		// blocker connection (its advisory-acquisition query is the
+		// blocker); the post-fix park is the recheck advisory wait
+		// blocked by the fence's advisory-holding transaction. An
+		// unrelated concurrent session cannot satisfy the poll.
 		var parked, rowWait int
 		err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT
-			(SELECT count(*) FROM pg_stat_activity WHERE state='active' AND wait_event_type='Lock' AND wait_event='advisory' AND pid<>pg_backend_pid()
-				AND (query LIKE 'INSERT INTO synthetic_%' OR query LIKE '%pg_advisory_xact_lock(hashtext%')),
+			(SELECT count(*) FROM pg_stat_activity a WHERE a.state='active' AND a.wait_event_type='Lock' AND a.wait_event='advisory' AND a.pid<>pg_backend_pid()
+				AND ((a.query LIKE 'INSERT INTO synthetic_%'
+					AND EXISTS (SELECT 1 FROM pg_stat_activity b WHERE b.pid = ANY(pg_blocking_pids(a.pid))
+						AND b.query LIKE '%pg_advisory_xact_lock(743402, 918273)%'))
+				OR (a.query LIKE '%pg_advisory_xact_lock(hashtextextended%'
+					AND EXISTS (SELECT 1 FROM pg_stat_activity b WHERE b.pid = ANY(pg_blocking_pids(a.pid))
+						AND b.query LIKE '%pg_advisory_xact_lock(hashtextextended%')))),
 			(SELECT count(*) FROM pg_stat_activity WHERE state='active' AND wait_event_type='Lock' AND wait_event<>'advisory' AND pid<>pg_backend_pid()
 				AND query LIKE 'SELECT true FROM tenants%')`).Scan(&parked, &rowWait)
 		if err == nil && parked > 0 {
@@ -227,6 +259,19 @@ func f02WaitParkedRelease(t *testing.T, fx *pp10ContinuityFixture, done <-chan *
 	}
 	f02DumpActive(t, fx)
 	t.Fatal("ordinary release transaction never reached its deterministic park point")
+}
+
+// f02JoinWorker boundedly joins a test worker goroutine during cleanup:
+// the parks and held appends are released first (their own cleanups run
+// before this one), so a worker that has not terminated within the
+// bounded wait is reported rather than silently leaked.
+func f02JoinWorker(t *testing.T, name string, finished <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-finished:
+	case <-time.After(15 * time.Second):
+		t.Errorf("%s worker did not terminate during cleanup", name)
+	}
 }
 
 // f02DumpActive prints the observable activity and lock state of the
@@ -260,13 +305,13 @@ func f02DumpActive(t *testing.T, fx *pp10ContinuityFixture) {
 // the regressions.
 type f02FenceController struct {
 	name  string
-	start func(ctx context.Context, t *testing.T, fx *pp10ContinuityFixture) (fenceApplied func() bool)
+	start func(ctx context.Context, t *testing.T, fx *pp10ContinuityFixture) (fenceApplied func() bool, finished <-chan struct{})
 }
 
 var f02Controllers = []f02FenceController{
 	{
 		name: "admission",
-		start: func(ctx context.Context, t *testing.T, fx *pp10ContinuityFixture) (fenceApplied func() bool) {
+		start: func(ctx context.Context, t *testing.T, fx *pp10ContinuityFixture) (fenceApplied func() bool, finished <-chan struct{}) {
 			svc, err := recovery.NewService(fx.operator, fx.guarded)
 			if err != nil {
 				t.Fatal(err)
@@ -277,7 +322,9 @@ var f02Controllers = []f02FenceController{
 				err error
 			}
 			done := make(chan result, 1)
+			fin := make(chan struct{})
 			go func() {
+				defer close(fin)
 				id, gen, aerr := svc.Admission(ctx, fx.http.e.tenant)
 				done <- result{id, gen, aerr}
 			}()
@@ -298,18 +345,20 @@ var f02Controllers = []f02FenceController{
 					t.Fatal("admission never terminated")
 					return false
 				}
-			}
+			}, fin
 		},
 	},
 	{
 		name: "handoff",
-		start: func(ctx context.Context, t *testing.T, fx *pp10ContinuityFixture) (fenceApplied func() bool) {
+		start: func(ctx context.Context, t *testing.T, fx *pp10ContinuityFixture) (fenceApplied func() bool, finished <-chan struct{}) {
 			next, err := authority.GenerateLineageKey()
 			if err != nil {
 				t.Fatal(err)
 			}
 			done := make(chan error, 1)
+			fin := make(chan struct{})
 			go func() {
+				defer close(fin)
 				done <- fx.handoff.Handoff(ctx, fx.http.e.tenant, fx.lineage.Digest(), next.Digest(), handoff.DrainEvidence{})
 			}()
 			return func() bool {
@@ -331,7 +380,7 @@ var f02Controllers = []f02FenceController{
 					t.Fatal("handoff never terminated")
 					return false
 				}
-			}
+			}, fin
 		},
 	},
 }
@@ -340,13 +389,16 @@ var f02Controllers = []f02FenceController{
 // interleaving: a PREPARED in-doubt transaction holds the tenants row; the
 // control-owner fence classifies prepared state and its authority append
 // is held at the transport; the prepared holder resolves; a late ordinary
-// protected release acquires the row and runs its authority recheck; the
-// fence append then LANDS; only then is the release allowed to proceed to
-// its allow-audit commit. The release must refuse (no allow row, sanitized
-// body): a release whose gate evaluation preceded the fence may never
-// commit its allow audit after the fence landed (the Q-24 ordering
-// invariant, "zero tenant allow commits after the ownership point even
-// when gate evaluation was earlier").
+// protected release then runs. On the uncorrected path the release
+// acquires the row, passes its gate evaluation while the fence append is
+// still held, and parks at its allow-audit insert; the fence append then
+// LANDS inside that window — the defect. On the corrected path the
+// release parks earlier, on the tenant recheck advisory lock BEFORE its
+// gate evaluation; the fence append lands while the release is held
+// there, and the release must then refuse (no allow row, sanitized
+// body): a release whose window began before the fence may never commit
+// its allow audit after the fence landed (the Q-24 ordering invariant,
+// "zero tenant allow commits after the ownership point").
 func TestF02PreparedPathReleaseRefusesUnderLandedFence(t *testing.T) {
 	syntheticErrorDetail = func(err error) { t.Logf("SANITIZED-503 underlying: %v", err) }
 	t.Cleanup(func() { syntheticErrorDetail = nil })
@@ -360,6 +412,11 @@ func TestF02PreparedPathReleaseRefusesUnderLandedFence(t *testing.T) {
 			surfaces := pp10AllSurfaces(t, fx)
 			surface := surfaces[0]
 			before := pp10SurfaceAllows(t, fx, surface)
+			// The release worker's finish signal and its bounded join are
+			// registered before any park helper so the join runs LAST:
+			// the parks' own cleanups release the worker's blockers first.
+			readFinished := make(chan struct{})
+			t.Cleanup(func() { f02JoinWorker(t, "release worker", readFinished) })
 			releasePark := f02ParkAllowInserts(t, fx)
 
 			resolveHolder := f02PreparedHolder(t, fx)
@@ -375,7 +432,8 @@ func TestF02PreparedPathReleaseRefusesUnderLandedFence(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(fx.http.ctx, 60*time.Second)
 			defer cancel()
-			fenceApplied := controller.start(ctx, t, fx)
+			fenceApplied, controllerFinished := controller.start(ctx, t, fx)
+			t.Cleanup(func() { f02JoinWorker(t, controller.name+" controller", controllerFinished) })
 			pauseReleased := false
 			defer func() {
 				if !pauseReleased {
@@ -391,6 +449,7 @@ func TestF02PreparedPathReleaseRefusesUnderLandedFence(t *testing.T) {
 			resolveHolder()
 			readDone := make(chan *httptest.ResponseRecorder, 1)
 			go func() {
+				defer close(readFinished)
 				readDone <- fx.http.send(ctx, "alice", http.MethodGet, surface.Path, "")
 			}()
 			f02WaitParkedRelease(t, fx, readDone)
@@ -451,10 +510,21 @@ func TestF02PreparedPathFreshTransitionRefusesUnderLandedFence(t *testing.T) {
 			records.SetGateStateDebug(func(state records.GateState, tenant, detail string) {
 				t.Logf("GATE-CLOSED state=%s detail=%s", state, detail)
 			})
+			// Restore the package-global diagnostic callback before the
+			// subtest ends: it captures this subtest's *testing.T, and a
+			// later gate evaluation in another test must never log into a
+			// completed test.
+			t.Cleanup(func() { records.SetGateStateDebug(func(records.GateState, string, string) {}) })
 			surfaces := pp10AllSurfaces(t, fx)
 			member := surfaces[0]
 			revokedBefore := f02GrantRevoked(t, fx, member.Grant)
 			pendingBefore, positionBefore := f02AuthorityState(t, fx)
+			// The transition worker's finish signal and its bounded join
+			// are registered before any park helper so the join runs
+			// LAST: the parks' own cleanups release the worker's blockers
+			// first.
+			revokeFinished := make(chan struct{})
+			t.Cleanup(func() { f02JoinWorker(t, "transition worker", revokeFinished) })
 
 			// Park the transition at its Phase 1 boundary (the
 			// position UPDATE) so the intent-durable-before-Phase-1
@@ -469,7 +539,8 @@ func TestF02PreparedPathFreshTransitionRefusesUnderLandedFence(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(fx.http.ctx, 60*time.Second)
 			defer cancel()
-			fenceApplied := controller.start(ctx, t, fx)
+			fenceApplied, controllerFinished := controller.start(ctx, t, fx)
+			t.Cleanup(func() { f02JoinWorker(t, controller.name+" controller", controllerFinished) })
 			pauseReleased := false
 			defer func() {
 				if !pauseReleased {
@@ -484,6 +555,7 @@ func TestF02PreparedPathFreshTransitionRefusesUnderLandedFence(t *testing.T) {
 			resolveHolder()
 			revokeDone := make(chan *httptest.ResponseRecorder, 1)
 			go func() {
+				defer close(revokeFinished)
 				revokeDone <- fx.http.send(ctx, "erin", http.MethodPost, membershipBase+"grants/"+member.Grant+"/revoke", "")
 			}()
 			// Post-fix the transition parks on the recheck advisory lock
@@ -587,12 +659,9 @@ END $$`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := blocker.Exec(ctx, "BEGIN"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := blocker.Exec(ctx, "SELECT pg_advisory_xact_lock(743402, 918274)"); err != nil {
-		t.Fatal(err)
-	}
+	// Register the blocker release immediately after acquiring the
+	// connection, so a failure between BEGIN and the advisory
+	// acquisition cannot leak it. The release is idempotent.
 	var released bool
 	release = func() {
 		if released {
@@ -603,12 +672,15 @@ END $$`)
 		blocker.Release()
 	}
 	t.Cleanup(release)
+	if _, err := blocker.Exec(ctx, "BEGIN"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := blocker.Exec(ctx, "SELECT pg_advisory_xact_lock(743402, 918274)"); err != nil {
+		t.Fatal(err)
+	}
 	return release
 }
 
-// f02WaitTransitionParked waits until the fresh transition has either
-// parked on the tenant recheck advisory lock (post-fix) or completed
-// without parking (pre-fix fast path).
 // f02WaitTransitionParked waits until the fresh transition has either
 // parked at its recheck advisory lock (the post-fix park point, before
 // gate evaluation) or at its Phase 1 position UPDATE (the pre-fix park
@@ -624,12 +696,22 @@ func f02WaitTransitionParked(t *testing.T, fx *pp10ContinuityFixture, done <-cha
 			t.Fatal("fresh transition completed without parking at either park point")
 		default:
 		}
+		// The parked observation is bound to this test's own parties: the
+		// Phase 1 park is the position UPDATE blocked by THIS test's
+		// blocker connection (the 743402/918274 advisory); the post-fix
+		// park is the recheck advisory wait blocked by the fence's
+		// advisory-holding transaction. An unrelated concurrent session
+		// cannot satisfy the poll.
 		var phaseOne, advisory int
 		err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT
-			count(*) FILTER (WHERE query LIKE 'UPDATE synthetic_authority_position%'),
-			count(*) FILTER (WHERE query LIKE '%pg_advisory_xact_lock(hashtext%')
-			FROM pg_stat_activity
-			WHERE state='active' AND wait_event_type='Lock' AND wait_event='advisory' AND pid<>pg_backend_pid()`).Scan(&phaseOne, &advisory)
+			count(*) FILTER (WHERE a.query LIKE 'UPDATE synthetic_authority_position%'
+				AND EXISTS (SELECT 1 FROM pg_stat_activity b WHERE b.pid = ANY(pg_blocking_pids(a.pid))
+					AND b.query LIKE '%pg_advisory_xact_lock(743402, 918274)%')),
+			count(*) FILTER (WHERE a.query LIKE '%pg_advisory_xact_lock(hashtextextended%'
+				AND EXISTS (SELECT 1 FROM pg_stat_activity b WHERE b.pid = ANY(pg_blocking_pids(a.pid))
+					AND b.query LIKE '%pg_advisory_xact_lock(hashtextextended%'))
+			FROM pg_stat_activity a
+			WHERE a.state='active' AND a.wait_event_type='Lock' AND a.wait_event='advisory' AND a.pid<>pg_backend_pid()`).Scan(&phaseOne, &advisory)
 		if err == nil {
 			if phaseOne > 0 {
 				return "phase1"
@@ -708,6 +790,14 @@ func TestF02PreparedPathPendingForwardingUnderHeldFence(t *testing.T) {
 	ctx, cancel := context.WithTimeout(fx.http.ctx, 60*time.Second)
 	defer cancel()
 	tenant := fx.http.e.tenant
+	// Both workers' finish signals and their bounded joins are registered
+	// before any park helper so the joins run LAST.
+	admissionFinished := make(chan struct{})
+	resolveFinished := make(chan struct{})
+	t.Cleanup(func() {
+		f02JoinWorker(t, "admission worker", admissionFinished)
+		f02JoinWorker(t, "resolver worker", resolveFinished)
+	})
 
 	// Interrupt a revocation after its Phase 1 commit: pending row plus
 	// unresolved intent, no authority record yet.
@@ -747,6 +837,7 @@ func TestF02PreparedPathPendingForwardingUnderHeldFence(t *testing.T) {
 	}
 	admissionDone := make(chan error, 1)
 	go func() {
+		defer close(admissionFinished)
 		_, _, aerr := svc.Admission(ctx, tenant)
 		admissionDone <- aerr
 	}()
@@ -766,6 +857,7 @@ func TestF02PreparedPathPendingForwardingUnderHeldFence(t *testing.T) {
 	// Forward the pending work while the fence append is held.
 	resolveDone := make(chan struct{})
 	go func() {
+		defer close(resolveFinished)
 		defer close(resolveDone)
 		inspection.ResolveOutstanding(ctx, tenant)
 	}()
@@ -846,6 +938,16 @@ func TestF02PreparedPathOrdinaryWindowWins(t *testing.T) {
 				ctx, cancel := context.WithTimeout(fx.http.ctx, 90*time.Second)
 				defer cancel()
 				tenant := fx.http.e.tenant
+				// Both workers' finish signals and their bounded joins are
+				// registered before any park helper so the joins run LAST:
+				// the parks' own cleanups release the workers' blockers
+				// first.
+				ordinaryFinished := make(chan struct{})
+				fenceFinished := make(chan struct{})
+				t.Cleanup(func() {
+					f02JoinWorker(t, "ordinary worker", ordinaryFinished)
+					f02JoinWorker(t, "fence worker", fenceFinished)
+				})
 
 				// Park the ordinary window mid-flight: the release at its
 				// allow-audit insert, the transition at its Phase 1
@@ -856,12 +958,14 @@ func TestF02PreparedPathOrdinaryWindowWins(t *testing.T) {
 				if window == "release" {
 					unblock = f02ParkAllowInserts(t, fx)
 					go func() {
+						defer close(ordinaryFinished)
 						ordinaryDone <- fx.http.send(ctx, "alice", http.MethodGet, member.Path, "")
 					}()
 					f02WaitParkedRelease(t, fx, ordinaryDone)
 				} else {
 					unblock = f02ParkPhaseOne(t, fx)
 					go func() {
+						defer close(ordinaryFinished)
 						ordinaryDone <- fx.http.send(ctx, "erin", http.MethodPost, membershipBase+"grants/"+member.Grant+"/revoke", "")
 					}()
 					if got := f02WaitTransitionParked(t, fx, ordinaryDone); got != "phase1" {
@@ -870,28 +974,32 @@ func TestF02PreparedPathOrdinaryWindowWins(t *testing.T) {
 				}
 
 				// fenceAttempt runs one control-owner fence call and
-				// reports its error and the control slot kind after it.
+				// reports its error and the control slot kind after it. It
+				// never calls t.Fatal: it also runs inside a worker
+				// goroutine, where Fatal would terminate the goroutine
+				// without delivering its result; setup failures are
+				// returned as errors for the caller to report.
 				fenceAttempt := func() (error, string) {
 					if controller.name == "admission" {
 						svc, err := recovery.NewService(fx.operator, fx.guarded)
 						if err != nil {
-							t.Fatal(err)
+							return fmt.Errorf("admission service construction: %w", err), ""
 						}
 						_, _, aerr := svc.Admission(ctx, tenant)
 						head, herr := fx.operator.Head(ctx, tenant)
 						if herr != nil {
-							t.Fatal(herr)
+							return fmt.Errorf("operator head after admission: %w", herr), ""
 						}
 						return aerr, head.ControlSlot.Kind
 					}
 					next, err := authority.GenerateLineageKey()
 					if err != nil {
-						t.Fatal(err)
+						return fmt.Errorf("lineage key generation: %w", err), ""
 					}
 					herr := fx.handoff.Handoff(ctx, tenant, fx.lineage.Digest(), next.Digest(), handoff.DrainEvidence{})
 					head, herr2 := fx.operator.Head(ctx, tenant)
 					if herr2 != nil {
-						t.Fatal(herr2)
+						return fmt.Errorf("operator head after handoff: %w", herr2), ""
 					}
 					return herr, head.ControlSlot.Kind
 				}
@@ -918,6 +1026,7 @@ func TestF02PreparedPathOrdinaryWindowWins(t *testing.T) {
 				}
 				fenceDone := make(chan fenceResult, 1)
 				go func() {
+					defer close(fenceFinished)
 					err, slot := fenceAttempt()
 					fenceDone <- fenceResult{err, slot}
 				}()

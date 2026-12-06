@@ -32,8 +32,11 @@ import (
 // construction (see below). Any other holder state (stale xmax, multixact
 // id) is treated conservatively as a live holder.
 //
-// The returned release function must be called exactly once; when the
-// boundary was bypassed it is a no-op.
+// The returned release function must be called exactly once. It is a
+// no-op only when the tenant row was absent (nothing was locked); when
+// the boundary was bypassed it commits the advisory-lock transaction,
+// releasing the tenant's recheck advisory lock the bypass held across
+// the caller's append.
 func AcquireTenantBoundary(ctx context.Context, db *pgxpool.Pool, tenant string) (func(), error) {
 	const attempts = 3
 	for attempt := 0; ; attempt++ {
@@ -141,9 +144,14 @@ func rowLockHolderPrepared(ctx context.Context, db *pgxpool.Pool, tenant string)
 	// the in-doubt state or the queued work clears). A transaction that
 	// only arrives AFTER this classification must first acquire the row
 	// (the holder's resolution) and then the tenant's recheck advisory
-	// lock before its authority recheck; the fence holds that advisory
-	// across its append, so the late transaction's recheck observes the
-	// landed fence and refuses. Row-lock queues in PostgreSQL have two
+	// lock before its authority recheck; the bypass takes that advisory
+	// and holds it across its append, so the late transaction either
+	// finds it held — waits, and its recheck then observes the landed
+	// fence and refuses — or acquired it first, and the bypass's own
+	// advisory acquisition then waits for that window's commit and
+	// linearizes after it (the two orders; either way no
+	// recheck-to-commit window straddles the fence's append).
+	// Row-lock queues in PostgreSQL have two
 	// waiter representations: the first waiter blocks on the holder's
 	// transaction id, every later waiter blocks on the tuple lock of the
 	// tenants row. Count both.
