@@ -201,10 +201,15 @@ func (s *Service) run(ctx context.Context, tenant string, prior, next authority.
 		b, _ := json.Marshal(fence)
 		// The lineage fence is a control-owner FENCE transition: serialize
 		// it on the tenant row boundary exactly like the recovery
-		// admission, so it cannot interleave between an ordinary
-		// resolver's in-transaction authority recheck and its Phase 1
-		// commit. The contract's fence-then-drain ordering and the
-		// positive-drain requirement for the grant are preserved.
+		// admission. On the prepared-holder path (records.AcquireTenantBoundary)
+		// the fence holds the tenant's recheck advisory lock across this
+		// append, and every authority-sensitive ordinary window (resolver,
+		// fresh transitions, protected releases) takes that advisory
+		// inside its row-locked transaction before its authority recheck,
+		// so the fence cannot interleave with any recheck-to-commit
+		// window — by construction, independent of transport latency. The
+		// contract's fence-then-drain ordering and the positive-drain
+		// requirement for the grant are preserved.
 		release, berr := records.AcquireTenantBoundary(ctx, s.PG, tenant)
 		if berr != nil {
 			return berr

@@ -12,9 +12,11 @@ import (
 
 // AcquireTenantBoundary serializes a control-owner FENCE transition (recovery
 // admission or handoff lineage fence) with the ordinary tenant-locked
-// Phase 1 windows: the resolver holds the tenants row lock across its
-// in-transaction authority recheck and its Phase 1 commit, so a caller that
-// holds this boundary cannot interleave a fence between them.
+// authority windows: every authority-sensitive ordinary transaction (the
+// resolver, fresh governing transitions and protected releases) holds the
+// tenants row lock and then the tenant's recheck advisory lock across its
+// in-transaction authority recheck and its Phase 1 / allow-audit commit, so a
+// caller that holds this boundary cannot interleave a fence between them.
 //
 // The row lock is attempted with a bounded wait. A lock wait that times out
 // is classified precisely: the current holder is identified through the
@@ -25,12 +27,10 @@ import (
 // has no pid is a PREPARED in-doubt transaction — the recovery contract
 // (D-15) requires fencing an image that still contains unresolved prepared
 // transactions (the drain refuses until the controller resolves them), so
-// the fence proceeds without the row lock: a live transaction queued behind
-// the prepared holder cannot yet be inside its recheck window, and a
-// prepared holder that resolves during the fence append leaves at worst the
-// crash-equivalent pending Phase 1 row the guarded recovery disposition
-// owns. Any other holder state (stale xmax, multixact id) is treated
-// conservatively as a live holder.
+// the fence proceeds without the row lock: the advisory lock held across
+// the append linearizes every late ordinary window against it by
+// construction (see below). Any other holder state (stale xmax, multixact
+// id) is treated conservatively as a live holder.
 //
 // The returned release function must be called exactly once; when the
 // boundary was bypassed it is a no-op.
@@ -71,18 +71,21 @@ func AcquireTenantBoundary(ctx context.Context, db *pgxpool.Pool, tenant string)
 			// In-doubt prepared state holds the row until the controller
 			// resolves it: fence without the row boundary (D-15), but
 			// hold the tenant's recheck advisory lock across the caller's
-			// authority append (released by the returned release). The
-			// ordinary resolver acquires the same advisory lock inside
-			// its row-locked transaction BEFORE its authority recheck, so
-			// one of two orders always holds: a resolver that already
-			// passed the advisory keeps it to the end of its
-			// recheck-to-Phase-1 window — this fence then waits and
-			// linearizes only after that commit (the pending Phase 1 row
-			// the guarded disposition owns); a resolver that reaches the
-			// advisory after this fence holds it waits here until the
-			// append has landed, and its in-transaction recheck then
-			// observes the active fence and aborts. No Phase 1 commit can
-			// land under the fence through the bypass path.
+			// authority append (released by the returned release). EVERY
+			// authority-sensitive ordinary transaction — the resolver
+			// (resolveIntent), fresh governing transitions (transition)
+			// and protected releases (the gated read path) — acquires the
+			// same advisory lock inside its row-locked transaction BEFORE
+			// its authority recheck, so one of two orders always holds:
+			// an ordinary window that already passed the advisory keeps it
+			// to the end of its recheck-to-commit window — this fence then
+			// waits and linearizes only after that commit, so the capture
+			// and disposition observe its durable effects; an ordinary
+			// window that reaches the advisory after this fence holds it
+			// waits here until the append has landed, and its
+			// in-transaction recheck then observes the active fence and
+			// refuses. No Phase 1 or allow-audit commit can land under a
+			// fence through this path, whatever the transport latency.
 			atx, aerr := db.Begin(ctx)
 			if aerr != nil {
 				return nil, aerr
@@ -132,18 +135,18 @@ func rowLockHolderPrepared(ctx context.Context, db *pgxpool.Pool, tenant string)
 	// queued behind the in-doubt holder (an ungranted ShareLock waiter on
 	// that transaction id — pg_locks is visible to every role and prepared
 	// transactions never wait) would be granted the row as soon as the
-	// holder resolves, and could enter its recheck-to-Phase-1 window while
+	// holder resolves, and could enter its recheck-to-commit window while
 	// the fence append is still in flight. Refuse: treat queued live work
 	// exactly like a live holder (bounded retries, then fail closed until
 	// the in-doubt state or the queued work clears). A transaction that
-	// only arrives AFTER this classification cannot reach its in-tx
-	// recheck before the append lands: it must first acquire the row (the
-	// holder's resolution), then its gate, outer Head, chain and recheck
-	// each cost an authority round trip, while the fence append is a
-	// single round trip already in flight.
-	// Row-lock queues in PostgreSQL have two waiter representations: the
-	// first waiter blocks on the holder's transaction id, every later
-	// waiter blocks on the tuple lock of the tenants row. Count both.
+	// only arrives AFTER this classification must first acquire the row
+	// (the holder's resolution) and then the tenant's recheck advisory
+	// lock before its authority recheck; the fence holds that advisory
+	// across its append, so the late transaction's recheck observes the
+	// landed fence and refuses. Row-lock queues in PostgreSQL have two
+	// waiter representations: the first waiter blocks on the holder's
+	// transaction id, every later waiter blocks on the tuple lock of the
+	// tenants row. Count both.
 	var waiters int
 	if err := db.QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE pid IS NOT NULL AND granted=false AND ((locktype='transactionid' AND transactionid::text=$1) OR (locktype='tuple' AND relation='tenants'::regclass))`, xmax).Scan(&waiters); err != nil {
 		return false, err

@@ -137,6 +137,21 @@ func (s *SyntheticInspection) transition(ctx context.Context, actor store.Princi
 		}
 		return ErrSyntheticUnavailable
 	}
+	// The recheck advisory lock: taken INSIDE the tenant-locked transaction
+	// before the authority recheck, exactly as the resolver and the
+	// protected releases do. A control-owner fence that proceeded through
+	// the prepared-holder path (records.AcquireTenantBoundary) holds this
+	// advisory across its authority append, so this transition either waits
+	// for that append to land (and then refuses on the active fence at the
+	// gate evaluation below) or the fence waits for this transaction's
+	// whole recheck-to-Phase-1 window. The Phase 0 append's CAS already
+	// refuses a fence that lands inside the window; the advisory makes the
+	// refusal a clean gate refusal instead of an aborted append, and keeps
+	// every authority-sensitive window uniform with the resolver's
+	// two-order construction.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, tenant); err != nil {
+		return ErrSyntheticUnavailable
+	}
 	active, err := syntheticActive(ctx, tx, tenant, p.UserID)
 	if err != nil || !active {
 		if err == nil {

@@ -92,6 +92,18 @@ func (s *SyntheticInspection) transaction(ctx context.Context, p store.Principal
 		}
 		return ErrSyntheticUnavailable
 	}
+	// The recheck advisory lock: taken INSIDE the tenant-locked transaction
+	// before the authority recheck, exactly as the resolver and the fresh
+	// transitions do. A control-owner fence that proceeded through the
+	// prepared-holder path (records.AcquireTenantBoundary) holds this
+	// advisory across its authority append, so this release window either
+	// waits for that append to land (and then refuses on the active fence)
+	// or the fence waits for this transaction's whole recheck-to-commit
+	// window. No release can commit an allow row under a fence that landed
+	// through the prepared-holder path (Q-24's ordering invariant).
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, p.TenantID); err != nil {
+		return ErrSyntheticUnavailable
+	}
 	active, err := syntheticActive(ctx, tx, p.TenantID, p.UserID)
 	if err != nil {
 		return ErrSyntheticUnavailable

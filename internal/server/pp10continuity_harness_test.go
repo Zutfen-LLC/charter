@@ -154,7 +154,11 @@ func newPP10ContinuityFixtureFromReads(t *testing.T, f *membershipHTTP) *pp10Con
 		t.Fatal(err)
 	}
 	transport := authority.UnixTransport(sock)
-	operator := authority.NewClient("http://ac/", genesis.DeploymentID, genesis.GenesisDigest, vk, transport).WithOperator(op)
+	// The operator client routes through a switch so native (non-drill)
+	// tests can interpose deterministic transport barriers — the same
+	// seam the drill fixture provides. Default behavior is unchanged.
+	operatorSwitch := &pp10TransportSwitch{delegate: transport}
+	operator := authority.NewClient("http://ac/", genesis.DeploymentID, genesis.GenesisDigest, vk, operatorSwitch).WithOperator(op)
 	lineage, err := authority.GenerateLineageKey()
 	if err != nil {
 		t.Fatal(err)
@@ -179,7 +183,7 @@ func newPP10ContinuityFixtureFromReads(t *testing.T, f *membershipHTTP) *pp10Con
 		t.Fatalf("gated composition: %v", err)
 	}
 	f.h = gated
-	ff := &pp10ContinuityFixture{http: f, serving: serving, operator: operator, lineage: lineage, handoff: handoffService, pool: f.records, guarded: guarded, listener: ln, acServer: acServer, genesis: genesis, vk: vk}
+	ff := &pp10ContinuityFixture{http: f, serving: serving, operator: operator, operatorTransport: operatorSwitch, lineage: lineage, handoff: handoffService, pool: f.records, guarded: guarded, listener: ln, acServer: acServer, genesis: genesis, vk: vk}
 	ff.counts = func() pp10AuditCounts { return pp10FixtureCounts(t, f) }
 	checkPP10ExpectedHead(t, serving, f.e.tenant)
 	return ff
