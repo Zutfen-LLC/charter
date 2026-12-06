@@ -3,6 +3,8 @@ package recovery
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"net"
 	"os"
@@ -143,6 +145,16 @@ func TestStrictDrainDashRefusal(t *testing.T) {
 	if n := allowCount(t, f); n != 0 {
 		t.Errorf("refused drain persisted allow rows=%d", n)
 	}
+	// The refusal is durable on the continuity ledger: the census denial
+	// writes the drain deny audit row (the audit effect, not just the
+	// returned error).
+	var denied int
+	if err := f.pool.QueryRow(context.Background(), `SELECT count(*) FROM synthetic_recovery_audit WHERE tenant_id=$1 AND action='drain' AND outcome='deny'`, f.tenant).Scan(&denied); err != nil {
+		t.Fatal(err)
+	}
+	if denied < 1 {
+		t.Error("refused drain wrote no drain deny audit row")
+	}
 }
 func TestStrictCaptureDashRefusal(t *testing.T) {
 	f := newStrictFixture(t)
@@ -228,34 +240,66 @@ func TestStrictCensusMatrix(t *testing.T) {
 		})
 	}
 	t.Run("active_write", func(t *testing.T) {
+		// A deterministically parked WRITE: the insert blocks on a
+		// test-held advisory lock through a BEFORE trigger, so the
+		// transaction is actively inside a write when the census runs —
+		// no timing reliance.
+		f.pool.Exec(ctx, `CREATE TABLE strict_active_write(id int)`)
+		t.Cleanup(func() { _, _ = f.pool.Exec(ctx, `DROP TABLE strict_active_write`) })
+		f.pool.Exec(ctx, `CREATE OR REPLACE FUNCTION strict_park_write() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_advisory_xact_lock(743402, 918273);
+  RETURN NEW;
+END $$`)
+		t.Cleanup(func() { _, _ = f.pool.Exec(ctx, `DROP FUNCTION strict_park_write()`) })
+		f.pool.Exec(ctx, `CREATE TRIGGER strict_park_write BEFORE INSERT ON strict_active_write FOR EACH ROW EXECUTE FUNCTION strict_park_write()`)
+		blocker, err := f.pool.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := blocker.Exec(ctx, "BEGIN"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := blocker.Exec(ctx, "SELECT pg_advisory_xact_lock(743402, 918273)"); err != nil {
+			t.Fatal(err)
+		}
+		var unblocked bool
+		unblock := func() {
+			if unblocked {
+				return
+			}
+			unblocked = true
+			_, _ = blocker.Exec(ctx, "COMMIT")
+			blocker.Release()
+		}
+		t.Cleanup(unblock)
 		c := strictConn(t, f, "active-writer")
 		strictExec(t, c, "BEGIN")
-		strictExec(t, c, "CREATE TEMP TABLE strict_active_write (id int)")
-		runCtx, cancel := context.WithCancel(ctx)
-		done := make(chan error, 1)
+		inserted := make(chan error, 1)
 		go func() {
-			_, err := c.Exec(runCtx, "INSERT INTO strict_active_write SELECT 1 FROM pg_sleep(20)")
-			done <- err
+			_, err := c.Exec(ctx, "INSERT INTO strict_active_write VALUES (1)")
+			inserted <- err
 		}()
-		defer func() { cancel(); <-done; _ = c.Close(context.Background()) }()
 		deadline := time.Now().Add(5 * time.Second)
-		for {
-			var active bool
-			err := f.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid=$1 AND state='active' AND query LIKE 'INSERT INTO strict_active_write%')`, c.PgConn().PID()).Scan(&active)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if active {
+		for time.Now().Before(deadline) {
+			var parked bool
+			err := f.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid=$1 AND state='active' AND wait_event_type='Lock' AND wait_event='advisory')`, c.PgConn().PID()).Scan(&parked)
+			if err == nil && parked {
 				break
 			}
-			if time.Now().After(deadline) {
-				t.Fatal("write did not become active")
+			if err != nil {
+				t.Fatal(err)
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
 		if _, err := f.svc.Drain(ctx, f.tenant, f.id, f.opts); err == nil {
 			t.Error("active write transaction accepted")
 		}
+		unblock()
+		if err := <-inserted; err != nil {
+			t.Fatalf("parked insert did not complete: %v", err)
+		}
+		strictExec(t, c, "COMMIT")
 	})
 	t.Run("idle_no_transaction", func(t *testing.T) {
 		c := strictConn(t, f, "idle")
@@ -268,13 +312,18 @@ func TestStrictCensusMatrix(t *testing.T) {
 		c := strictConn(t, f, "prepared")
 		strictExec(t, c, "BEGIN")
 		strictExec(t, c, "SELECT 1")
-		strictExec(t, c, "PREPARE TRANSACTION 'charter_f01_strict_prepared'")
-		t.Cleanup(func() { _, _ = f.pool.Exec(ctx, "ROLLBACK PREPARED 'charter_f01_strict_prepared'") })
+		var gidb [6]byte
+		if _, err := rand.Read(gidb[:]); err != nil {
+			t.Fatal(err)
+		}
+		gid := "charter_f01_strict_prepared_" + hex.EncodeToString(gidb[:])
+		strictExec(t, c, "PREPARE TRANSACTION '"+gid+"'")
+		t.Cleanup(func() { _, _ = f.pool.Exec(ctx, "ROLLBACK PREPARED '"+gid+"'") })
 		_, err := f.svc.Drain(ctx, f.tenant, f.id, f.opts)
 		if err == nil || !strings.Contains(err.Error(), "outstanding transaction") {
 			t.Errorf("prepared transaction not refused: %v", err)
 		}
-		strictExec(t, c, "ROLLBACK PREPARED 'charter_f01_strict_prepared'")
+		strictExec(t, c, "ROLLBACK PREPARED '"+gid+"'")
 		_ = c.Close(ctx)
 	})
 }
