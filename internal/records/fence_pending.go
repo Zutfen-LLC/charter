@@ -257,10 +257,9 @@ func refuseUnderPendingFence(ctx context.Context, tx pgx.Tx, tenant string) erro
 func skipUnderPendingFence(ctx context.Context, tx pgx.Tx, tenant string) bool {
 	var kind string
 	err := tx.QueryRow(ctx, `SELECT kind FROM synthetic_fence_pending WHERE tenant_id=$1`, tenant).Scan(&kind)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false
-	}
-	return true
+	// Any row present — readable or unreadable — fences: an unknown pending
+	// state never permits the re-drive (fail closed, D-7).
+	return !errors.Is(err, pgx.ErrNoRows)
 }
 
 // FenceResolution is the terminal disposition of a pending fence marker.
