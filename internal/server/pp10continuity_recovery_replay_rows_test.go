@@ -940,6 +940,7 @@ func pp10RecoveryRow26(t *testing.T, fx *pp10ContinuityFixture, before pp10Audit
 	// Exercise each automatic narrowing family against its exact captured
 	// before-image, and keep omitted approval/revoke behavior distinct.
 	pp10NarrowingIntentCase(t, fx, "revoke")
+	t.Run("revoke-prepare-resume", func(t *testing.T) { pp10RecoveryBoundaryCase(t, recovery.StepBoundaryPrepareAck) })
 	t.Run("disable-before-after", func(t *testing.T) {
 		fx := newPP10ContinuityFixture(t)
 		surfaces := pp10AllSurfaces(t, fx)
@@ -952,7 +953,27 @@ func pp10RecoveryRow26(t *testing.T, fx *pp10ContinuityFixture, before pp10Audit
 		svc, rid, generation, cap, _ := pp10RecoverySetup(t, fx, surfaces)
 		pp10AssertClosedSurfaces(t, fx, surfaces)
 		step := pp10NarrowingReplayStep(t, fx, "disable", fx.http.e.users["alice"], "", "q26-disable-replay", "", 0, source.Position)
-		if err := svc.Step(fx.http.ctx, fx.http.e.tenant, rid, cap.FenceID, step); err != nil {
+		oldFault := recovery.StepFault
+		injected := 0
+		recovery.StepFault = func(boundary string) bool {
+			if boundary == recovery.StepBoundaryPrepareAck {
+				injected++
+				return true
+			}
+			return false
+		}
+		err := svc.Step(fx.http.ctx, fx.http.e.tenant, rid, cap.FenceID, step)
+		recovery.StepFault = oldFault
+		if err == nil || injected != 1 {
+			t.Fatalf("Q-26 disable prepare interruption: count=%d err=%v", injected, err)
+		}
+		pp10CheckReplayStep(t, fx, rid, generation, cap.FenceID, step, false, false)
+		pp10AssertClosedSurfaces(t, fx, surfaces)
+		fresh, err := recovery.NewService(fx.operator, fx.guarded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fresh.Step(fx.http.ctx, fx.http.e.tenant, rid, cap.FenceID, step); err != nil {
 			t.Fatalf("Q-26 disable narrowing replay: %v", err)
 		}
 		pp10CheckReplayStep(t, fx, rid, generation, cap.FenceID, step, true, true)
@@ -983,7 +1004,27 @@ func pp10RecoveryRow26(t *testing.T, fx *pp10ContinuityFixture, before pp10Audit
 		svc, rid, generation, cap, _ := pp10RecoverySetup(t, fx, surfaces)
 		pp10AssertClosedSurfaces(t, fx, surfaces)
 		step := pp10NarrowingReplayStep(t, fx, "remap", fx.http.e.p1, fx.http.otherMatter, "q26-remap-replay", "", 0, source.Position)
-		if err := svc.Step(fx.http.ctx, fx.http.e.tenant, rid, cap.FenceID, step); err != nil {
+		oldFault := recovery.StepFault
+		injected := 0
+		recovery.StepFault = func(boundary string) bool {
+			if boundary == recovery.StepBoundaryPrepareAck {
+				injected++
+				return true
+			}
+			return false
+		}
+		err := svc.Step(fx.http.ctx, fx.http.e.tenant, rid, cap.FenceID, step)
+		recovery.StepFault = oldFault
+		if err == nil || injected != 1 {
+			t.Fatalf("Q-26 remap prepare interruption: count=%d err=%v", injected, err)
+		}
+		pp10CheckReplayStep(t, fx, rid, generation, cap.FenceID, step, false, false)
+		pp10AssertClosedSurfaces(t, fx, surfaces)
+		fresh, err := recovery.NewService(fx.operator, fx.guarded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fresh.Step(fx.http.ctx, fx.http.e.tenant, rid, cap.FenceID, step); err != nil {
 			t.Fatalf("Q-26 remap narrowing replay: %v", err)
 		}
 		pp10CheckReplayStep(t, fx, rid, generation, cap.FenceID, step, true, true)
@@ -1007,6 +1048,7 @@ func pp10RecoveryRow26(t *testing.T, fx *pp10ContinuityFixture, before pp10Audit
 	})
 	t.Run("reenable-not-carried-forward", func(t *testing.T) { pp10ReenableNotCarriedForward(t, newPP10ContinuityFixture(t)) })
 	t.Run("later-epoch-refusal", func(t *testing.T) { pp10LaterEpochRefusal(t, newPP10ContinuityFixture(t)) })
+	t.Run("unexpected-projection", func(t *testing.T) { pp10RecoveryTamperCases(t) })
 	t.Run("widening-phase1-retry", func(t *testing.T) {
 		pp10WideningPhase1Retry(t, newPP10ContinuityFixture(t), false)
 		pp10WideningPhase1Retry(t, newPP10ContinuityFixture(t), true)
@@ -1123,12 +1165,11 @@ func pp10NarrowingIntentCase(t *testing.T, fx *pp10ContinuityFixture, kind strin
 func pp10ReenableNotCarriedForward(t *testing.T, fx *pp10ContinuityFixture) {
 	t.Helper()
 	surfaces := pp10AllSurfaces(t, fx)
-	m := pp10SurfaceByID(t, surfaces, "M")
 	userID := fx.http.e.users["alice"]
 	intentID := "q26-reenable-not-carried"
 	pp10AppendIntentOnly(t, fx, intentID, authority.TransitionPayload{Kind: "epoch_advance", SubKind: "re-enable", GrantTable: "users", GrantID: userID, ActorID: fx.http.e.users["erin"], Applied: replayJSON(t, map[string]any{"disabled_at": 1, "protected_membership_epoch": 1})})
-	fx.http.call(t, "alice", http.MethodGet, m.Path, "", http.StatusServiceUnavailable)
-	fx.http.call(t, "alice", http.MethodGet, m.Path, "", http.StatusServiceUnavailable)
+	pp10AssertClosedSurfaces(t, fx, surfaces)
+	pp10AssertClosedSurfaces(t, fx, surfaces)
 	head, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
 	if err != nil {
 		t.Fatal(err)
@@ -1199,10 +1240,7 @@ func pp10LaterEpochRefusal(t *testing.T, fx *pp10ContinuityFixture) {
 		t.Fatal(derr)
 	}
 	for n := 0; n < 2; n++ {
-		body := fx.http.call(t, "alice", http.MethodGet, m.Path, "", http.StatusServiceUnavailable)
-		if body != "{\"error\":\"unavailable\"}\n" {
-			t.Fatal("later-epoch refusal was not sanitized")
-		}
+		pp10AssertClosedSurfaces(t, fx, surfaces)
 	}
 	head, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
 	if err != nil {
@@ -1275,7 +1313,7 @@ func pp10WideningPhase1Retry(t *testing.T, fx *pp10ContinuityFixture, restored b
 		t.Fatal("widening retry refusal leaked bytes or allow")
 	}
 	if restored {
-		fx.http.call(t, "alice", http.MethodGet, m.Path, "", http.StatusServiceUnavailable)
+		pp10AssertClosedSurfaces(t, fx, surfaces)
 		head, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
 		if err != nil {
 			t.Fatal(err)
@@ -1389,6 +1427,7 @@ func pp10RecoveryRow33(t *testing.T, fx *pp10ContinuityFixture, before pp10Audit
 	// guarantee across the repeated recovery, so pin the count first.
 	decisionsBefore := pp10Count(t, fx, `SELECT count(*) FROM synthetic_read_decisions WHERE tenant_id=$1`, fx.http.e.tenant)
 	secondSvc, secondID, _, secondCap, _ := pp10RecoverySetup(t, fx, surfaces)
+	pp10AssertClosedSurfaces(t, fx, surfaces)
 	var historical *authority.Record
 	for i := range secondCap.Gap {
 		if secondCap.Gap[i].Kind == authority.KindRecoveryAttestation {
@@ -1411,9 +1450,11 @@ func pp10RecoveryRow33(t *testing.T, fx *pp10ContinuityFixture, before pp10Audit
 	if err := secondSvc.Step(fx.http.ctx, fx.http.e.tenant, secondID, secondCap.FenceID, attNoOp); err == nil {
 		t.Fatal("Q-33 historical attestation was accepted as an ordinary no-op")
 	}
+	pp10AssertClosedSurfaces(t, fx, surfaces)
 	if err := secondSvc.ReplayHistorical(fx.http.ctx, fx.http.e.tenant, secondID, secondCap.FenceID, historical.Position); err != nil {
 		t.Fatalf("Q-33 authenticated historical completion bridge: %v", err)
 	}
+	pp10AssertClosedSurfaces(t, fx, surfaces)
 	if err := secondSvc.Attest(fx.http.ctx, fx.http.e.tenant, secondID, secondCap.Generation); err != nil {
 		t.Fatalf("Q-33 attestation with historical bridge: %v", err)
 	}
@@ -1455,7 +1496,11 @@ func pp10RecoveryRow34(t *testing.T, fx *pp10ContinuityFixture, before pp10Audit
 	absent := "11111111-1111-4111-8111-111111111111"
 	intentID := "q34-unexpected-approval"
 	pp10AppendIntentOnly(t, fx, intentID, authority.TransitionPayload{Kind: "approve", GrantTable: "synthetic_read_grants", GrantID: absent, ActorID: fx.http.e.users["erin"], Applied: json.RawMessage(`{}`)})
+	refusalsBefore := pp10RefusalUnknowns(t, fx)
 	pp10AssertClosedSurfaces(t, fx, surfaces)
+	if delta := pp10RefusalUnknowns(t, fx) - refusalsBefore; delta != len(surfaces) {
+		t.Fatalf("Q-34 closed surface refusal audit delta=%d, want=%d", delta, len(surfaces))
+	}
 	row.Scenario, row.Readiness, row.HTTPStatus = "unexpected projected state, unprovable later epoch and widening retry provenance", "closed on ambiguity; same-image exact provenance only", http.StatusServiceUnavailable
 	row.AuditDelta = pp10AuditDelta(fx.counts(), before)
 	row.ProtectedOutput = false
