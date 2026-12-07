@@ -4,14 +4,34 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"net/http"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Zutfen-LLC/charter/internal/records"
 	"github.com/Zutfen-LLC/charter/internal/recovery"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+type q16StorageWitness struct {
+	records.RecordsStorage
+	deletes atomic.Int64
+	clears  atomic.Int64
+}
+
+func (w *q16StorageWitness) DeleteVersion(ctx context.Context, key, version string) error {
+	w.deletes.Add(1)
+	return w.RecordsStorage.DeleteVersion(ctx, key, version)
+}
+
+func (w *q16StorageWitness) SetLegalHold(ctx context.Context, key, version string, on bool) error {
+	if !on {
+		w.clears.Add(1)
+	}
+	return w.RecordsStorage.SetLegalHold(ctx, key, version, on)
+}
 
 func init() {
 	pp10DrillExtensions = append(pp10DrillExtensions, struct {
@@ -38,6 +58,27 @@ func pp10Q16PhysicalCopy(t *testing.T, r *drillRig) string {
 	clonedEnv.st = &clonedStore
 	copyFx.http.e = &clonedEnv
 	copyFx.guarded = attachPool(t, r.copyURL, source.guarded)
+	storage := make([]*q16StorageWitness, 0, 2)
+	for _, fx := range []*pp10ContinuityFixture{source, copyFx} {
+		w := &q16StorageWitness{RecordsStorage: fx.http.service.Storage}
+		fx.http.service.Storage = w
+		ref := fx.http.fixture.ref
+		if err := w.DeleteVersion(fx.http.ctx, ref.Key, ref.Version); err == nil {
+			t.Fatal("synthetic deletion control unexpectedly succeeded")
+		}
+		if err := w.SetLegalHold(fx.http.ctx, ref.Key, ref.Version, false); err == nil {
+			t.Fatal("synthetic hold-clear control unexpectedly succeeded")
+		}
+		if w.deletes.Load() != 1 || w.clears.Load() != 1 {
+			t.Fatal("storage counters failed positive controls")
+		}
+		if hold, err := w.LegalHold(fx.http.ctx, ref.Key, ref.Version); err != nil || hold != "ON" {
+			t.Fatalf("fixture hold lost: %s %v", hold, err)
+		}
+		w.deletes.Store(0)
+		w.clears.Store(0)
+		storage = append(storage, w)
+	}
 	sourceDB, sourceSystem := q11DatabaseIdentity(t, source, source.audit)
 	copyDB, copySystem := q11DatabaseIdentity(t, copyFx, copyFx.audit)
 	if sourceSystem == copySystem {
@@ -54,7 +95,21 @@ func pp10Q16PhysicalCopy(t *testing.T, r *drillRig) string {
 	}
 	sourceCheck := pp10NewPreservationWitness(t, source)
 	copyCheck := pp10NewPreservationWitness(t, copyFx)
-	check := func(phase string) { sourceCheck("source " + phase); copyCheck("restored " + phase) }
+	check := func(phase string) {
+		sourceCheck("source " + phase)
+		copyCheck("restored " + phase)
+		for _, w := range storage {
+			if w.deletes.Load() != 0 || w.clears.Load() != 0 {
+				t.Fatalf("%s: storage delete/hold-clear attempted", phase)
+			}
+		}
+		for _, fx := range []*pp10ContinuityFixture{source, copyFx} {
+			ref := fx.http.fixture.ref
+			if hold, err := fx.http.service.Storage.LegalHold(fx.http.ctx, ref.Key, ref.Version); err != nil || hold != "ON" {
+				t.Fatalf("%s fixture hold: %s %v", phase, hold, err)
+			}
+		}
+	}
 	check("witness controls")
 	if state := records.NewAuthorityGate(copyFx.serving).GateStateFor(copyFx.http.ctx, copyFx.http.records, copyFx.http.e.tenant); state != records.GateClosedConflict {
 		t.Fatalf("stale gate %s", state)
@@ -124,5 +179,5 @@ func pp10Q16PhysicalCopy(t *testing.T, r *drillRig) string {
 		pp10SurfaceRead(t, copyFx, s, http.StatusOK)
 		check("reopened " + s.ID)
 	}
-	return fmt.Sprintf("source-preservation and restored-preservation eight-family exact equality with write witnesses across stale/admission refusals and physical copy recovery; source=%s/%s copy=%s/%s; storage operation counters not observed", sourceDB, sourceSystem, copyDB, copySystem)
+	return fmt.Sprintf("source-preservation and restored-preservation eight-family exact equality with database and synthetic storage witnesses across stale/admission refusals and physical copy recovery; source=%s/%s copy=%s/%s", sourceDB, sourceSystem, copyDB, copySystem)
 }
