@@ -162,6 +162,60 @@ func GoverningDigest(ctx context.Context, q interface {
 	return d, nil
 }
 
+// VerifiedGoverningImage reads the exact ordered canonical rows from the caller's
+// consistent, fenced image transaction and releases them only if their digest
+// matches an independently authenticated image digest. The caller is responsible
+// for authenticating that digest and preserving the transaction boundary. This
+// primitive does not interpret identities, prove uniqueness, classify grants, or
+// provide durable custody; those obligations belong to the recovery consumer.
+// Its resource limits fail closed rather than returning a partial image.
+func VerifiedGoverningImage(ctx context.Context, tx pgx.Tx, tenant string, expected *authority.Digest) ([]string, error) {
+	const maxRows = 100000
+	const maxBytes = 64 << 20
+	if expected == nil || *expected == (authority.Digest{}) || tenant == "" {
+		return nil, errors.New("governing image: missing expected digest or tenant")
+	}
+	h := sha256.New()
+	h.Write([]byte(governingDomain))
+	h.Write([]byte{0})
+	h.Write([]byte(tenant))
+	h.Write([]byte{0})
+	var image []string
+	bytes := 0
+	for _, query := range governingQueries {
+		rows, err := tx.Query(ctx, query, tenant)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var line string
+			if err := rows.Scan(&line); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if len(image) >= maxRows || len(line) > maxBytes-bytes {
+				rows.Close()
+				return nil, errors.New("governing image: resource limit exceeded")
+			}
+			bytes += len(line)
+			image = append(image, line)
+			h.Write([]byte(line))
+			h.Write([]byte{'\n'})
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	var actual authority.Digest
+	copy(actual[:], h.Sum(nil))
+	if actual != *expected {
+		return nil, errors.New("governing image: digest mismatch")
+	}
+	return image, nil
+}
+
 // bindGenesis performs the first-boot genesis binding (I-5): a tenant with
 // no markers and an empty acknowledged chain binds position 0 to the pinned
 // genesis digest. It refuses to bind anything else.
