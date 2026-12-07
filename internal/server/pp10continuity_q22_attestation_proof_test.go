@@ -125,6 +125,10 @@ func TestPP10Q22R7IndependentAttestation(t *testing.T) {
 	if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT count(*) FROM synthetic_grant_invalidations WHERE tenant_id=$1 AND grant_table='synthetic_membership_grants' AND grant_id=$2`, fx.http.e.tenant, membership.Grant).Scan(&markerCount); err != nil || markerCount != 1 {
 		t.Fatalf("exact gap-touched invalidation marker: count=%d err=%v", markerCount, err)
 	}
+	var markerReason, markerRecoveryID string
+	if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT reason, recovery_id FROM synthetic_grant_invalidations WHERE tenant_id=$1 AND grant_table='synthetic_membership_grants' AND grant_id=$2`, fx.http.e.tenant, membership.Grant).Scan(&markerReason, &markerRecoveryID); err != nil || markerReason != "gap_touched" || markerRecoveryID != rid {
+		t.Fatalf("invalidation marker binding: reason=%q recovery_id=%q want recovery_id=%q err=%v", markerReason, markerRecoveryID, rid, err)
+	}
 	if err := svc.Attest(fx.http.ctx, fx.http.e.tenant, rid, generation); err != nil {
 		t.Fatal(err)
 	}
