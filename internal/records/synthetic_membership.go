@@ -273,10 +273,21 @@ func (s *SyntheticMembership) Approve(ctx context.Context, p store.Principal, id
 	}
 	var out SyntheticMembershipGrant
 	if s.inspection.gate != nil {
+		var boundID string
 		if terr := s.inspection.transition(ctx, p, authorityPlan{
 			kind: "approve", grantTable: "synthetic_membership_grants", actorID: p.UserID,
+			bindGrantID: func(ctx context.Context, tx pgx.Tx, p store.Principal) (string, error) {
+				err := tx.QueryRow(ctx, `SELECT COALESCE((SELECT id FROM synthetic_membership_grants WHERE tenant_id=$1 AND request_id=$2), gen_random_uuid())::text`, p.TenantID, id).Scan(&boundID)
+				return boundID, err
+			},
 			op: func(ctx context.Context, tx pgx.Tx, p store.Principal) error {
-				return s.approveOp(ctx, tx, p, id, presented, &out)
+				if err := s.approveOp(ctx, tx, p, id, presented, boundID, &out); err != nil {
+					return err
+				}
+				if out.ID != boundID {
+					return ErrSyntheticUnavailable
+				}
+				return nil
 			},
 			afterRow: func(ctx context.Context, p store.Principal) (string, string) {
 				var grantID string
@@ -292,7 +303,7 @@ func (s *SyntheticMembership) Approve(ctx context.Context, p store.Principal, id
 		return out, nil
 	}
 	err = s.transaction(ctx, p, func(ctx context.Context, tx pgx.Tx, p store.Principal) error {
-		return s.approveOp(ctx, tx, p, id, presented, &out)
+		return s.approveOp(ctx, tx, p, id, presented, "", &out)
 	})
 	if err != nil {
 		return SyntheticMembershipGrant{}, err
@@ -301,7 +312,7 @@ func (s *SyntheticMembership) Approve(ctx context.Context, p store.Principal, id
 }
 
 // approveOp is the shared approve body used by both paths.
-func (s *SyntheticMembership) approveOp(ctx context.Context, tx pgx.Tx, p store.Principal, id string, presented []byte, out *SyntheticMembershipGrant) error {
+func (s *SyntheticMembership) approveOp(ctx context.Context, tx pgx.Tx, p store.Principal, id string, presented []byte, boundID string, out *SyntheticMembershipGrant) error {
 	r, g, err := lookupMembership(ctx, tx, p.TenantID, id, false)
 	if err != nil {
 		return err
@@ -348,8 +359,8 @@ func (s *SyntheticMembership) approveOp(ctx context.Context, tx pgx.Tx, p store.
 		return nil
 	}
 	if err = tx.QueryRow(ctx, `WITH decision AS (SELECT clock_timestamp() AS at)
-    INSERT INTO synthetic_membership_grants(tenant_id,request_id,proposer_id,subject_id,approver_id,approver_epoch,approved_at,expires_at)
-    SELECT $1,$2,$3,$4,$5,$6,at,at+$7*interval '1 second' FROM decision RETURNING id::text,expires_at`, p.TenantID, id, r.proposer, r.subject, p.UserID, epoch, r.lifetime).
+    INSERT INTO synthetic_membership_grants(id,tenant_id,request_id,proposer_id,subject_id,approver_id,approver_epoch,approved_at,expires_at)
+    SELECT COALESCE(NULLIF($8,'')::uuid, gen_random_uuid()),$1,$2,$3,$4,$5,$6,at,at+$7*interval '1 second' FROM decision RETURNING id::text,expires_at`, p.TenantID, id, r.proposer, r.subject, p.UserID, epoch, r.lifetime, boundID).
 		Scan(&out.ID, &out.ExpiresAt); err != nil {
 		return err
 	}
