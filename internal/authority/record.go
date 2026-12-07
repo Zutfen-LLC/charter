@@ -28,6 +28,8 @@ import (
 type Kind string
 
 const (
+	KindFencePending           Kind = "fence_pending"
+	KindFencePendingClear      Kind = "fence_pending_clear"
 	KindIntent                 Kind = "intent"
 	KindCancel                 Kind = "cancel"
 	KindApprove                Kind = "approve"

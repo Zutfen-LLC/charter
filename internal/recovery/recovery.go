@@ -177,12 +177,18 @@ func (s *Service) adoptPendingFence(ctx context.Context, tenant string) (string,
 		return "", 0, fmt.Errorf("recovery: pending fence state unreadable: %w", err)
 	}
 	if m == nil {
-		return "", 0, nil
+		pending, err := records.HasPendingTail(ctx, s.AC, tenant)
+		if err != nil {
+			return "", 0, fmt.Errorf("recovery: chain pending hint unreadable: %w", err)
+		}
+		if !pending {
+			return "", 0, nil
+		}
 	}
-	if m.Kind != "recovery" {
+	if m != nil && m.Kind != "recovery" {
 		return "", 0, fmt.Errorf("recovery: %w: unresolved %s fence append %s", records.ErrFenceAppendForeign, m.Kind, m.OpID)
 	}
-	release, _, berr := records.AcquireTenantBoundary(ctx, s.PG, tenant)
+	release, probe, berr := records.AcquireTenantBoundary(ctx, s.PG, tenant)
 	if berr != nil {
 		return "", 0, fmt.Errorf("recovery: adoption boundary unavailable (an ordinary window or fence may hold it; resolve later): %w", berr)
 	}
@@ -193,13 +199,19 @@ func (s *Service) adoptPendingFence(ctx context.Context, tenant string) (string,
 		return "", 0, fmt.Errorf("recovery: pending fence state unreadable: %w", err)
 	}
 	if m2 == nil {
-		return "", 0, nil
+		m2, err = records.ChainPendingFence(ctx, s.AC, tenant)
+		if err != nil {
+			return "", 0, fmt.Errorf("recovery: chain pending state unreadable: %w", err)
+		}
+		if m2 == nil {
+			return "", 0, nil
+		}
 	}
 	if m2.Kind != "recovery" {
 		return "", 0, fmt.Errorf("recovery: %w: unresolved %s fence append %s", records.ErrFenceAppendForeign, m2.Kind, m2.OpID)
 	}
 	m = m2
-	res := records.ResolveFencePending(ctx, s.AC, m)
+	res := records.ResolveFencePending(ctx, s.AC, m, probe)
 	switch res.Outcome {
 	case records.FenceResolvedExecuted:
 		if err := records.ClearFencePending(context.WithoutCancel(ctx), s.PG, tenant, m.OpID); err != nil {

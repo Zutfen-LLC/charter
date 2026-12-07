@@ -119,6 +119,59 @@ func PendingFence(ctx context.Context, q interface {
 	return &m, nil
 }
 
+// HasPendingTail is only an admission-work hint; the chain verifier is still
+// required under the boundary before an identified pending request is adopted.
+// A stale absence cannot authorize an append: the authority CAS and slot checks
+// remain the arbiter of every new pending record.
+func HasPendingTail(ctx context.Context, ac FenceAC, tenant string) (bool, error) {
+	chain, err := ac.Chain(ctx, tenant, 0)
+	if err != nil {
+		return false, err
+	}
+	return len(chain) != 0 && chain[len(chain)-1].Kind == authority.KindFencePending, nil
+}
+
+// ChainPendingFence reconstructs an outstanding chain marker from a verified full chain.
+func ChainPendingFence(ctx context.Context, ac FenceAC, tenant string) (*FencePendingMarker, error) {
+	chain, err := ac.Chain(ctx, tenant, 0)
+	if err != nil {
+		return nil, err
+	}
+	head, err := ac.Head(ctx, tenant)
+	if err != nil {
+		return nil, err
+	}
+	if err := ac.VerifyChain(chain, head); err != nil {
+		return nil, err
+	}
+	if uint64(len(chain)) != head.SlotHead {
+		return nil, errors.New("pending chain is incomplete")
+	}
+	for i := range chain {
+		if chain[i].Slot != uint64(i+1) || chain[i].TenantID != tenant {
+			return nil, errors.New("pending chain identity mismatch")
+		}
+	}
+	if head.ControlSlot.Stage != "pending" {
+		return nil, nil
+	}
+	if len(chain) == 0 || chain[len(chain)-1].Kind != authority.KindFencePending {
+		return nil, errors.New("pending chain record missing")
+	}
+	var p authority.FencePendingPayload
+	if err := json.Unmarshal(chain[len(chain)-1].Payload, &p); err != nil {
+		return nil, err
+	}
+	if p.ControlClass != head.ControlSlot.Kind || p.OpID != head.ControlSlot.ID || p.Generation != head.ControlSlot.Generation || p.Request.TenantID != tenant || p.Request.ExpectedSlot != head.SlotHead+1 {
+		return nil, errors.New("pending chain binding mismatch")
+	}
+	body, err := json.Marshal(p.Request)
+	if err != nil {
+		return nil, err
+	}
+	return &FencePendingMarker{TenantID: tenant, Kind: p.ControlClass, OpID: p.OpID, Generation: p.Generation, ExpectedSlot: p.Request.ExpectedSlot, ExpectedAuthorityHead: p.Request.ExpectedAuthorityHead, Request: body}, nil
+}
+
 // ClearFencePending removes the marker for one exact operation identity. It
 // is idempotent: clearing an already-cleared marker succeeds (the desired
 // end state — no marker — already holds), which keeps concurrent
@@ -143,6 +196,44 @@ func markerAppend(m *FencePendingMarker) *authority.AppendRequest {
 	return &req
 }
 
+func pendingRequest(m *FencePendingMarker) (*authority.AppendRequest, error) {
+	p1 := markerAppend(m)
+	if p1 == nil || p1.ExpectedSlot < 2 || p1.Admission == nil {
+		return nil, errors.New("pending marker malformed")
+	}
+	payload, err := json.Marshal(authority.FencePendingPayload{ControlClass: m.Kind, OpID: m.OpID, Generation: m.Generation, Request: *p1})
+	if err != nil {
+		return nil, err
+	}
+	return &authority.AppendRequest{Kind: authority.KindFencePending, TenantID: m.TenantID, Payload: payload, ExpectedSlot: p1.ExpectedSlot - 1, ExpectedAuthorityHead: p1.ExpectedAuthorityHead}, nil
+}
+
+// ensurePending confirms P0 by its exact verified chain identity before P1.
+func ensurePending(ctx context.Context, ac FenceAC, m *FencePendingMarker) error {
+	p0, err := pendingRequest(m)
+	if err != nil {
+		return err
+	}
+	body, err := json.Marshal(p0)
+	if err != nil {
+		return err
+	}
+	pm := *m
+	pm.ExpectedSlot, pm.Request = p0.ExpectedSlot, body
+	r, _, err := ac.Append(ctx, p0)
+	if err == nil && r != nil && r.Slot == p0.ExpectedSlot && exactRecord(&pm, r) {
+		return nil
+	}
+	if err == nil {
+		err = errors.New("pending read-back mismatch")
+	}
+	found, _, _, verifyErr := classifyChain(context.WithoutCancel(ctx), ac, &pm)
+	if verifyErr == nil && found {
+		return nil
+	}
+	return fmt.Errorf("pending record not confirmed: %w: %w", err, ErrFenceAppendUnresolved)
+}
+
 // exactRecord reports whether r is the exact record the marker's append
 // produces: same kind, tenant, position, payload bytes, governing digest and
 // DB binding (the admission binding is request-side validation only; the
@@ -155,7 +246,7 @@ func exactRecord(m *FencePendingMarker, r *authority.Record) bool {
 	if req == nil {
 		return false
 	}
-	return r.Kind == req.Kind && r.TenantID == m.TenantID && r.Position == req.Position &&
+	return r.Slot == req.ExpectedSlot && r.Kind == req.Kind && r.TenantID == m.TenantID && r.Position == req.Position &&
 		bytes.Equal(r.Payload, req.Payload) && r.GoverningDigest == req.GoverningDigest &&
 		r.DBBinding == req.DBBinding
 }
@@ -286,8 +377,32 @@ type FenceResolution struct {
 // nonexecution; the retry loop is bounded liveness, not the invariant.
 // Resolution deliberately does not inherit the caller's cancellation: a
 // cancelled controller must still resolve the append it issued.
-func ResolveFencePending(ctx context.Context, ac FenceAC, m *FencePendingMarker) FenceResolution {
+func ResolveFencePending(ctx context.Context, ac FenceAC, m *FencePendingMarker, probe func() error) FenceResolution {
 	resolveCtx := context.WithoutCancel(ctx)
+	executed, exact, slot, classifyErr := classifyChain(resolveCtx, ac, m)
+	if classifyErr == nil && executed {
+		return FenceResolution{Outcome: FenceResolvedExecuted, Record: exact}
+	}
+	if classifyErr == nil && slot >= m.ExpectedSlot {
+		return FenceResolution{Outcome: FenceResolvedNotExecuted, Err: fmt.Errorf("pending slot displaced")}
+	}
+	p0, p0Err := pendingRequest(m)
+	if p0Err != nil {
+		return FenceResolution{Outcome: FenceResolvedUnresolved, Err: p0Err}
+	}
+	p0Body, p0Err := json.Marshal(p0)
+	if p0Err != nil {
+		return FenceResolution{Outcome: FenceResolvedUnresolved, Err: p0Err}
+	}
+	pm := *m
+	pm.ExpectedSlot, pm.Request = p0.ExpectedSlot, p0Body
+	p0Executed, _, p0Head, p0VerifyErr := classifyChain(resolveCtx, ac, &pm)
+	if p0VerifyErr == nil && !p0Executed && p0Head >= p0.ExpectedSlot {
+		return FenceResolution{Outcome: FenceResolvedNotExecuted, Err: fmt.Errorf("pending record slot displaced")}
+	}
+	if err := ensurePending(resolveCtx, ac, m); err != nil {
+		return FenceResolution{Outcome: FenceResolvedUnresolved, Err: err}
+	}
 	for attempt := 0; attempt < FenceResolveAttempts; attempt++ {
 		if attempt > 0 {
 			select {
@@ -298,6 +413,9 @@ func ResolveFencePending(ctx context.Context, ac FenceAC, m *FencePendingMarker)
 		req := markerAppend(m)
 		if req == nil {
 			return FenceResolution{Outcome: FenceResolvedUnresolved, Err: fmt.Errorf("fence pending marker request malformed: %w", ErrFenceAppendUnresolved)}
+		}
+		if probe == nil || probe() != nil {
+			return FenceResolution{Outcome: FenceResolvedUnresolved, Err: ErrFenceAppendUnresolved}
 		}
 		rec, _, err := ac.Append(resolveCtx, req)
 		if err == nil {
@@ -363,6 +481,12 @@ func RunFenceAppend(ctx context.Context, ac FenceAC, db *pgxpool.Pool, kind, opI
 	if req == nil {
 		return nil, errors.New("fence append requires the exact request")
 	}
+	// The caller supplied the P0 slot; P1 occupies the following slot.
+	copyReq := *req
+	copyReq.ExpectedSlot++
+	copyReq.Admission = &authority.AdmissionBinding{Kind: kind, ID: opID, Generation: generation}
+	copyReq.Peer = authority.PeerAuth{}
+	req = &copyReq
 	// Record the exact request content with the peer proofs excluded (each
 	// attempt re-signs; the server-side identity is the content). The field
 	// tags mirror AppendRequest's so the reconstruction is exact, and the
@@ -401,6 +525,12 @@ func RunFenceAppend(ctx context.Context, ac FenceAC, db *pgxpool.Pool, kind, opI
 		defer cancel()
 		return ClearFencePending(clearCtx, db, req.TenantID, opID)
 	}
+	if err := ensurePending(ctx, ac, m); err != nil {
+		return nil, err
+	}
+	if probe == nil {
+		return nil, fmt.Errorf("tenant boundary probe missing: %w", ErrFenceAppendUnresolved)
+	}
 	if probe != nil {
 		if perr := probe(); perr != nil {
 			return nil, fmt.Errorf("tenant boundary lost before the fence append was issued (marker retained): %w", ErrFenceAppendUnresolved)
@@ -437,7 +567,7 @@ func RunFenceAppend(ctx context.Context, ac FenceAC, db *pgxpool.Pool, kind, opI
 			// Ambiguous, with no execution and no conflict yet: drive the
 			// bounded resolution loop (which classifies against the chain
 			// on every attempt) while the boundary is still held.
-			res := ResolveFencePending(ctx, ac, m)
+			res := ResolveFencePending(ctx, ac, m, probe)
 			switch res.Outcome {
 			case FenceResolvedExecuted:
 				aerr = nil

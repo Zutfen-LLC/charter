@@ -4,6 +4,7 @@ package authority
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
@@ -76,6 +77,36 @@ type AppendRequest struct {
 	ExpectedSlot          uint64            `json:"expected_slot"`
 	ExpectedAuthorityHead uint64            `json:"expected_authority_head"`
 	Admission             *AdmissionBinding `json:"admission,omitempty"`
+}
+
+// FencePendingPayload binds the complete next admission request to the chain.
+type FencePendingPayload struct {
+	ControlClass string        `json:"control_class"`
+	OpID         string        `json:"op_id"`
+	Generation   uint64        `json:"generation"`
+	Request      AppendRequest `json:"request"`
+}
+
+type FencePendingClearPayload struct {
+	ControlClass string `json:"control_class"`
+	OpID         string `json:"op_id"`
+	Generation   uint64 `json:"generation"`
+	Reason       string `json:"reason"`
+}
+
+func ordinaryKind(k Kind) bool {
+	switch k {
+	case KindIntent, KindCancel, KindApprove, KindRevoke, KindEpochAdvance:
+		return true
+	}
+	return false
+}
+
+func samePendingRequest(a, b *AppendRequest) bool {
+	return a.Kind == b.Kind && a.TenantID == b.TenantID && bytes.Equal(a.Payload, b.Payload) &&
+		a.Position == b.Position && a.GoverningDigest == b.GoverningDigest && a.DBBinding == b.DBBinding &&
+		a.ExpectedSlot == b.ExpectedSlot && a.ExpectedAuthorityHead == b.ExpectedAuthorityHead &&
+		a.Admission != nil && b.Admission != nil && *a.Admission == *b.Admission
 }
 
 // bindRequest digests the append request's authenticated content: every
@@ -172,6 +203,7 @@ type tenantState struct {
 	pendingGrant    Digest
 	priorLineage    Digest
 	slot            ControlSlot
+	pending         *FencePendingPayload
 	openPrepare     *Record
 	completionRoot  Digest
 	completionCount uint64
@@ -392,7 +424,16 @@ func (st *tenantState) classifyLineage(d Digest) string {
 // state effects. It is the shared legality core for the request path and
 // boot-time re-validation. Chain shape (slot, prev, signature) is checked
 // here; request-level peer auth and CAS fields are checked by Append.
-func (s *Server) ingest(st *tenantState, r *Record) error {
+func (s *Server) ingest(st *tenantState, r *Record) (resultErr error) {
+	if st.slot.Stage == "pending" && ordinaryKind(r.Kind) {
+		oldSlot, oldPending := st.slot, st.pending
+		st.slot, st.pending = ControlSlot{}, nil
+		defer func() {
+			if resultErr != nil {
+				st.slot, st.pending = oldSlot, oldPending
+			}
+		}()
+	}
 	nextSlot := uint64(len(st.records)) + 1
 	if r.Slot != nextSlot {
 		return illegalf("slot %d is not next slot %d", r.Slot, nextSlot)
@@ -416,7 +457,39 @@ func (s *Server) ingest(st *tenantState, r *Record) error {
 		return illegalf("position presence does not match record class")
 	}
 
+	if st.slot.Stage == "pending" && !ordinaryKind(r.Kind) && r.Kind != KindLineageFence && r.Kind != KindRecoveryAdmission && r.Kind != KindFencePendingClear {
+		return casf("pending control slot does not accept this record class")
+	}
+	if (r.Kind == KindLineageFence || r.Kind == KindRecoveryAdmission) && st.slot.Stage == "pending" {
+		if st.pending == nil {
+			return illegalf("pending content missing")
+		}
+		actual := AppendRequest{Kind: r.Kind, TenantID: r.TenantID, Payload: r.Payload, Position: r.Position, GoverningDigest: r.GoverningDigest, DBBinding: r.DBBinding, ExpectedSlot: r.Slot, ExpectedAuthorityHead: st.authorityHead, Admission: st.pending.Request.Admission}
+		if !samePendingRequest(&actual, &st.pending.Request) {
+			return illegalf("admission differs from pending content")
+		}
+	}
 	switch r.Kind {
+	case KindFencePending:
+		var p FencePendingPayload
+		if json.Unmarshal(r.Payload, &p) != nil || p.OpID == "" || p.Generation == 0 || (p.ControlClass != "recovery" && p.ControlClass != "handoff") {
+			return illegalf("pending payload malformed")
+		}
+		a := p.Request.Admission
+		if p.Request.TenantID != r.TenantID || p.Request.ExpectedSlot != r.Slot+1 || p.Request.ExpectedAuthorityHead != st.authorityHead || a == nil || a.Kind != p.ControlClass || a.ID != p.OpID || a.Generation != p.Generation || (p.ControlClass == "recovery" && p.Request.Kind != KindRecoveryAdmission) || (p.ControlClass == "handoff" && p.Request.Kind != KindLineageFence) {
+			return illegalf("pending request binding malformed")
+		}
+		if st.slot.Kind != "" {
+			return casf("control slot not empty")
+		}
+		st.slot = ControlSlot{Kind: p.ControlClass, ID: p.OpID, Generation: p.Generation, Stage: "pending"}
+		st.pending = &p
+	case KindFencePendingClear:
+		var p FencePendingClearPayload
+		if json.Unmarshal(r.Payload, &p) != nil || p.Reason == "" || st.slot.Stage != "pending" || st.slot.Kind != p.ControlClass || st.slot.ID != p.OpID || st.slot.Generation != p.Generation {
+			return casf("pending clear binding mismatch")
+		}
+		st.slot, st.pending = ControlSlot{}, nil
 	case KindIntent:
 		if st.slot.Kind != "" {
 			return casf("intent while control slot owned by %s", st.slot.Kind)
@@ -482,7 +555,7 @@ func (s *Server) ingest(st *tenantState, r *Record) error {
 		if err := json.Unmarshal(r.Payload, &p); err != nil || p.HandoffID == "" || p.Generation == 0 {
 			return illegalf("lineage_fence payload malformed")
 		}
-		if st.slot.Kind != "" {
+		if st.slot.Kind != "" && !(st.slot.Kind == "handoff" && st.slot.Stage == "pending" && st.slot.ID == p.HandoffID && st.slot.Generation == p.Generation) {
 			return casf("control slot not empty")
 		}
 		if p.PriorLineage != st.activeLineage {
@@ -491,6 +564,7 @@ func (s *Server) ingest(st *tenantState, r *Record) error {
 		st.priorLineage = st.activeLineage
 		st.activeLineage = ZeroDigest
 		st.slot = ControlSlot{Kind: "handoff", ID: p.HandoffID, Generation: p.Generation, Stage: "fenced"}
+		st.pending = nil
 	case KindLineageGrant:
 		var p LineageGrantPayload
 		if err := json.Unmarshal(r.Payload, &p); err != nil || p.HandoffID == "" || p.NewLineage == ZeroDigest {
@@ -539,7 +613,7 @@ func (s *Server) ingest(st *tenantState, r *Record) error {
 		if err := json.Unmarshal(r.Payload, &p); err != nil || p.RecoveryID == "" || p.Generation == 0 {
 			return illegalf("recovery_admission payload malformed")
 		}
-		if st.slot.Kind != "" {
+		if st.slot.Kind != "" && !(st.slot.Kind == "recovery" && st.slot.Stage == "pending" && st.slot.ID == p.RecoveryID && st.slot.Generation == p.Generation) {
 			return casf("control slot not empty")
 		}
 		if p.PriorLineage != st.activeLineage {
@@ -548,6 +622,7 @@ func (s *Server) ingest(st *tenantState, r *Record) error {
 		st.priorLineage = st.activeLineage
 		st.activeLineage = ZeroDigest
 		st.slot = ControlSlot{Kind: "recovery", ID: p.RecoveryID, Generation: p.Generation, Stage: "admitted"}
+		st.pending = nil
 	case KindRecoveryFence:
 		var p RecoveryFencePayload
 		if err := json.Unmarshal(r.Payload, &p); err != nil || p.RecoveryID == "" || p.FenceID == "" {
@@ -712,27 +787,47 @@ func (s *Server) Append(req *AppendRequest) (*Record, HeadInfo, error) {
 	// Serving-class records require the active granted lineage (C7 on the
 	// AC side); guarded operator records are bound to the control slot.
 	if servingLineage != ZeroDigest {
+		if !ordinaryKind(req.Kind) {
+			return nil, st.headInfo(s), forbiddenf("control record requires operator peer")
+		}
 		if st.activeLineage != servingLineage {
 			return nil, st.headInfo(s), forbiddenf("lineage not the active binding")
 		}
-		if st.slot.Kind != "" {
+		if st.slot.Kind != "" && !(st.slot.Stage == "pending" && ordinaryKind(req.Kind)) {
 			return nil, st.headInfo(s), casf("control slot owned by %s %s", st.slot.Kind, st.slot.ID)
 		}
 	}
 
 	nextSlot := uint64(len(st.records)) + 1
+	if req.Kind == KindFencePending && st.slot.Stage == "pending" && len(st.records) > 0 {
+		last := st.records[len(st.records)-1]
+		if last.Kind == KindFencePending && last.Slot == req.ExpectedSlot && req.ExpectedAuthorityHead == st.authorityHead && bytes.Equal(last.Payload, req.Payload) {
+			return last, st.headInfo(s), nil
+		}
+	}
 	if req.ExpectedSlot != nextSlot {
 		return nil, st.headInfo(s), casf("expected slot %d, next is %d", req.ExpectedSlot, nextSlot)
 	}
 	if req.ExpectedAuthorityHead != st.authorityHead {
 		return nil, st.headInfo(s), casf("expected head %d, is %d", req.ExpectedAuthorityHead, st.authorityHead)
 	}
-	if st.slot.Kind != "" {
+	if req.Kind == KindLineageFence || req.Kind == KindRecoveryAdmission {
+		if req.Admission == nil {
+			return nil, st.headInfo(s), &APIError{Code: "binding_required", Detail: "admission binding required"}
+		}
+		if st.slot.Stage != "pending" || st.pending == nil || !samePendingRequest(req, &st.pending.Request) {
+			return nil, st.headInfo(s), casf("admission does not match pending content")
+		}
+	}
+	if st.slot.Stage == "pending" && !ordinaryKind(req.Kind) && req.Kind != KindLineageFence && req.Kind != KindRecoveryAdmission && req.Kind != KindFencePendingClear {
+		return nil, st.headInfo(s), casf("pending control slot does not accept this record class")
+	}
+	if st.slot.Kind != "" && !(st.slot.Stage == "pending" && ordinaryKind(req.Kind)) {
 		if req.Admission == nil || req.Admission.Kind != st.slot.Kind || req.Admission.ID != st.slot.ID ||
 			req.Admission.Generation != st.slot.Generation {
 			return nil, st.headInfo(s), casf("control slot owned by %s %s gen %d stage %s", st.slot.Kind, st.slot.ID, st.slot.Generation, st.slot.Stage)
 		}
-	} else if req.Admission != nil && req.Kind != KindLineageFence && req.Kind != KindRecoveryAdmission {
+	} else if st.slot.Kind == "" && req.Admission != nil {
 		return nil, HeadInfo{}, casf("admission binding without an owned control slot")
 	}
 

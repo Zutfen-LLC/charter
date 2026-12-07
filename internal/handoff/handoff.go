@@ -53,7 +53,7 @@ func NewService(ac *authority.Client, pg *pgxpool.Pool) (*Service, error) {
 		ExpectedSlot: 1, ExpectedAuthorityHead: 0, Payload: json.RawMessage(`{}`),
 	})
 	var api *authority.APIError
-	if !errors.As(err, &api) || api.Code != "illegal" {
+	if !errors.As(err, &api) || api.Code != "binding_required" {
 		return nil, errors.New("handoff: AC client is not an authenticated guarded operator")
 	}
 	return &Service{AC: ac, PG: pg}, nil
@@ -135,9 +135,15 @@ func (s *Service) adoptPendingFence(ctx context.Context, tenant string) error {
 		return fmt.Errorf("handoff: pending fence state unreadable: %w", err)
 	}
 	if m == nil {
-		return nil
+		pending, err := records.HasPendingTail(ctx, s.AC, tenant)
+		if err != nil {
+			return fmt.Errorf("handoff: chain pending hint unreadable: %w", err)
+		}
+		if !pending {
+			return nil
+		}
 	}
-	if m.Kind != "handoff" {
+	if m != nil && m.Kind != "handoff" {
 		return fmt.Errorf("handoff: %w: unresolved %s fence append %s", records.ErrFenceAppendForeign, m.Kind, m.OpID)
 	}
 	// Resolve under a FRESH tenant boundary (see recovery's adoption): the
@@ -145,7 +151,7 @@ func (s *Service) adoptPendingFence(ctx context.Context, tenant string) error {
 	// marker committed, and an ordinary window may be mid-flight past a
 	// marker-free recheck — the boundary linearizes this adoption's append
 	// behind that window's commit or refusal instead of landing inside it.
-	release, _, berr := records.AcquireTenantBoundary(ctx, s.PG, tenant)
+	release, probe, berr := records.AcquireTenantBoundary(ctx, s.PG, tenant)
 	if berr != nil {
 		return fmt.Errorf("handoff: adoption boundary unavailable (an ordinary window or fence may hold it; resolve later): %w", berr)
 	}
@@ -156,13 +162,19 @@ func (s *Service) adoptPendingFence(ctx context.Context, tenant string) error {
 		return fmt.Errorf("handoff: pending fence state unreadable: %w", err)
 	}
 	if m2 == nil {
-		return nil
+		m2, err = records.ChainPendingFence(ctx, s.AC, tenant)
+		if err != nil {
+			return fmt.Errorf("handoff: chain pending state unreadable: %w", err)
+		}
+		if m2 == nil {
+			return nil
+		}
 	}
 	if m2.Kind != "handoff" {
 		return fmt.Errorf("handoff: %w: unresolved %s fence append %s", records.ErrFenceAppendForeign, m2.Kind, m2.OpID)
 	}
 	m = m2
-	res := records.ResolveFencePending(ctx, s.AC, m)
+	res := records.ResolveFencePending(ctx, s.AC, m, probe)
 	switch res.Outcome {
 	case records.FenceResolvedExecuted:
 		if err := records.ClearFencePending(context.WithoutCancel(ctx), s.PG, tenant, m.OpID); err != nil {

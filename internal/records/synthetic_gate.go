@@ -208,7 +208,7 @@ func (g *AuthorityGate) evaluate(ctx context.Context, tx pgx.Tx, tenant string) 
 		snap.position, snap.acked, snap.ackedDigest, snap.completionRoot = m.position, m.acked, m.ackedDigest, m.completionRoot
 
 		// C8 first: an active recovery admission/fence closes every lineage.
-		if head.ControlSlot.Kind == "recovery" || head.RecoveryActive {
+		if head.ControlSlot.Kind != "" || head.RecoveryActive {
 			snap.state = GateRecoveryPending
 			return ErrGateClosed
 		}

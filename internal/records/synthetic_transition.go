@@ -561,7 +561,7 @@ func (s *SyntheticInspection) resolveIntent(ctx context.Context, tenant string, 
 	// refusal (fence, supersession, unauthenticated or transient) aborts
 	// the re-drive fail-closed; the pending row left by a legitimate
 	// earlier commit is dispositioned by the guarded recovery resolution.
-	if _, err := s.gate.client.Head(ctx, tenant); err != nil {
+	if head, err := s.gate.client.Head(ctx, tenant); err != nil || head.ControlSlot.Kind != "" {
 		return
 	}
 	position := m.position + 1
