@@ -247,6 +247,10 @@ func (s *SyntheticInspection) Revoke(ctx context.Context, actor store.Principal,
 	if s.gate != nil {
 		return s.transition(ctx, actor, authorityPlan{
 			kind: "revoke", grantTable: "synthetic_inspection_requests", actorID: actor.UserID,
+			bindGrantID: func(ctx context.Context, tx pgx.Tx, p store.Principal) (string, error) {
+				r, _, err := authorizeInspectionRevoke(ctx, tx, p, grant)
+				return r.id, err
+			},
 			op: func(ctx context.Context, tx pgx.Tx, p store.Principal) error {
 				return s.revokeOp(ctx, tx, p, grant)
 			},
@@ -276,25 +280,35 @@ func (s *SyntheticInspection) Revoke(ctx context.Context, actor store.Principal,
 // revokeOp is the shared revoke body (governance checks, mutation and
 // audit) used by both paths; the gated transition resolves its intent with
 // the recorded applied values.
-func (s *SyntheticInspection) revokeOp(ctx context.Context, tx pgx.Tx, p store.Principal, grant string) error {
+// authorizeInspectionRevoke is shared by the pre-intent binding and the
+// mutation, so a refused or foreign target never reaches the authority log.
+func authorizeInspectionRevoke(ctx context.Context, tx pgx.Tx, p store.Principal, grant string) (syntheticRequest, int64, error) {
 	r, err := readSyntheticRequest(ctx, tx, p.TenantID, grant, true)
 	if err != nil {
-		return err
+		return r, 0, err
 	}
 	cfg, err := readSyntheticPolicy(ctx, tx, p.TenantID, r.Matter)
 	if err != nil && !errors.Is(err, ErrNotFound) {
-		return err
+		return r, 0, err
 	}
 	policyMatches := err == nil && cfg.Project == r.Project
 	if !policyMatches || (p.UserID != cfg.Editor && !slices.Contains(cfg.Approvers, p.UserID)) {
 		if r.reviewer != p.UserID && r.sponsor != p.UserID && !(policyMatches && cfg.names(p.UserID)) {
-			return ErrNotFound
+			return r, 0, ErrNotFound
 		}
 		scope := syntheticRefusalScope{matter: r.Matter}
 		if policyMatches {
 			scope.revision = &cfg.Revision
 		}
-		return scope.refuse(ctx, tx, p, "revoke", syntheticAuthorityInvalid, ErrNotFound)
+		return r, 0, scope.refuse(ctx, tx, p, "revoke", syntheticAuthorityInvalid, ErrNotFound)
+	}
+	return r, cfg.Revision, nil
+}
+
+func (s *SyntheticInspection) revokeOp(ctx context.Context, tx pgx.Tx, p store.Principal, grant string) error {
+	r, revision, err := authorizeInspectionRevoke(ctx, tx, p, grant)
+	if err != nil {
+		return err
 	}
 	if r.revoked != nil {
 		return nil
@@ -303,7 +317,7 @@ func (s *SyntheticInspection) revokeOp(ctx context.Context, tx pgx.Tx, p store.P
 		WHERE tenant_id=$1 AND id=$2 AND revoked_at IS NULL`, p.TenantID, r.id); err != nil {
 		return err
 	}
-	return syntheticAudit(ctx, tx, p, r.Matter, "revoke", "allow", &r.id, &grant, nil, &cfg.Revision, r.digest)
+	return syntheticAudit(ctx, tx, p, r.Matter, "revoke", "allow", &r.id, &grant, nil, &revision, r.digest)
 }
 
 // Inspect returns only the already-buffered exact selection after the release

@@ -183,7 +183,20 @@ func (s *SyntheticInspection) transition(ctx context.Context, actor store.Princi
 	// the exact before-state of the target row.
 	if plan.bindGrantID != nil {
 		plan.grantID, err = plan.bindGrantID(ctx, tx, p)
-		if err != nil || plan.grantID == "" {
+		if err != nil {
+			var audited syntheticAuditedRefusal
+			if errors.As(err, &audited) || errors.Is(err, ErrNotFound) {
+				if tx.Commit(ctx) != nil {
+					return ErrSyntheticUnavailable
+				}
+				if errors.As(err, &audited) {
+					return audited.response
+				}
+				return err
+			}
+			return ErrSyntheticUnavailable
+		}
+		if plan.grantID == "" {
 			return ErrSyntheticUnavailable
 		}
 	}
