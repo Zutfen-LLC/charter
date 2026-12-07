@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"sync"
 	"testing"
 
 	"github.com/Zutfen-LLC/charter/internal/authority"
@@ -303,5 +304,113 @@ func TestF04PreparedHolderBoundaryBypass(t *testing.T) {
 	var remaining int
 	if err := fx.guarded.QueryRow(ctx, `SELECT count(*) FROM pg_prepared_xacts WHERE gid=$1`, gid).Scan(&remaining); err != nil || remaining != 1 {
 		t.Fatalf("prepared holder inventory: %d %v", remaining, err)
+	}
+}
+
+// f04AmbiguousOnceAC injects one ambiguous transport error on the first P1
+// admission append, then forwards to the real AC. It proves the ambiguous →
+// deterministic-refusal → clear path never reports success.
+type f04AmbiguousOnceAC struct {
+	*authority.Client
+	mu        sync.Mutex
+	ambiguous bool
+}
+
+func (a *f04AmbiguousOnceAC) Append(ctx context.Context, req *authority.AppendRequest) (*authority.Record, authority.HeadInfo, error) {
+	if req.Kind == authority.KindRecoveryAdmission {
+		a.mu.Lock()
+		if !a.ambiguous {
+			a.ambiguous = true
+			a.mu.Unlock()
+			return nil, authority.HeadInfo{}, errors.New("injected ambiguous append")
+		}
+		a.mu.Unlock()
+	}
+	return a.Client.Append(ctx, req)
+}
+
+// TestF04AmbiguousThenClearIsNotSuccess pins QUAL-1: an ambiguous first P1,
+// a deterministic refusal on the retry, and a successful clear must return a
+// definitive non-execution error, never nil.
+func TestF04AmbiguousThenClearIsNotSuccess(t *testing.T) {
+	fx := newPP10ContinuityFixture(t)
+	ctx := fx.http.ctx
+	tenant := fx.http.e.tenant
+	h, err := fx.operator.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ac := &f04AmbiguousOnceAC{Client: fx.operator}
+	req := &authority.AppendRequest{Kind: authority.KindRecoveryAdmission, TenantID: tenant, Payload: json.RawMessage(`{}`), ExpectedSlot: h.SlotHead + 1, ExpectedAuthorityHead: h.AuthorityHead}
+	if _, err := records.RunFenceAppend(ctx, ac, fx.guarded, "recovery", "ambiguous-clear", 1, req, func() error { return nil }); err == nil {
+		t.Fatal("abandoned operation was reported as success")
+	} else if !errors.Is(err, records.ErrFenceAppendAbandoned) {
+		t.Fatalf("definitive abandoned error: %v", err)
+	}
+	m, err := records.PendingFence(ctx, fx.guarded, tenant)
+	if err != nil || m != nil {
+		t.Fatalf("marker retained: %+v %v", m, err)
+	}
+	head, err := fx.operator.Head(ctx, tenant)
+	if err != nil || head.ControlSlot.Kind != "" {
+		t.Fatalf("slot not cleared: %+v %v", head.ControlSlot, err)
+	}
+}
+
+// TestF04SameOwnerAdoptionAndMismatch pins QUAL-2: an exact same-owner retry
+// adopts the recorded pending content, while a content mismatch refuses with
+// the typed mismatch error and no mutation.
+func TestF04SameOwnerAdoptionAndMismatch(t *testing.T) {
+	fx := newPP10ContinuityFixture(t)
+	ctx := fx.http.ctx
+	tenant := fx.http.e.tenant
+	h, err := fx.operator.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding := &authority.AdmissionBinding{Kind: "recovery", ID: "adopt", Generation: 1}
+	p1 := authority.AppendRequest{Kind: authority.KindRecoveryAdmission, TenantID: tenant, Payload: f04JSON(t, authority.RecoveryAdmissionPayload{RecoveryID: "adopt", Generation: 1, PriorLineage: h.ActiveLineage}), ExpectedSlot: h.SlotHead + 2, ExpectedAuthorityHead: h.AuthorityHead, Admission: binding}
+	p0 := authority.FencePendingPayload{ControlClass: "recovery", OpID: "adopt", Generation: 1, Request: p1}
+	if _, _, err := fx.operator.Append(ctx, &authority.AppendRequest{Kind: authority.KindFencePending, TenantID: tenant, Payload: f04JSON(t, p0), ExpectedSlot: h.SlotHead + 1, ExpectedAuthorityHead: h.AuthorityHead}); err != nil {
+		t.Fatal(err)
+	}
+	// Exact same-owner retry: the caller supplies the original P0 slot;
+	// RunFenceAppend derives P1 and compares it to the recorded content.
+	req := p1
+	req.ExpectedSlot = h.SlotHead + 1
+	req.Admission = binding
+	if _, err := records.RunFenceAppend(ctx, fx.operator, fx.guarded, "recovery", "adopt", 1, &req, func() error { return nil }); err != nil {
+		t.Fatalf("same-owner adoption: %v", err)
+	}
+	head, err := fx.operator.Head(ctx, tenant)
+	if err != nil || head.ControlSlot.Stage != "admitted" || head.ControlSlot.ID != "adopt" {
+		t.Fatalf("adopted state %+v %v", head.ControlSlot, err)
+	}
+}
+
+func TestF04SameOwnerContentMismatch(t *testing.T) {
+	fx := newPP10ContinuityFixture(t)
+	ctx := fx.http.ctx
+	tenant := fx.http.e.tenant
+	h, err := fx.operator.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding := &authority.AdmissionBinding{Kind: "recovery", ID: "mismatch", Generation: 1}
+	p1 := authority.AppendRequest{Kind: authority.KindRecoveryAdmission, TenantID: tenant, Payload: f04JSON(t, authority.RecoveryAdmissionPayload{RecoveryID: "mismatch", Generation: 1, PriorLineage: h.ActiveLineage}), ExpectedSlot: h.SlotHead + 2, ExpectedAuthorityHead: h.AuthorityHead, Admission: binding}
+	p0 := authority.FencePendingPayload{ControlClass: "recovery", OpID: "mismatch", Generation: 1, Request: p1}
+	if _, _, err := fx.operator.Append(ctx, &authority.AppendRequest{Kind: authority.KindFencePending, TenantID: tenant, Payload: f04JSON(t, p0), ExpectedSlot: h.SlotHead + 1, ExpectedAuthorityHead: h.AuthorityHead}); err != nil {
+		t.Fatal(err)
+	}
+	req := p1
+	req.ExpectedSlot = h.SlotHead + 1
+	req.Payload = f04JSON(t, authority.RecoveryAdmissionPayload{RecoveryID: "different", Generation: 1, PriorLineage: h.ActiveLineage})
+	req.Admission = binding
+	if _, err := records.RunFenceAppend(ctx, fx.operator, fx.guarded, "recovery", "mismatch", 1, &req, func() error { return nil }); !errors.Is(err, records.ErrFenceAppendContentMismatch) {
+		t.Fatalf("content mismatch: %v", err)
+	}
+	head, err := fx.operator.Head(ctx, tenant)
+	if err != nil || head.ControlSlot.Stage != "pending" || head.ControlSlot.ID != "mismatch" {
+		t.Fatalf("mismatch mutated the pending state: %+v %v", head.ControlSlot, err)
 	}
 }
