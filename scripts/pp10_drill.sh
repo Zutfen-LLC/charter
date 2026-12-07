@@ -50,6 +50,8 @@ if [ -n "$(git -C "$REPO" status --porcelain=v1)" ]; then
   exit 2
 fi
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$-$(openssl rand -hex 8)"
+VOL_A="pp10-$RUN_ID-pga"
+VOL_B="pp10-$RUN_ID-pgb"
 W="$BASE_W/attempt-$RUN_ID"
 ACSTORE="$BASE_W/acstore-$RUN_ID"
 PRIVATE="$BASE_W/private-$RUN_ID"
@@ -64,6 +66,8 @@ OWN_PGA=0
 OWN_PGB=0
 OWN_AC=0
 OWN_GO=0
+VOL_A_CLAIM=0
+VOL_B_CLAIM=0
 
 # Stream the helper from the immutable Git object, not the mutable checkout.
 git -C "$REPO" show "$HEAD:scripts/pp10_snapshot.py" | \
@@ -108,7 +112,13 @@ PY
 test -z "$(docker ps -q --filter "name=^/$AC$")"
 
 preserve_attempt() {
-  mkdir -p "$E" || return 1
+  python3 - "$SOURCE/scripts/pp10_snapshot.py" "$E" <<'PY' || return 1
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location('snapshot', sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+module.owned_base(sys.argv[2])
+PY
   ATTEMPT_E="$E/pp10-drill-$RUN_ID"
   if ! mkdir -m 700 "$ATTEMPT_E" 2>/dev/null; then return 1; fi
   for file in "$W"/out/*; do
@@ -124,7 +134,7 @@ preserve_attempt() {
   return 0
 }
 cleanup() {
-  local rc=$? cleanup_failed=0 resource
+  local rc=$? cleanup_failed=0 resource label inventory
   trap - EXIT
   for resource in "$GO" "$AC" "$PGA" "$PGB"; do
     if [ "$(docker inspect -f '{{ index .Config.Labels "pp10-run" }}' "$resource" 2>/dev/null || true)" = "$RUN_ID" ]; then
@@ -134,21 +144,46 @@ cleanup() {
       fi
     fi
   done
-  # A failed/aborted test may still be a child during cleanup. Its primary
-  # status is collected before the success path, so this wait only reaps it.
   if [ -n "${TESTPID:-}" ]; then wait "$TESTPID" 2>/dev/null || true; fi
-  if [ -z "${ATTEMPT_E:-}" ] || [ ! -f "$ATTEMPT_E/producer.sha" ]; then
-    if ! preserve_attempt; then
-      printf '[drill] failed to preserve attempt %s\n' "$RUN_ID" >&2
-      cleanup_failed=1
+  for resource in "$VOL_A" "$VOL_B"; do
+    if [ "$resource" = "$VOL_A" ]; then claim=$VOL_A_CLAIM; else claim=$VOL_B_CLAIM; fi
+    [ "$claim" = 1 ] || continue
+    label=$(docker volume inspect -f '{{ index .Labels "pp10-run" }}' "$resource" 2>/dev/null || true)
+    if [ "$label" = "$RUN_ID" ]; then
+      if ! docker volume rm "$resource" >/dev/null; then
+        printf '[drill] failed to remove owned volume %s\n' "$resource" >&2
+        cleanup_failed=1
+      fi
     fi
-  fi
+  done
   if [ "$(docker network inspect -f '{{ index .Labels "pp10-run" }}' "$NET" 2>/dev/null || true)" = "$RUN_ID" ]; then
     if ! docker network rm "$NET" >/dev/null; then
       printf '[drill] failed to remove owned network %s\n' "$NET" >&2
       cleanup_failed=1
     fi
   fi
+  # Failed inventories are unknown, not proof of absence.
+  {
+    printf 'run=%s\nprimary_exit=%s\n' "$RUN_ID" "$rc"
+    for resource in "$GO" "$AC" "$PGA" "$PGB"; do
+      if ! inventory=$(docker container ls -a --format '{{.Names}}'); then cleanup_failed=1; printf 'container %s inventory-error\n' "$resource"; continue; fi
+      if printf '%s\n' "$inventory" | grep -Fxq -- "$resource"; then cleanup_failed=1; printf 'container %s PRESENT\n' "$resource"; else printf 'container %s absent\n' "$resource"; fi
+    done
+    if ! inventory=$(docker network ls --format '{{.Name}}'); then cleanup_failed=1; printf 'network %s inventory-error\n' "$NET";
+    elif printf '%s\n' "$inventory" | grep -Fxq -- "$NET"; then cleanup_failed=1; printf 'network %s PRESENT\n' "$NET"; else printf 'network %s absent\n' "$NET"; fi
+    if ! inventory=$(docker volume ls --format '{{.Name}}'); then cleanup_failed=1; printf 'volumes inventory-error\n';
+    else
+      for resource in "$VOL_A" "$VOL_B"; do
+        if printf '%s\n' "$inventory" | grep -Fxq -- "$resource"; then cleanup_failed=1; printf 'volume %s PRESENT\n' "$resource"; else printf 'volume %s absent\n' "$resource"; fi
+      done
+    fi
+    printf 'cleanup_exit=%s\n' "$cleanup_failed"
+  } > "$W/out/cleanup-readback.txt" || cleanup_failed=1
+  if ! preserve_attempt; then
+    printf '[drill] failed to preserve attempt %s\n' "$RUN_ID" >&2
+    cleanup_failed=1
+  fi
+  printf '[drill] primary_exit=%s cleanup_exit=%s\n' "$rc" "$cleanup_failed" >&2
   if [ "$rc" -ne 0 ]; then exit "$rc"; fi
   exit "$cleanup_failed"
 }
@@ -174,6 +209,18 @@ fi
 docker network create "${network_args[@]}" "$NET" >/dev/null
 OWN_NET=1
 
+for resource in "$VOL_A" "$VOL_B"; do
+  if docker volume inspect "$resource" >/dev/null 2>&1; then
+    printf '[drill] refusing pre-existing volume %s\n' "$resource" >&2; exit 2
+  fi
+  if [ "$resource" = "$VOL_A" ]; then VOL_A_CLAIM=1; else VOL_B_CLAIM=1; fi
+  created=$(docker volume create --label "pp10-run=$RUN_ID" "$resource")
+  [ "$created" = "$resource" ] || { printf '[drill] volume identity mismatch\n' >&2; exit 1; }
+  [ "$(docker volume inspect -f '{{.Name}} {{ index .Labels "pp10-run" }}' "$resource")" = "$resource $RUN_ID" ] || {
+    printf '[drill] volume ownership verification failed %s\n' "$resource" >&2; exit 1; }
+  printf 'volume %s pp10-run=%s\n' "$resource" "$RUN_ID" >> "$W/out/volume-ownership.txt"
+done
+
 # Create an attempt-local CA plus role-separated server/client certificates.
 # Private keys remain in the owner-only attempt directory and are never logged.
 openssl req -x509 -newkey rsa:3072 -nodes -days 1 -subj /CN=charter74-drill-ca \
@@ -194,10 +241,12 @@ cp "$PRIVATE/tls/ca.pem" "$PRIVATE/tls/client.pem" "$PRIVATE/tls/client-key.pem"
 chmod 600 "$W/client-tls/"*
 
 docker run -d --name "$PGA" --label "pp10-run=$RUN_ID" --network "$NET" --network-alias pgA \
+  -v "$VOL_A:/var/lib/postgresql/data" \
   --env-file "$PRIVATE/postgres.env" \
   postgres:16 -c max_prepared_transactions=10 >/dev/null
 OWN_PGA=1
 docker run -d --name "$PGB" --label "pp10-run=$RUN_ID" --network "$NET" --network-alias pgB \
+  -v "$VOL_B:/var/lib/postgresql/data" \
   --env-file "$PRIVATE/postgres.env" \
   postgres:16 -c max_prepared_transactions=10 >/dev/null
 OWN_PGB=1
@@ -403,10 +452,8 @@ while kill -0 $TESTPID 2>/dev/null; do
   sleep 0.3
 done
 if ! wait "$TESTPID"; then
-  preserve_attempt
-  log "drill test FAILED; attempt retained at $ATTEMPT_E"
+  log "drill test FAILED; retaining attempt during cleanup"
   exit 1
 fi
 verify_selected_rows "$@"
-preserve_attempt
-log "drill test completed; attempt retained at $ATTEMPT_E"
+log "drill test completed; retaining attempt during cleanup"
