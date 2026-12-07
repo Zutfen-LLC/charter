@@ -3,11 +3,15 @@
 package records
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
+	"math/big"
+	"regexp"
 	"time"
 
 	"github.com/Zutfen-LLC/charter/internal/authority"
@@ -620,11 +624,130 @@ func (s *SyntheticInspection) resolveIntent(ctx context.Context, tenant string, 
 	_ = s.acknowledge(ctx, tenant, position, rec.Digest)
 }
 
+// inspectionProjection parses the exact five-field authority projection. Duplicate,
+// missing, extra or malformed fields cannot constitute an authenticated proof.
+var inspectionUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+func inspectionProjection(raw []byte) (map[string]json.RawMessage, bool) {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := d.Token()
+	if err != nil || tok != json.Delim('{') {
+		return nil, false
+	}
+	m := make(map[string]json.RawMessage)
+	for d.More() {
+		token, err := d.Token()
+		if err != nil {
+			return nil, false
+		}
+		k, ok := token.(string)
+		if !ok {
+			return nil, false
+		}
+		if _, exists := m[k]; exists {
+			return nil, false
+		}
+		var v json.RawMessage
+		if d.Decode(&v) != nil {
+			return nil, false
+		}
+		m[k] = v
+	}
+	if _, err = d.Token(); err != nil {
+		return nil, false
+	}
+	if _, err = d.Token(); err != io.EOF {
+		return nil, false
+	}
+	keys := []string{"grant_id", "approver_id", "revoked_at", "expires_at", "approval_revision"}
+	if len(m) != len(keys) {
+		return nil, false
+	}
+	for _, k := range keys {
+		if _, ok := m[k]; !ok {
+			return nil, false
+		}
+	}
+	for _, k := range []string{"grant_id", "approver_id"} {
+		if string(m[k]) == "null" {
+			continue
+		}
+		var s string
+		if json.Unmarshal(m[k], &s) != nil || !inspectionUUID.MatchString(s) {
+			return nil, false
+		}
+	}
+	for _, k := range []string{"revoked_at", "expires_at", "approval_revision"} {
+		v := m[k]
+		if string(v) == "null" {
+			continue
+		}
+		if len(v) > 40 || bytes.ContainsAny(v, "eE\"") {
+			return nil, false
+		}
+		r, ok := new(big.Rat).SetString(string(v))
+		if !ok {
+			return nil, false
+		}
+		if k == "approval_revision" && !r.IsInt() {
+			return nil, false
+		}
+	}
+	// Database constraints bind approval fields as a group.
+	absent := string(m["grant_id"]) == "null"
+	for _, k := range []string{"approver_id", "expires_at", "approval_revision"} {
+		if (string(m[k]) == "null") != absent {
+			return nil, false
+		}
+	}
+	return m, true
+}
+
+func inspectionBeforeEqual(before, live []byte) bool {
+	a, ok := inspectionProjection(before)
+	if !ok || string(a["revoked_at"]) != "null" {
+		return false
+	}
+	b, ok := inspectionProjection(live)
+	if !ok {
+		return false
+	}
+	for _, k := range []string{"grant_id", "approver_id", "revoked_at", "expires_at", "approval_revision"} {
+		x, y := string(a[k]), string(b[k])
+		if x == y {
+			continue
+		}
+		if x == "null" || y == "null" || k == "grant_id" || k == "approver_id" {
+			return false
+		}
+		xr, xok := new(big.Rat).SetString(x)
+		yr, yok := new(big.Rat).SetString(y)
+		if !xok || !yok || xr.Cmp(yr) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // classifyIntent inspects the live rows against the recorded transition:
 // narrowing sub-kinds with an exact before-state re-drive ("drive"), moot
 // outcomes cancel, everything else stays closed (§7.1.1 table).
 func (s *SyntheticInspection) classifyIntent(ctx context.Context, tx pgx.Tx, tenant string, tr authority.TransitionPayload) (string, string, func(string, pgx.Tx) (json.RawMessage, error)) {
 	switch {
+	case tr.Kind == "revoke" && tr.GrantTable == "synthetic_inspection_requests":
+		proof, valid := inspectionProjection(tr.Applied)
+		if !valid || string(proof["revoked_at"]) != "null" || !inspectionUUID.MatchString(tr.GrantID) {
+			return "stay_closed", "", nil
+		}
+		var live string
+		err := tx.QueryRow(ctx, rowStateQueries[tr.GrantTable], tenant, tr.GrantID).Scan(&live)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "cancel", "subject_absent", nil
+		}
+		if err != nil || !inspectionBeforeEqual(tr.Applied, []byte(live)) {
+			return "stay_closed", "inspection_before_state_drifted", nil
+		}
+		return "drive", "", reDriveRevoke(tr)
 	case tr.Kind == "revoke" && authorityGrantTables[tr.GrantTable]:
 		var revoked *float64
 		err := tx.QueryRow(ctx, `SELECT extract(epoch from revoked_at) FROM `+pgx.Identifier{tr.GrantTable}.Sanitize()+
