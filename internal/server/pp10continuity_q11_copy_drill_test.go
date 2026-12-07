@@ -32,11 +32,26 @@ func q11DatabaseIdentity(t *testing.T, fx *pp10ContinuityFixture, pool *pgxpool.
 
 func pp10Q11PhysicalCopy(t *testing.T, r *drillRig) string {
 	source := newPP10DrillFixture(t, r, r.lineage)
-	request := source.http.propose(t)
-	grant := source.http.grant(t, request)
+	surfaces := pp10AllSurfaces(t, source)
+	pp10SeedHolds(t, source, 5)
+	pp10SeedAudit(t, source, 5)
+	membership, inspection, lifecycle, audit := surfaces[0], surfaces[1], surfaces[2], surfaces[3]
+	for _, s := range surfaces {
+		pp10SurfaceRead(t, source, s, http.StatusOK)
+	}
+	pagePath := readPagePath(records.SyntheticReadGrant{ID: lifecycle.Grant}, "lifecycle", source.http.e.p1, source.http.matter, "&limit=2&state=failed")
+	page := decodeMembership[records.SyntheticReadPage](t, source.http.call(t, "alice", http.MethodGet, pagePath, "", http.StatusOK))
+	auditPath := readPagePath(records.SyntheticReadGrant{ID: audit.Grant}, "audit", source.http.e.p1, source.http.matter, "&limit=2")
+	auditPage := decodeMembership[records.SyntheticReadPage](t, source.http.call(t, "alice", http.MethodGet, auditPath, "", http.StatusOK))
+	if page.NextCursor == "" || auditPage.NextCursor == "" {
+		t.Fatal("Q-11 pre-restore cursors missing")
+	}
+	// The first denial is already present in the dump; only the inspection
+	// revocation below advances authority after the image was taken.
+	source.http.call(t, "erin", http.MethodPost, membershipRevokePath(membership.Grant), "", http.StatusNoContent)
 	position, ack := drillMarkers(t, source)
 	drillDump(t, r, source)
-	source.http.call(t, "erin", http.MethodPost, membershipRevokePath(grant.ID), "", http.StatusNoContent)
+	source.http.call(t, "erin", http.MethodPost, pp10SurfaceRevokePath(inspection), "", http.StatusNoContent)
 	copyFx := drillAttach(t, r, source, r.lineage)
 	// Never pass source-owner or source-guarded connections to recovery helpers.
 	clonedEnv := *copyFx.http.e
@@ -83,6 +98,12 @@ func pp10Q11PhysicalCopy(t *testing.T, r *drillRig) string {
 		t.Fatal(err)
 	}
 	pp10CheckReplayStep(t, copyFx, rid, generation, capture.FenceID, step, true, true)
+	if err := svc.Invalidate(copyFx.http.ctx, copyFx.http.e.tenant, rid, capture.FenceID, []recovery.Invalidation{{GrantTable: "synthetic_inspection_requests", GrantID: inspection.Grant, Reason: "gap_touched"}}); err != nil {
+		t.Fatal(err)
+	}
+	if pp10Count(t, copyFx, `SELECT count(*) FROM synthetic_grant_invalidations WHERE tenant_id=$1 AND grant_id=$2 AND recovery_id=$3 AND reason='gap_touched'`, copyFx.http.e.tenant, inspection.Grant, rid) != 1 {
+		t.Fatal("Q-11 missing gap-touched invalidation")
+	}
 	if err := svc.Attest(copyFx.http.ctx, copyFx.http.e.tenant, rid, generation); err != nil {
 		t.Fatal(err)
 	}
@@ -91,6 +112,29 @@ func pp10Q11PhysicalCopy(t *testing.T, r *drillRig) string {
 	}
 	pp10AssertCompletedRecovery(t, copyFx, rid, generation, capture.Gap)
 	pp10ReopenAfterQualification(t, copyFx, copyBarrier)
-	copyFx.http.call(t, "alice", http.MethodGet, membershipReadPath(copyFx.http.e.p1, grant.ID), "", http.StatusNotFound)
-	return fmt.Sprintf("physical copy guarded recovery completed, one exact replay and revoked grant refused; source=%s copy=%s; remaining Q-11 clauses not claimed", sourceSystem, copySystem)
+	for _, s := range []pp10Surface{membership, inspection} {
+		pp10Q11Audit(t, copyFx, s.AuditTable, s.Order, "alice", "use", "deny", func() { copyFx.http.call(t, "alice", http.MethodGet, s.Path, "", http.StatusNotFound) })
+	}
+	for _, item := range []struct {
+		s            pp10Surface
+		path, cursor string
+	}{{lifecycle, pagePath, page.NextCursor}, {audit, auditPath, auditPage.NextCursor}} {
+		pp10Q11Audit(t, copyFx, item.s.AuditTable, item.s.Order, "alice", "read", "deny", func() {
+			copyFx.http.call(t, "alice", http.MethodGet, item.path+"&cursor="+item.cursor, "", http.StatusNotFound)
+		})
+	}
+	var request records.SyntheticMembershipRequest
+	pp10Q11Audit(t, copyFx, membership.AuditTable, membership.Order, "carol", "request", "allow", func() { request = copyFx.http.propose(t) })
+	var fresh records.SyntheticMembershipGrant
+	pp10Q11Audit(t, copyFx, membership.AuditTable, membership.Order, "erin", "approve", "allow", func() { fresh = copyFx.http.grant(t, request) })
+	if fresh.ID == membership.Grant {
+		t.Fatal("Q-11 fresh membership grant reused old identity")
+	}
+	pp10Q11Audit(t, copyFx, membership.AuditTable, membership.Order, "alice", "use", "allow", func() {
+		body := copyFx.http.call(t, "alice", http.MethodGet, membershipReadPath(copyFx.http.e.p1, fresh.ID), "", http.StatusOK)
+		if body != "{\"title\":\"fixture title\",\"body\":\"protected fixture body\"}\n" {
+			t.Fatalf("Q-11 unexpected membership output %q", body)
+		}
+	})
+	return fmt.Sprintf("physical copy guarded recovery completed with one gap revoke, gap-touched invalidation, old grants/cursors denied and fresh membership request/approve/use; source=%s copy=%s; remaining Q-11 clauses not claimed", sourceSystem, copySystem)
 }
