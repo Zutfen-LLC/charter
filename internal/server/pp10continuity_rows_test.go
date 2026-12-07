@@ -561,8 +561,16 @@ func TestPP10ContinuityQualification(t *testing.T) {
 					t.Fatal(err)
 				}
 				owner.Exec(fx.http.ctx, `ALTER TABLE synthetic_membership_grants ENABLE TRIGGER membership_grant_revoke_once`)
+				unknownBefore := pp10RefusalUnknowns(t, fx)
+				allowBefore := fx.counts().Allow
 				refused := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
+				if refused != "{\"error\":\"unavailable\"}\n" || pp10RefusalUnknowns(t, fx) != unknownBefore+1 || fx.counts().Allow != allowBefore {
+					t.Fatalf("Q-18 closed release: body=%q unknown delta=%d allow delta=%d", refused, pp10RefusalUnknowns(t, fx)-unknownBefore, fx.counts().Allow-allowBefore)
+				}
 				after := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 404)
+				if after != "{\"error\":\"not found\"}\n" {
+					t.Fatalf("Q-18 post-resolution body=%q", after)
+				}
 				final := fx.counts()
 				head, _ := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
 				row.Scenario, row.Path, row.Readiness, row.HTTPStatus = "PostgreSQL rollback after Phase 1 with unresolved intent", "M/I/L/A", "closed (TRANSITION, C6), then resolved", 503
@@ -790,11 +798,15 @@ func pp10RecoveryUnauthorized(t *testing.T, fx *pp10ContinuityFixture, before pp
 func pp10RetainedGrantIndependence(t *testing.T, fx *pp10ContinuityFixture, before pp10AuditCounts) pp10ContinuityRow {
 	t.Helper()
 	row := pp10ContinuityRow{ID: "Q-22", Path: "M/I/L/A"}
+	surfaces := pp10AllSurfaces(t, fx)
 	r1 := fx.http.propose(t)
 	gapNamed := fx.http.grant(t, r1)
 	r2 := fx.http.propose(t)
 	disjoint := fx.http.grant(t, r2)
 	pp10RunRecovery(t, fx, []recovery.Invalidation{{GrantTable: "synthetic_membership_grants", GrantID: gapNamed.ID, Reason: "gap_touched"}})
+	for _, surface := range surfaces {
+		pp10SurfaceRead(t, fx, surface, http.StatusOK)
+	}
 	// The attestation is the acknowledged head until serving resumes.
 	head, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
 	if err != nil {
@@ -926,7 +938,11 @@ func pp10SecondInstance(t *testing.T, fx *pp10ContinuityFixture) *pp10Continuity
 func pp10TwoInstanceInterleavings(t *testing.T, fx *pp10ContinuityFixture, before pp10AuditCounts) pp10ContinuityRow {
 	t.Helper()
 	row := pp10ContinuityRow{ID: "Q-13", Path: "M/I/L/A"}
+	surfaces := pp10AllSurfaces(t, fx)
 	second := pp10SecondInstance(t, fx)
+	for _, surface := range surfaces {
+		pp10SurfaceRead(t, second, surface, http.StatusOK)
+	}
 	// (a) The release fence is committed before the revocation's Phase 0:
 	// the release serves its exact projection.
 	r := fx.http.propose(t)
@@ -1009,6 +1025,10 @@ func pp10TwoInstanceInterleavings(t *testing.T, fx *pp10ContinuityFixture, befor
 func pp10ReleaseFenceOrdering(t *testing.T, fx *pp10ContinuityFixture, before pp10AuditCounts) pp10ContinuityRow {
 	t.Helper()
 	row := pp10ContinuityRow{ID: "Q-23", Path: "M/I/L/A"}
+	surfaces := pp10AllSurfaces(t, fx)
+	for _, surface := range surfaces {
+		pp10SurfaceRead(t, fx, surface, http.StatusOK)
+	}
 	// (a) The release fence commits before Phase 0.
 	r := fx.http.propose(t)
 	g := fx.http.grant(t, r)
