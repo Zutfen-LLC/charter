@@ -4,10 +4,12 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 
@@ -15,7 +17,41 @@ import (
 	"github.com/Zutfen-LLC/charter/internal/handoff"
 	"github.com/Zutfen-LLC/charter/internal/records"
 	"github.com/Zutfen-LLC/charter/internal/recovery"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// f04MarkerBytes reads the complete logical PostgreSQL row, including request
+// bytes and database-generated columns, without reconstructing the marker.
+func f04MarkerBytes(t *testing.T, ctx context.Context, db *pgxpool.Pool, tenant string) []byte {
+	t.Helper()
+	var row []byte
+	if err := db.QueryRow(ctx, `SELECT row_to_json(m)::text FROM synthetic_fence_pending m WHERE tenant_id=$1`, tenant).Scan(&row); err != nil {
+		t.Fatal(err)
+	}
+	return row
+}
+
+type f04SecondChainAC struct {
+	*authority.Client
+	mutate   func([]authority.Record) []authority.Record
+	calls    int
+	verified []error
+}
+
+func (a *f04SecondChainAC) Chain(ctx context.Context, tenant string, since uint64) ([]authority.Record, error) {
+	chain, err := a.Client.Chain(ctx, tenant, since)
+	a.calls++
+	if err == nil && a.calls == 2 {
+		chain = a.mutate(chain)
+	}
+	return chain, err
+}
+
+func (a *f04SecondChainAC) VerifyChain(chain []authority.Record, head authority.HeadInfo) error {
+	err := a.Client.VerifyChain(chain, head)
+	a.verified = append(a.verified, err)
+	return err
+}
 
 type f04RecordingAC struct {
 	*authority.Client
@@ -468,14 +504,140 @@ func TestF04LaterStageContentMismatch(t *testing.T) {
 	if _, err := records.RunFenceAppend(ctx, fx.operator, fx.guarded, "recovery", "later-mismatch", 1, &bad, func() error { return nil }); !errors.Is(err, records.ErrFenceAppendContentMismatch) {
 		t.Fatalf("later-stage content mismatch: %v", err)
 	}
+	marker := &records.FencePendingMarker{TenantID: tenant, Kind: "recovery", OpID: "later-mismatch", Generation: 1, ExpectedSlot: p1.ExpectedSlot, ExpectedAuthorityHead: p1.ExpectedAuthorityHead, Request: f04JSON(t, p1)}
+	if err := records.InsertFencePending(ctx, fx.guarded, marker); err != nil {
+		t.Fatal(err)
+	}
+	beforeMarker := f04MarkerBytes(t, ctx, fx.guarded, tenant)
 	badHead := req
 	badHead.ExpectedAuthorityHead = h.AuthorityHead + 1
 	if _, err := records.RunFenceAppend(ctx, fx.operator, fx.guarded, "recovery", "later-mismatch", 1, &badHead, func() error { return nil }); !errors.Is(err, records.ErrFenceAppendContentMismatch) {
 		t.Fatalf("later-stage expected-head mismatch: %v", err)
 	}
+	if after := f04MarkerBytes(t, ctx, fx.guarded, tenant); !bytes.Equal(beforeMarker, after) {
+		t.Fatal("expected-head mismatch changed retained marker")
+	}
 	head, err := fx.operator.Head(ctx, tenant)
 	if err != nil || head.ControlSlot.Stage != "admitted" || head.ControlSlot.ID != "later-mismatch" {
 		t.Fatalf("mismatch mutated the admitted state: %+v %v", head.ControlSlot, err)
+	}
+}
+
+func TestF04SecondChainRefusesAndRetainsMarker(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func([]authority.Record) []authority.Record
+	}{
+		{"altered", func(c []authority.Record) []authority.Record { c[len(c)-2].Payload = json.RawMessage(`{}`); return c }},
+		{"truncated", func(c []authority.Record) []authority.Record { return c[:len(c)-1] }},
+		{"gapped", func(c []authority.Record) []authority.Record { return append(c[:1:1], c[2:]...) }},
+		{"reordered", func(c []authority.Record) []authority.Record { c[0], c[1] = c[1], c[0]; return c }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newPP10ContinuityFixture(t)
+			ctx, tenant := fx.http.ctx, fx.http.e.tenant
+			h, err := fx.operator.Head(ctx, tenant)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p1 := authority.AppendRequest{Kind: authority.KindRecoveryAdmission, TenantID: tenant, Payload: f04JSON(t, authority.RecoveryAdmissionPayload{RecoveryID: "second-chain", Generation: 1, PriorLineage: h.ActiveLineage}), ExpectedSlot: h.SlotHead + 2, ExpectedAuthorityHead: h.AuthorityHead, Admission: &authority.AdmissionBinding{Kind: "recovery", ID: "second-chain", Generation: 1}}
+			req := p1
+			req.ExpectedSlot--
+			if _, err := records.RunFenceAppend(ctx, fx.operator, fx.guarded, "recovery", "second-chain", 1, &req, func() error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			marker := &records.FencePendingMarker{TenantID: tenant, Kind: "recovery", OpID: "second-chain", Generation: 1, ExpectedSlot: p1.ExpectedSlot, ExpectedAuthorityHead: p1.ExpectedAuthorityHead, Request: f04JSON(t, p1)}
+			if err := records.InsertFencePending(ctx, fx.guarded, marker); err != nil {
+				t.Fatal(err)
+			}
+			before := f04MarkerBytes(t, ctx, fx.guarded, tenant)
+			ac := &f04SecondChainAC{Client: fx.operator, mutate: tc.mutate}
+			_, err = records.RunFenceAppend(ctx, ac, fx.guarded, "recovery", "second-chain", 1, &req, func() error { return nil })
+			if err == nil {
+				t.Fatal("changed second chain accepted")
+			}
+			if ac.calls != 2 || len(ac.verified) != 2 || ac.verified[0] != nil || (tc.name != "truncated" && ac.verified[1] == nil) {
+				t.Fatalf("unexpected real chain verifications: calls=%d verifications=%v", ac.calls, ac.verified)
+			}
+			// A valid signed prefix can pass VerifyChain; the separate full-chain
+			// completeness check must still refuse the truncated response.
+			if tc.name == "truncated" && !strings.Contains(err.Error(), "pending chain is incomplete") {
+				t.Fatalf("truncated chain refused at wrong guard: %v", err)
+			}
+			if after := f04MarkerBytes(t, ctx, fx.guarded, tenant); !bytes.Equal(before, after) {
+				t.Fatal("refusal changed retained marker")
+			}
+		})
+	}
+}
+
+func TestF04HistoricalClearedP0DoesNotMaskCurrent(t *testing.T) {
+	fx := newPP10ContinuityFixture(t)
+	ctx, tenant := fx.http.ctx, fx.http.e.tenant
+	h, err := fx.operator.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := &authority.AppendRequest{Kind: authority.KindRecoveryAdmission, TenantID: tenant, Payload: json.RawMessage(`{}`), ExpectedSlot: h.SlotHead + 1, ExpectedAuthorityHead: h.AuthorityHead}
+	if _, err := records.RunFenceAppend(ctx, fx.operator, fx.guarded, "recovery", "reuse", 1, old, func() error { return nil }); err == nil {
+		t.Fatal("old malformed P1 accepted")
+	}
+	h, err = fx.operator.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1 := authority.AppendRequest{Kind: authority.KindRecoveryAdmission, TenantID: tenant, Payload: f04JSON(t, authority.RecoveryAdmissionPayload{RecoveryID: "reuse", Generation: 1, PriorLineage: h.ActiveLineage}), ExpectedSlot: h.SlotHead + 2, ExpectedAuthorityHead: h.AuthorityHead, Admission: &authority.AdmissionBinding{Kind: "recovery", ID: "reuse", Generation: 1}}
+	req := p1
+	req.ExpectedSlot--
+	rec, err := records.RunFenceAppend(ctx, fx.operator, fx.guarded, "recovery", "reuse", 1, &req, func() error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain, err := fx.operator.Chain(ctx, tenant, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, err := fx.operator.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.operator.VerifyChain(chain, head); err != nil {
+		t.Fatal(err)
+	}
+	var matches []authority.FencePendingPayload
+	var slots []uint64
+	for _, r := range chain {
+		if r.Kind != authority.KindFencePending {
+			continue
+		}
+		var p authority.FencePendingPayload
+		if err := json.Unmarshal(r.Payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		if p.ControlClass == "recovery" && p.OpID == "reuse" && p.Generation == 1 {
+			matches = append(matches, p)
+			slots = append(slots, r.Slot)
+		}
+	}
+	if len(matches) != 2 || slots[0]+1 >= slots[1] || chain[slots[0]].Kind != authority.KindFencePendingClear || slots[1]+1 != rec.Slot || rec.Slot != p1.ExpectedSlot {
+		t.Fatalf("unexpected P0-clear-P0-P1 chain: slots=%v P1=%d", slots, rec.Slot)
+	}
+	// Negative control: the previous first-same-owner lookup would select the
+	// first embedded request, whose malformed payload and slot differ from B.
+	if matches[0].Request.ExpectedSlot == p1.ExpectedSlot || bytes.Equal(matches[0].Request.Payload, p1.Payload) || matches[1].Request.ExpectedSlot != p1.ExpectedSlot || !bytes.Equal(matches[1].Request.Payload, p1.Payload) {
+		t.Fatal("historical-first counterexample not distinguished")
+	}
+	marker := &records.FencePendingMarker{TenantID: tenant, Kind: "recovery", OpID: "reuse", Generation: 1, ExpectedSlot: p1.ExpectedSlot, ExpectedAuthorityHead: p1.ExpectedAuthorityHead, Request: f04JSON(t, p1)}
+	if err := records.InsertFencePending(ctx, fx.guarded, marker); err != nil {
+		t.Fatal(err)
+	}
+	got, err := records.RunFenceAppend(ctx, fx.operator, fx.guarded, "recovery", "reuse", 1, &req, func() error { return nil })
+	if err != nil || got == nil || got.Slot != rec.Slot {
+		t.Fatalf("slot-bound exact retry: record=%+v err=%v", got, err)
+	}
+	m, err := records.PendingFence(ctx, fx.guarded, tenant)
+	if err != nil || m != nil {
+		t.Fatalf("current marker not cleared: %+v %v", m, err)
 	}
 }
 
