@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/Zutfen-LLC/charter/internal/authority"
+	"github.com/Zutfen-LLC/charter/internal/oidc"
 	"github.com/Zutfen-LLC/charter/internal/records"
 )
 
@@ -149,4 +150,56 @@ func TestPP10Q18InspectionHistoricalIncompleteRefuses(t *testing.T) {
 	}
 	pp10RequireGateState(t, fx, records.GateClosedTransition)
 	pp10SurfaceRead(t, fx, s, 503)
+}
+
+func TestPP10Q18InspectionForeignTenantDenial(t *testing.T) {
+	fx := newPP10ContinuityFixture(t)
+	var s pp10Surface
+	for _, x := range pp10AllSurfaces(t, fx) {
+		if x.ID == "I" {
+			s = x
+		}
+	}
+	f := fx.http
+	if err := fx.handoff.Bootstrap(f.ctx, f.e.otherTen, fx.lineage.Digest()); err != nil {
+		t.Fatal(err)
+	}
+	gate := records.NewAuthorityGate(fx.serving)
+	if err := gate.Startup(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := oidc.NewVerifier(oidc.Config{Issuer: f.e.idp.Issuer, Audience: audience, TenantID: "tenant-b", RequiredScope: f.e.idp.Scope, Keys: &oidc.JWKSFetcher{URL: f.e.idp.JWKSURL(), AllowLoopbackHTTP: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.foreign, err = NewSyntheticProtectedReadsGated(f.ctx, verifier, f.identity, f.service, f.fixture.readback, gate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hA, err := fx.serving.Head(f.ctx, f.e.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hB, err := fx.serving.Head(f.ctx, f.e.otherTen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{s.Grant, "00000000-0000-4000-8000-000000000000"} {
+		body := f.call(t, "B:zed", http.MethodPost, "/v1/synthetic/inspection/grants/"+id+"/revoke", "", 404)
+		if body != "{\"error\":\"not found\"}\n" {
+			t.Fatalf("foreign denial %q", body)
+		}
+	}
+	nextA, err := fx.serving.Head(f.ctx, f.e.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextB, err := fx.serving.Head(f.ctx, f.e.otherTen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hA.SlotHead != nextA.SlotHead || hB.SlotHead != nextB.SlotHead {
+		t.Fatal("foreign denial changed authority chain")
+	}
+	pp10SurfaceRead(t, fx, s, 200)
 }
