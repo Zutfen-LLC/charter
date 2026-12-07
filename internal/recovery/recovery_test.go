@@ -47,15 +47,20 @@ func startRecoveryAC(t *testing.T, tenant string) (*authority.Client, *authority
 	}
 	lineage := authority.NewClient("http://ac/", g.DeploymentID, g.GenesisDigest, pub, authority.UnixTransport(sock)).WithLineage(lineageKey)
 	// Bootstrap the required active lineage through the existing guarded handoff protocol.
-	_, _, err = operator.Append(context.Background(), &authority.AppendRequest{Kind: authority.KindLineageFence, TenantID: tenant, ExpectedSlot: 1, ExpectedAuthorityHead: 0, Payload: []byte(`{"handoff_id":"boot","generation":1,"prior_lineage":"0000000000000000000000000000000000000000000000000000000000000000"}`)})
+	p1 := &authority.AppendRequest{Kind: authority.KindLineageFence, TenantID: tenant, ExpectedSlot: 2, ExpectedAuthorityHead: 0, Admission: &authority.AdmissionBinding{Kind: "handoff", ID: "boot", Generation: 1}, Payload: []byte(`{"handoff_id":"boot","generation":1,"prior_lineage":"0000000000000000000000000000000000000000000000000000000000000000"}`)}
+	p0 := authority.FencePendingPayload{ControlClass: "handoff", OpID: "boot", Generation: 1, Request: *p1}
+	if _, _, err = operator.Append(context.Background(), &authority.AppendRequest{Kind: authority.KindFencePending, TenantID: tenant, ExpectedSlot: 1, Payload: mustJSON(t, p0)}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = operator.Append(context.Background(), p1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	grant, _, err := operator.Append(context.Background(), &authority.AppendRequest{Kind: authority.KindLineageGrant, TenantID: tenant, Position: 1, GoverningDigest: authority.Digest{1}, ExpectedSlot: 2, ExpectedAuthorityHead: 0, Admission: &authority.AdmissionBinding{Kind: "handoff", ID: "boot", Generation: 1}, Payload: mustJSON(t, authority.LineageGrantPayload{HandoffID: "boot", Generation: 1, NewLineage: lineageKey.Digest(), FencedLineage: authority.ZeroDigest})})
+	grant, _, err := operator.Append(context.Background(), &authority.AppendRequest{Kind: authority.KindLineageGrant, TenantID: tenant, Position: 1, GoverningDigest: authority.Digest{1}, ExpectedSlot: 3, ExpectedAuthorityHead: 0, Admission: &authority.AdmissionBinding{Kind: "handoff", ID: "boot", Generation: 1}, Payload: mustJSON(t, authority.LineageGrantPayload{HandoffID: "boot", Generation: 1, NewLineage: lineageKey.Digest(), FencedLineage: authority.ZeroDigest})})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = operator.Append(context.Background(), &authority.AppendRequest{Kind: authority.KindLineageHandoffComplete, TenantID: tenant, ExpectedSlot: 3, ExpectedAuthorityHead: 1, Admission: &authority.AdmissionBinding{Kind: "handoff", ID: "boot", Generation: 1}, Payload: mustJSON(t, authority.LineageHandoffCompletePayload{HandoffID: "boot", Generation: 1, GrantPosition: 1, GrantDigest: grant.Digest})})
+	_, _, err = operator.Append(context.Background(), &authority.AppendRequest{Kind: authority.KindLineageHandoffComplete, TenantID: tenant, ExpectedSlot: 4, ExpectedAuthorityHead: 1, Admission: &authority.AdmissionBinding{Kind: "handoff", ID: "boot", Generation: 1}, Payload: mustJSON(t, authority.LineageHandoffCompletePayload{HandoffID: "boot", Generation: 1, GrantPosition: 1, GrantDigest: grant.Digest})})
 	if err != nil {
 		t.Fatal(err)
 	}

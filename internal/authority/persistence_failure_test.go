@@ -25,7 +25,7 @@ func checkPersistenceFailure(t *testing.T, boundary string) {
 	bootstrapHandoff(t, operator, tenant, lineage.Digest(), 1)
 	ctx := context.Background()
 	transition := TransitionPayload{Kind: "revoke", GrantTable: "synthetic_read_grants", GrantID: "grant", ActorID: "operator", IntentID: "durability-intent"}
-	if _, _, err := serving.Append(ctx, &AppendRequest{Kind: KindIntent, TenantID: tenant, ExpectedSlot: 4, ExpectedAuthorityHead: 1, Payload: mustJSON(t, IntentPayload{IntentID: transition.IntentID, Transition: transition})}); err != nil {
+	if _, _, err := serving.Append(ctx, &AppendRequest{Kind: KindIntent, TenantID: tenant, ExpectedSlot: 5, ExpectedAuthorityHead: 1, Payload: mustJSON(t, IntentPayload{IntentID: transition.IntentID, Transition: transition})}); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "tenants", tenant+".jsonl")
@@ -58,7 +58,7 @@ func checkPersistenceFailure(t *testing.T, boundary string) {
 			t.Fatal("fixture did not reach write-success/fsync-failure boundary")
 		}
 	}
-	_, _, err = serving.Append(ctx, &AppendRequest{Kind: KindRevoke, TenantID: tenant, Position: 2, GoverningDigest: Digest{2}, ExpectedSlot: 5, ExpectedAuthorityHead: 1, Payload: mustJSON(t, transition)})
+	_, _, err = serving.Append(ctx, &AppendRequest{Kind: KindRevoke, TenantID: tenant, Position: 2, GoverningDigest: Digest{2}, ExpectedSlot: 6, ExpectedAuthorityHead: 1, Payload: mustJSON(t, transition)})
 	var api *APIError
 	if !errors.As(err, &api) || api.Code != "unavailable" {
 		t.Fatal("fixture did not exercise actual persistence failure")
@@ -77,7 +77,7 @@ func checkPersistenceFailure(t *testing.T, boundary string) {
 	}
 	// Merely restoring writable storage cannot legalize phantom memory.
 	// Without the poisoned-tenant guard this append would now succeed.
-	if _, _, err := operator.Append(ctx, &AppendRequest{Kind: KindRecoveryAdmission, TenantID: tenant, ExpectedSlot: 6, ExpectedAuthorityHead: 2, Payload: mustJSON(t, RecoveryAdmissionPayload{RecoveryID: "after-io-failure", Generation: 1, PriorLineage: lineage.Digest()})}); !errors.As(err, &api) || api.Code != "unavailable" {
+	if _, _, err := operator.Append(ctx, &AppendRequest{Kind: KindRecoveryAdmission, TenantID: tenant, ExpectedSlot: 7, ExpectedAuthorityHead: 2, Payload: mustJSON(t, RecoveryAdmissionPayload{RecoveryID: "after-io-failure", Generation: 1, PriorLineage: lineage.Digest()})}); !errors.As(err, &api) || api.Code != "unavailable" {
 		t.Fatal("poisoned persistence accepted further appends after storage became writable")
 	}
 	if _, err := operator.Head(ctx, "unrelated-tenant"); err != nil {
@@ -91,7 +91,7 @@ func checkPersistenceFailure(t *testing.T, boundary string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := restarted.tenants[tenant]; got.authorityHead != 1 || len(got.intents) != 1 || len(got.records) != 4 {
+	if got := restarted.tenants[tenant]; got.authorityHead != 1 || len(got.intents) != 1 || len(got.records) != 5 {
 		t.Fatal("restarted authority did not recover exact original durable prefix")
 	}
 }

@@ -269,8 +269,18 @@ func replayGateClosed(t *testing.T, fx *pp10ContinuityFixture) {
 func replayGapRevokes(t *testing.T, fx *pp10ContinuityFixture, svc *recovery.Service, rid string, generation uint64, cap *recovery.Capture, surfaces []pp10Surface) error {
 	byGrant := make(map[string]pp10Surface, len(surfaces))
 	for _, surface := range surfaces {
-		byGrant[surface.Grant] = surface
+		identity := surface.Grant
+		if surface.ID == "I" {
+			if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT id::text FROM synthetic_inspection_requests WHERE tenant_id=$1 AND grant_id=$2`, fx.http.e.tenant, surface.Grant).Scan(&identity); err != nil {
+				return fmt.Errorf("inspection request identity: %w", err)
+			}
+		}
+		if _, exists := byGrant[identity]; exists {
+			return fmt.Errorf("duplicate surface identity")
+		}
+		byGrant[identity] = surface
 	}
+	seen := make(map[string]bool, len(surfaces))
 	index := uint64(0)
 	predecessor := ""
 	for _, source := range cap.Gap {
@@ -285,9 +295,15 @@ func replayGapRevokes(t *testing.T, fx *pp10ContinuityFixture, svc *recovery.Ser
 		if !ok || transition.Kind != "revoke" {
 			return fmt.Errorf("gap revoke does not map to an exercised surface")
 		}
+		if seen[surface.ID] {
+			return fmt.Errorf("duplicate gap revoke for %s", surface.ID)
+		}
+		seen[surface.ID] = true
 		table := "synthetic_read_grants"
 		if surface.ID == "M" {
 			table = "synthetic_membership_grants"
+		} else if surface.ID == "I" {
+			table = "synthetic_inspection_requests"
 		}
 		if transition.GrantTable != table {
 			return fmt.Errorf("gap revoke table mismatch for %s", surface.ID)
@@ -432,6 +448,8 @@ func replayDrillQ25(t *testing.T, r *drillRig) string {
 		path := readRevokePath(records.SyntheticReadGrant{ID: surface.Grant})
 		if surface.ID == "M" {
 			path = membershipRevokePath(surface.Grant)
+		} else if surface.ID == "I" {
+			path = "/v1/synthetic/inspection/grants/" + surface.Grant + "/revoke"
 		}
 		fx.http.call(t, "erin", http.MethodPost, path, "", http.StatusNoContent)
 	}
@@ -454,6 +472,8 @@ func replayDrillQ25(t *testing.T, r *drillRig) string {
 		var revokedAt *time.Time
 		if surface.ID == "M" {
 			err = fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT revoked_at IS NULL,revoked_at FROM synthetic_membership_grants WHERE tenant_id=$1 AND id=$2`, fx.http.e.tenant, surface.Grant).Scan(&exists, &revokedAt)
+		} else if surface.ID == "I" {
+			err = fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT revoked_at IS NULL,revoked_at FROM synthetic_inspection_requests WHERE tenant_id=$1 AND grant_id=$2`, fx.http.e.tenant, surface.Grant).Scan(&exists, &revokedAt)
 		} else {
 			err = fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT revoked_at IS NULL,revoked_at FROM synthetic_read_grants WHERE tenant_id=$1 AND id=$2`, fx.http.e.tenant, surface.Grant).Scan(&exists, &revokedAt)
 		}
@@ -678,7 +698,7 @@ func replayDrillQ32(t *testing.T, r *drillRig) string {
 		replayIdentity(t, fx, svc, rid, generation, cap.FenceID, step, true, true)
 	}
 	var n int
-	if err := fx.http.records.QueryRow(fx.http.ctx, `SELECT count(*) FROM synthetic_recovery_steps WHERE tenant_id=$1 AND recovery_id=$2 AND after_digest=$3`, fx.http.e.tenant, rid, before[:]).Scan(&n); err != nil {
+	if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT count(*) FROM synthetic_recovery_steps WHERE tenant_id=$1 AND recovery_id=$2 AND after_digest=$3`, fx.http.e.tenant, rid, before[:]).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n != 2 {

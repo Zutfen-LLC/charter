@@ -29,15 +29,17 @@ func TestReplayPersistenceFailuresKeepExclusiveRecoveryClosed(t *testing.T) {
 					}
 					return record
 				}
-				appendControl(KindRecoveryAdmission, 4, RecoveryAdmissionPayload{RecoveryID: "recovery", Generation: 1, PriorLineage: lineage.Digest()})
-				appendControl(KindRecoveryFence, 5, RecoveryFencePayload{RecoveryID: "recovery", Generation: 1, FenceID: "fence", ImagePosition: 1, ImageDigest: Digest{1}, BaselineDigest: Digest{1}, GapFrom: 2, GapTo: 1})
+				admission := RecoveryAdmissionPayload{RecoveryID: "recovery", Generation: 1, PriorLineage: lineage.Digest()}
+				appendPendingFixture(t, operator, &AppendRequest{Kind: KindRecoveryAdmission, TenantID: tenant, ExpectedSlot: 6, ExpectedAuthorityHead: 1, Admission: bind, Payload: mustJSON(t, admission)})
+				appendControl(KindRecoveryAdmission, 6, admission)
+				appendControl(KindRecoveryFence, 7, RecoveryFencePayload{RecoveryID: "recovery", Generation: 1, FenceID: "fence", ImagePosition: 1, ImageDigest: Digest{1}, BaselineDigest: Digest{1}, GapFrom: 2, GapTo: 1})
 				prepare := ReplayPreparePayload{RecoveryID: "recovery", Generation: 1, FenceID: "fence", StepID: "step", Operation: "narrowing", BeforeDigest: Digest{1}, AfterDigest: Digest{2}}
 				var payload any = prepare
-				slot := uint64(6)
+				slot := uint64(8)
 				if kind == KindReplayProgress {
-					prepared := appendControl(KindReplayPrepare, 6, prepare)
+					prepared := appendControl(KindReplayPrepare, 8, prepare)
 					payload = ReplayProgressPayload{RecoveryID: "recovery", Generation: 1, FenceID: "fence", StepID: "step", PrepareDigest: prepared.Digest, ReceiptDigest: Digest{3}, AfterDigest: Digest{2}}
-					slot = 7
+					slot = 9
 				}
 				path := filepath.Join(dir, "tenants", tenant+".jsonl")
 				prefix, err := os.ReadFile(path)

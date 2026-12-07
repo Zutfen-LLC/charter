@@ -114,7 +114,12 @@ func TestInterruptedAfterGrantAcknowledgmentRetryIsIdempotent(t *testing.T) {
 	evidence := DrainEvidence{EngineTerminated: true, SystemIdentifier: "test-system-retry", NoPreparedXacts: true, OldLineageDigest: authority.ZeroDigest}
 	fence := authority.LineageFencePayload{HandoffID: randomID(), Generation: 1, PriorLineage: authority.ZeroDigest, Reason: "bootstrap", ActorID: "guarded-operator"}
 	fenceBytes, _ := json.Marshal(fence)
-	if _, _, err = op.Append(ctx, &authority.AppendRequest{Kind: authority.KindLineageFence, TenantID: tenant, Payload: fenceBytes, ExpectedSlot: head.SlotHead + 1, ExpectedAuthorityHead: head.AuthorityHead}); err != nil {
+	p1 := &authority.AppendRequest{Kind: authority.KindLineageFence, TenantID: tenant, Payload: fenceBytes, ExpectedSlot: head.SlotHead + 2, ExpectedAuthorityHead: head.AuthorityHead, Admission: &authority.AdmissionBinding{Kind: "handoff", ID: fence.HandoffID, Generation: 1}}
+	p0, _ := json.Marshal(authority.FencePendingPayload{ControlClass: "handoff", OpID: fence.HandoffID, Generation: 1, Request: *p1})
+	if _, _, err = op.Append(ctx, &authority.AppendRequest{Kind: authority.KindFencePending, TenantID: tenant, Payload: p0, ExpectedSlot: head.SlotHead + 1, ExpectedAuthorityHead: head.AuthorityHead}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = op.Append(ctx, p1); err != nil {
 		t.Fatal(err)
 	}
 	if err = s.auditDrain(ctx, tenant, true, evidence); err != nil {

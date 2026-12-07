@@ -66,17 +66,19 @@ func mustJSON(t *testing.T, v any) json.RawMessage {
 func bootstrapHandoff(t *testing.T, c *Client, tenant string, lineage Digest, generation uint64) {
 	t.Helper()
 	ctx := context.Background()
-	fence, _, err := c.Append(ctx, &AppendRequest{
-		Kind: KindLineageFence, TenantID: tenant, ExpectedSlot: 1, ExpectedAuthorityHead: 0,
+	fenceReq := &AppendRequest{
+		Kind: KindLineageFence, TenantID: tenant, ExpectedSlot: 2, ExpectedAuthorityHead: 0,
 		Admission: &AdmissionBinding{Kind: "handoff", ID: "h1", Generation: generation},
 		Payload:   mustJSON(t, LineageFencePayload{HandoffID: "h1", Generation: generation}),
-	})
+	}
+	appendPendingFixture(t, c, fenceReq)
+	fence, _, err := c.Append(ctx, fenceReq)
 	if err != nil {
 		t.Fatalf("fence: %v", err)
 	}
 	grant, _, err := c.Append(ctx, &AppendRequest{
 		Kind: KindLineageGrant, TenantID: tenant, Position: 1, GoverningDigest: Digest{1},
-		ExpectedSlot: 2, ExpectedAuthorityHead: 0,
+		ExpectedSlot: 3, ExpectedAuthorityHead: 0,
 		Admission: &AdmissionBinding{Kind: "handoff", ID: "h1", Generation: generation},
 		Payload:   mustJSON(t, LineageGrantPayload{HandoffID: "h1", Generation: generation, NewLineage: lineage, FencedLineage: ZeroDigest}),
 	})
@@ -84,7 +86,7 @@ func bootstrapHandoff(t *testing.T, c *Client, tenant string, lineage Digest, ge
 		t.Fatalf("grant: %v", err)
 	}
 	_, _, err = c.Append(ctx, &AppendRequest{
-		Kind: KindLineageHandoffComplete, TenantID: tenant, ExpectedSlot: 3, ExpectedAuthorityHead: 1,
+		Kind: KindLineageHandoffComplete, TenantID: tenant, ExpectedSlot: 4, ExpectedAuthorityHead: 1,
 		Admission: &AdmissionBinding{Kind: "handoff", ID: "h1", Generation: generation},
 		Payload:   mustJSON(t, LineageHandoffCompletePayload{HandoffID: "h1", Generation: generation, GrantPosition: grant.Position, GrantDigest: grant.Digest}),
 	})
@@ -111,7 +113,7 @@ func TestBootstrapIntentTransitionAcknowledge(t *testing.T) {
 
 	// Phase 0: intent.
 	_, _, err = svc.Append(ctx, &AppendRequest{
-		Kind: KindIntent, TenantID: tenant, ExpectedSlot: 4, ExpectedAuthorityHead: 1,
+		Kind: KindIntent, TenantID: tenant, ExpectedSlot: 5, ExpectedAuthorityHead: 1,
 		Payload: mustJSON(t, IntentPayload{IntentID: "i1", Transition: TransitionPayload{
 			Kind: "revoke", GrantTable: "synthetic_read_grants", GrantID: "g1", ActorID: "u1"}}),
 	})
@@ -129,7 +131,7 @@ func TestBootstrapIntentTransitionAcknowledge(t *testing.T) {
 	// Phase 2: authority record resolving the intent.
 	rec, _, err := svc.Append(ctx, &AppendRequest{
 		Kind: KindRevoke, TenantID: tenant, Position: 2, GoverningDigest: Digest{2},
-		ExpectedSlot: 5, ExpectedAuthorityHead: 1,
+		ExpectedSlot: 6, ExpectedAuthorityHead: 1,
 		Payload: mustJSON(t, TransitionPayload{Kind: "revoke", GrantTable: "synthetic_read_grants", GrantID: "g1", ActorID: "u1", IntentID: "i1"}),
 	})
 	if err != nil {
@@ -150,7 +152,7 @@ func TestBootstrapIntentTransitionAcknowledge(t *testing.T) {
 	// pre-fence forwarding.
 	_, _, err = svc.Append(ctx, &AppendRequest{
 		Kind: KindRevoke, TenantID: tenant, Position: 3, GoverningDigest: Digest{3},
-		ExpectedSlot: 6, ExpectedAuthorityHead: 1,
+		ExpectedSlot: 7, ExpectedAuthorityHead: 1,
 		Payload: mustJSON(t, TransitionPayload{Kind: "revoke", GrantTable: "synthetic_read_grants", GrantID: "g9", ActorID: "u1", IntentID: "i1"}),
 	})
 	if err == nil {
@@ -165,7 +167,7 @@ func TestRestartPersistenceAndTamperRefusal(t *testing.T) {
 	bootstrapHandoff(t, op, tenant, lineage.Digest(), 1)
 	ctx := context.Background()
 	_, _, err := svc.Append(ctx, &AppendRequest{
-		Kind: KindIntent, TenantID: tenant, ExpectedSlot: 4, ExpectedAuthorityHead: 1,
+		Kind: KindIntent, TenantID: tenant, ExpectedSlot: 5, ExpectedAuthorityHead: 1,
 		Payload: mustJSON(t, IntentPayload{IntentID: "i2", Transition: TransitionPayload{Kind: "revoke", GrantTable: "t", GrantID: "g", ActorID: "u"}}),
 	})
 	if err != nil {

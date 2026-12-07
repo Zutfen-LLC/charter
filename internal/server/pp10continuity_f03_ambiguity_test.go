@@ -272,8 +272,8 @@ func f03Empty(t *testing.T, fx *pp10ContinuityFixture) {
 		}
 		h = *api.Head
 	}
-	if h.ControlSlot.Kind != "" {
-		t.Fatalf("control slot not empty: %+v", h.ControlSlot)
+	if h.ControlSlot.Kind != "" && h.ControlSlot.Stage != "pending" {
+		t.Fatalf("control slot has an active fence: %+v", h.ControlSlot)
 	}
 }
 
