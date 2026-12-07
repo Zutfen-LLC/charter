@@ -80,3 +80,73 @@ func TestPP10Q18InspectionProducerBindingAndDenials(t *testing.T) {
 	pp10RequireGateState(t, fx, records.GateOpenCurrent)
 	pp10SurfaceRead(t, fx, s, 404)
 }
+
+// The legacy producer omitted GrantID even though its captured before image
+// contained the public grant. Resolution must not infer the internal row ID.
+func TestPP10Q18InspectionHistoricalIncompleteRefuses(t *testing.T) {
+	fx := newPP10ContinuityFixture(t)
+	var s pp10Surface
+	for _, x := range pp10AllSurfaces(t, fx) {
+		if x.ID == "I" {
+			s = x
+		}
+	}
+	ctx, tenant := fx.http.ctx, fx.http.e.tenant
+	h0, err := fx.serving.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	applied, err := json.Marshal(map[string]any{"grant_id": s.Grant, "revoked_at": nil})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := "legacy-incomplete-inspection-revoke"
+	tr := authority.TransitionPayload{Kind: "revoke", GrantTable: "synthetic_inspection_requests", ActorID: fx.http.e.users["erin"], IntentID: id, Applied: applied}
+	payload, err := json.Marshal(authority.IntentPayload{IntentID: id, Transition: tr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := fx.serving.Append(ctx, &authority.AppendRequest{Kind: authority.KindIntent, TenantID: tenant, ExpectedSlot: h0.SlotHead + 1, ExpectedAuthorityHead: h0.AuthorityHead, Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	h1, err := fx.serving.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain1, err := fx.serving.Chain(ctx, tenant, 0)
+	if err != nil || fx.serving.VerifyChain(chain1, h1) != nil {
+		t.Fatalf("legacy chain: %v", err)
+	}
+	pp10RequireGateState(t, fx, records.GateClosedTransition)
+	gate := records.NewAuthorityGate(fx.serving)
+	if err := gate.Startup(ctx); err != nil {
+		t.Fatal(err)
+	}
+	inspection, err := records.NewGatedSyntheticInspectionStore(ctx, fx.http.service, fx.http.fixture.readback, gate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inspection.ResolveOutstanding(ctx, tenant)
+	h2, err := fx.serving.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain2, err := fx.serving.Chain(ctx, tenant, 0)
+	if err != nil || fx.serving.VerifyChain(chain2, h2) != nil {
+		t.Fatalf("post-resolution chain: %v", err)
+	}
+	if h2.SlotHead != h1.SlotHead || len(h2.UnresolvedIntents) != 1 || len(chain2) != len(chain1) {
+		t.Fatal("incomplete legacy intent was resolved")
+	}
+	for i := range chain1 {
+		if chain1[i].Digest != chain2[i].Digest {
+			t.Fatal("legacy chain rewritten")
+		}
+	}
+	var revoked bool
+	if err := fx.http.e.st.DB.QueryRow(ctx, `SELECT revoked_at IS NOT NULL FROM synthetic_inspection_requests WHERE tenant_id=$1 AND grant_id=$2`, tenant, s.Grant).Scan(&revoked); err != nil || revoked {
+		t.Fatalf("legacy target mutated revoked=%t: %v", revoked, err)
+	}
+	pp10RequireGateState(t, fx, records.GateClosedTransition)
+	pp10SurfaceRead(t, fx, s, 503)
+}
