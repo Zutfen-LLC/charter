@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -223,6 +224,11 @@ type Server struct {
 	pub      ed25519.PublicKey
 	operator ed25519.PublicKey
 	tenants  map[string]*tenantState
+	lock     *os.File
+	closed   atomic.Bool
+	// testBeforeLock is a test-only seam for the retirement race: it runs
+	// before Append acquires s.mu. Production never installs it.
+	testBeforeLock func()
 }
 
 // Provision creates a fresh AC store: genesis, signing key under the
@@ -260,8 +266,20 @@ func Provision(dir, deploymentID string, operatorPub ed25519.PublicKey) (Genesis
 }
 
 // NewServer loads an existing store, rebuilding and re-validating every
-// tenant chain from the persisted bytes (tamper refusal at boot).
-func NewServer(dir string) (*Server, error) {
+// tenant chain from the persisted bytes (tamper refusal at boot). It also
+// takes the store's single-writer custody lock (E-h): a second live instance
+// refuses to start instead of serving stale state or accepting a conflicting
+// append at its own independently computed slot.
+func NewServer(dir string) (_ *Server, err error) {
+	lock, lerr := lockStore(dir)
+	if lerr != nil {
+		return nil, lerr
+	}
+	defer func() {
+		if err != nil {
+			_ = unlockStore(lock)
+		}
+	}()
 	body, err := os.ReadFile(filepath.Join(dir, "genesis.json"))
 	if err != nil {
 		return nil, fmt.Errorf("authority: genesis unavailable: %w", err)
@@ -280,7 +298,7 @@ func NewServer(dir string) (*Server, error) {
 	if pub == nil || operator == nil {
 		return nil, errors.New("authority: genesis keys malformed")
 	}
-	s := &Server{dir: dir, genesis: g, priv: priv, pub: pub, operator: operator, tenants: map[string]*tenantState{}}
+	s := &Server{dir: dir, genesis: g, priv: priv, pub: pub, operator: operator, tenants: map[string]*tenantState{}, lock: lock}
 	entries, err := os.ReadDir(filepath.Join(dir, "tenants"))
 	if err != nil {
 		return nil, err
@@ -772,8 +790,14 @@ func (st *tenantState) recordAt(position uint64) *Record {
 // Append is the mutating operation: peer auth, CAS, ingest, fsync and
 // read-back, all under the server lock (the linearization point).
 func (s *Server) Append(req *AppendRequest) (*Record, HeadInfo, error) {
+	if s.testBeforeLock != nil {
+		s.testBeforeLock()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed.Load() {
+		return nil, HeadInfo{}, s.retired()
+	}
 	st := s.tenant(req.TenantID)
 
 	servingLineage, err := s.authenticate(req, "append")
@@ -904,6 +928,9 @@ func (s *Server) authenticate(req *AppendRequest, op string) (Digest, error) {
 func (s *Server) Head(req *HeadRequest) (HeadInfo, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed.Load() {
+		return HeadInfo{}, s.retired()
+	}
 	st := s.tenant(req.TenantID)
 	lineage, err := s.authenticate(&AppendRequest{Peer: req.Peer, TenantID: req.TenantID, Kind: KindIntent}, "head")
 	if err != nil {
@@ -928,6 +955,9 @@ func (s *Server) Head(req *HeadRequest) (HeadInfo, error) {
 func (s *Server) Records(req *ChainRequest) ([]Record, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed.Load() {
+		return nil, s.retired()
+	}
 	st := s.tenant(req.TenantID)
 	if _, err := s.authenticate(&AppendRequest{Peer: req.Peer, TenantID: req.TenantID, Kind: KindIntent, Position: req.SinceSlot}, "record"); err != nil {
 		return nil, err
@@ -1040,8 +1070,38 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-// Serve runs the AC on a listener until closed.
-func (s *Server) Serve(ln net.Listener) error { return http.Serve(ln, s.Handler()) }
+// Serve runs the AC on a listener until closed. A retired server refuses to
+// start serving; the caller owns and stops the listener.
+func (s *Server) Serve(ln net.Listener) error {
+	if s.closed.Load() {
+		return net.ErrClosed
+	}
+	return http.Serve(ln, s.Handler())
+}
+
+func (s *Server) retired() error {
+	return &APIError{Code: "unavailable", Detail: "authority instance is retired"}
+}
+
+// Close retires the instance and releases the store's single-writer custody
+// lock. It sets the closed flag first, then waits for any in-flight append
+// under the server mutex, so no append can land after the lock is released.
+// Every subsequent append/head/chain call is refused. It is safe to call
+// more than once and does not close a listener the caller owns.
+func (s *Server) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.closed.Store(true)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lock == nil {
+		return nil
+	}
+	err := unlockStore(s.lock)
+	s.lock = nil
+	return err
+}
 
 // Genesis returns the pinned genesis identity.
 func (s *Server) Genesis() Genesis { return s.genesis }

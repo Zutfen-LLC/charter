@@ -45,6 +45,25 @@ var ErrFenceAppendUnresolved = errors.New("fence append outcome unresolved; tena
 // resolve it (exact retry and recovery ownership).
 var ErrFenceAppendForeign = errors.New("unresolved fence append owned by another control class")
 
+// ErrControlSlotOwned is returned before a marker is inserted when the AC
+// control slot is owned by a different operation. It is a definitive refusal:
+// the caller must not hold the tenant closed behind a marker that can never
+// resolve.
+var ErrControlSlotOwned = errors.New("authority control slot owned by another operation")
+
+// ErrFenceAppendStale is returned before a marker is inserted when the AC
+// head's next slot is not the caller's P0 slot.
+var ErrFenceAppendStale = errors.New("fence append expected slot is stale")
+
+// ErrFenceAppendActive is returned when the AC control slot already owns the
+// exact operation; the caller must adopt/classify the recorded request rather
+// than insert a second marker.
+var ErrFenceAppendActive = errors.New("control slot already owns this operation")
+
+// ErrFenceAppendDisplaced is returned when the fully verified chain proves
+// the P0 slot is occupied by a non-exact record, so the P0 can never land.
+var ErrFenceAppendDisplaced = errors.New("pending fence record slot displaced")
+
 // Fence resolution outcomes.
 const (
 	FenceResolvedExecuted    = "executed"
@@ -227,9 +246,12 @@ func ensurePending(ctx context.Context, ac FenceAC, m *FencePendingMarker) error
 	if err == nil {
 		err = errors.New("pending read-back mismatch")
 	}
-	found, _, _, verifyErr := classifyChain(context.WithoutCancel(ctx), ac, &pm)
+	found, _, headSlot, verifyErr := classifyChain(context.WithoutCancel(ctx), ac, &pm)
 	if verifyErr == nil && found {
 		return nil
+	}
+	if verifyErr == nil && headSlot >= p0.ExpectedSlot {
+		return fmt.Errorf("pending record slot displaced: %w", ErrFenceAppendDisplaced)
 	}
 	return fmt.Errorf("pending record not confirmed: %w: %w", err, ErrFenceAppendUnresolved)
 }
@@ -358,6 +380,9 @@ type FenceResolution struct {
 	Outcome string
 	Record  *authority.Record
 	Err     error
+	// Refusal preserves the actual typed refusal observed at the P1 attempt.
+	// It is diagnostic context, never proof of nonexecution.
+	Refusal error
 }
 
 // ResolveFencePending drives an unresolved fence marker to a terminal
@@ -403,6 +428,7 @@ func ResolveFencePending(ctx context.Context, ac FenceAC, m *FencePendingMarker,
 	if err := ensurePending(resolveCtx, ac, m); err != nil {
 		return FenceResolution{Outcome: FenceResolvedUnresolved, Err: err}
 	}
+	var lastRefusal error
 	for attempt := 0; attempt < FenceResolveAttempts; attempt++ {
 		if attempt > 0 {
 			select {
@@ -415,12 +441,13 @@ func ResolveFencePending(ctx context.Context, ac FenceAC, m *FencePendingMarker,
 			return FenceResolution{Outcome: FenceResolvedUnresolved, Err: fmt.Errorf("fence pending marker request malformed: %w", ErrFenceAppendUnresolved)}
 		}
 		if probe == nil || probe() != nil {
-			return FenceResolution{Outcome: FenceResolvedUnresolved, Err: ErrFenceAppendUnresolved}
+			return FenceResolution{Outcome: FenceResolvedUnresolved, Err: ErrFenceAppendUnresolved, Refusal: lastRefusal}
 		}
 		rec, _, err := ac.Append(resolveCtx, req)
 		if err == nil {
 			return FenceResolution{Outcome: FenceResolvedExecuted, Record: rec}
 		}
+		lastRefusal = err
 		// Classify against the fully verified chain: the original (or a
 		// concurrent same-identity re-drive) may have landed — the retry's
 		// CAS is stale against OUR record — or a conflicting record may
@@ -431,13 +458,101 @@ func ResolveFencePending(ctx context.Context, ac FenceAC, m *FencePendingMarker,
 				return FenceResolution{Outcome: FenceResolvedExecuted, Record: exact}
 			}
 			if headSlot >= m.ExpectedSlot {
-				return FenceResolution{Outcome: FenceResolvedNotExecuted, Err: err}
+				return FenceResolution{Outcome: FenceResolvedNotExecuted, Err: err, Refusal: err}
+			}
+			if authority.IsDeterministicAdmissionRefusal(err) {
+				// The request bytes are content-deterministically refused and
+				// the verified chain shows no execution/conflict. Abandon the
+				// operation by occupying its exact slot with the explicit
+				// clear; the producer's own classification is propagated.
+				res := AbandonFencePending(resolveCtx, ac, m, "admission_refused")
+				res.Refusal = err
+				return res
 			}
 		}
 		// Ambiguous, or a typed refusal without chain movement: retry. A
 		// typed refusal with an unmoved chain is content-deterministic, but
 		// claiming irrevocable nonexecution without the chain-conflict
 		// proof would weaken the invariant, so the marker is retained.
+	}
+	return FenceResolution{Outcome: FenceResolvedUnresolved, Err: ErrFenceAppendUnresolved, Refusal: lastRefusal}
+}
+
+// AbandonFencePending drives a pending operation to a terminal NOT_EXECUTED
+// disposition by occupying its exact expected P1 slot with an explicit
+// fence_pending_clear record. The clear and the delayed P1 are two CAS
+// candidates for the same slot: exactly one can win.
+//
+//   - the clear wins: P1 can never linearize (append-only, exact slot CAS),
+//     so the result is NOT_EXECUTED;
+//   - the exact P1 wins: the verified chain proves EXECUTED;
+//   - another record wins: the verified chain proves displacement, also
+//     NOT_EXECUTED;
+//   - the chain cannot be verified or the clear cannot be attempted: the
+//     marker is retained and the result is UNRESOLVED (fail closed).
+//
+// The reason is an operator assertion recorded for audit; the proof is the
+// clear's occupation of the slot, not the reason text.
+func AbandonFencePending(ctx context.Context, ac FenceAC, m *FencePendingMarker, reason string) FenceResolution {
+	resolveCtx := context.WithoutCancel(ctx)
+	executed, exact, slot, err := classifyChain(resolveCtx, ac, m)
+	if err == nil && executed {
+		return FenceResolution{Outcome: FenceResolvedExecuted, Record: exact}
+	}
+	if err == nil && slot >= m.ExpectedSlot {
+		return FenceResolution{Outcome: FenceResolvedNotExecuted}
+	}
+	if err != nil {
+		return FenceResolution{Outcome: FenceResolvedUnresolved, Err: err}
+	}
+	if reason == "" {
+		reason = "admission_refused"
+	}
+	payload, perr := json.Marshal(authority.FencePendingClearPayload{ControlClass: m.Kind, OpID: m.OpID, Generation: m.Generation, Reason: reason})
+	if perr != nil {
+		return FenceResolution{Outcome: FenceResolvedUnresolved, Err: perr}
+	}
+	for attempt := 0; attempt < FenceResolveAttempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-time.After(FenceResolveDelay):
+			case <-resolveCtx.Done():
+			}
+		}
+		h, herr := ac.Head(resolveCtx, m.TenantID)
+		if herr != nil {
+			return FenceResolution{Outcome: FenceResolvedUnresolved, Err: herr}
+		}
+		if h.SlotHead+1 != m.ExpectedSlot {
+			executed, exact, slot, cerr := classifyChain(resolveCtx, ac, m)
+			if cerr == nil && executed {
+				return FenceResolution{Outcome: FenceResolvedExecuted, Record: exact}
+			}
+			if cerr == nil && slot >= m.ExpectedSlot {
+				return FenceResolution{Outcome: FenceResolvedNotExecuted}
+			}
+			return FenceResolution{Outcome: FenceResolvedUnresolved, Err: ErrFenceAppendUnresolved}
+		}
+		clearReq := &authority.AppendRequest{
+			Kind: authority.KindFencePendingClear, TenantID: m.TenantID, Payload: payload,
+			ExpectedSlot: m.ExpectedSlot, ExpectedAuthorityHead: h.AuthorityHead,
+			Admission: &authority.AdmissionBinding{Kind: m.Kind, ID: m.OpID, Generation: m.Generation},
+		}
+		if _, _, aerr := ac.Append(resolveCtx, clearReq); aerr == nil {
+			return FenceResolution{Outcome: FenceResolvedNotExecuted}
+		} else {
+			executed, exact, slot, cerr := classifyChain(resolveCtx, ac, m)
+			if cerr == nil && executed {
+				return FenceResolution{Outcome: FenceResolvedExecuted, Record: exact}
+			}
+			if cerr == nil && slot >= m.ExpectedSlot {
+				return FenceResolution{Outcome: FenceResolvedNotExecuted}
+			}
+			if authority.IsAmbiguousAppendError(aerr) {
+				continue
+			}
+			return FenceResolution{Outcome: FenceResolvedUnresolved, Err: aerr}
+		}
 	}
 	return FenceResolution{Outcome: FenceResolvedUnresolved, Err: ErrFenceAppendUnresolved}
 }
@@ -487,6 +602,23 @@ func RunFenceAppend(ctx context.Context, ac FenceAC, db *pgxpool.Pool, kind, opI
 	copyReq.Admission = &authority.AdmissionBinding{Kind: kind, ID: opID, Generation: generation}
 	copyReq.Peer = authority.PeerAuth{}
 	req = &copyReq
+	// Pre-admission exclusion (F3): the AC head is authoritative for control
+	// slot ownership. Refuse before inserting a marker that could never
+	// resolve. req.ExpectedSlot is now P1's slot; P0 is one below.
+	p0Slot := req.ExpectedSlot - 1
+	head, herr := ac.Head(ctx, req.TenantID)
+	if herr != nil {
+		return nil, herr
+	}
+	if head.ControlSlot.Kind != "" {
+		if head.ControlSlot.Kind == kind && head.ControlSlot.ID == opID && head.ControlSlot.Generation == generation {
+			return nil, fmt.Errorf("%w: %s %s gen %d stage %s", ErrFenceAppendActive, kind, opID, generation, head.ControlSlot.Stage)
+		}
+		return nil, fmt.Errorf("%w: %s %s gen %d stage %s", ErrControlSlotOwned, head.ControlSlot.Kind, head.ControlSlot.ID, head.ControlSlot.Generation, head.ControlSlot.Stage)
+	}
+	if head.SlotHead+1 != p0Slot {
+		return nil, fmt.Errorf("%w: P0 slot %d, AC next slot %d", ErrFenceAppendStale, p0Slot, head.SlotHead+1)
+	}
 	// Record the exact request content with the peer proofs excluded (each
 	// attempt re-signs; the server-side identity is the content). The field
 	// tags mirror AppendRequest's so the reconstruction is exact, and the
@@ -526,6 +658,11 @@ func RunFenceAppend(ctx context.Context, ac FenceAC, db *pgxpool.Pool, kind, opI
 		return ClearFencePending(clearCtx, db, req.TenantID, opID)
 	}
 	if err := ensurePending(ctx, ac, m); err != nil {
+		if errors.Is(err, ErrFenceAppendDisplaced) {
+			if clearErr := clear(); clearErr != nil {
+				return nil, fmt.Errorf("pending slot displaced but marker clear failed: %v", clearErr)
+			}
+		}
 		return nil, err
 	}
 	if probe == nil {
@@ -587,6 +724,26 @@ func RunFenceAppend(ctx context.Context, ac FenceAC, db *pgxpool.Pool, kind, opI
 			// The refusal stays wrapped in the error chain (%w) so callers
 			// can still extract the exact authenticated APIError.
 			return nil, fmt.Errorf("%s fence append refused (%w) but the chain could not be verified to exclude execution (marker retained): %w", kind, aerr, ErrFenceAppendUnresolved)
+		} else if authority.IsDeterministicAdmissionRefusal(aerr) {
+			// Content-deterministic refusal with a verified chain showing
+			// neither execution nor conflict: occupy P1's exact slot with
+			// the explicit clear and propagate the producer's disposition.
+			res := AbandonFencePending(classifyCtx, ac, m, "admission_refused")
+			res.Refusal = aerr
+			switch res.Outcome {
+			case FenceResolvedExecuted:
+				if clearErr := clear(); clearErr != nil {
+					return nil, fmt.Errorf("fence append landed but pending marker clear failed (marker retained; re-drive resolves it): %w", ErrFenceAppendUnresolved)
+				}
+				return res.Record, nil
+			case FenceResolvedNotExecuted:
+				if clearErr := clear(); clearErr != nil {
+					return nil, fmt.Errorf("fence append refused and abandoned but pending marker clear failed: %v (refusal: %v)", clearErr, aerr)
+				}
+				return nil, fmt.Errorf("%s fence append refused and abandoned: %w", kind, aerr)
+			default:
+				return nil, fmt.Errorf("%s fence append refused but abandonment could not be resolved (marker retained): %w: %w", kind, aerr, ErrFenceAppendUnresolved)
+			}
 		} else {
 			// A typed refusal with a verified chain that shows neither
 			// execution nor an irrevocable conflict: this ATTEMPT's refusal

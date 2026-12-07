@@ -28,3 +28,22 @@ func IsAmbiguousAppendError(err error) bool {
 	}
 	return true
 }
+
+// IsDeterministicAdmissionRefusal reports whether the AC refused a control
+// admission for a content-determined reason that the same request bytes will
+// always reproduce. It is the trigger for the explicit pending-clear exit:
+// transient CAS, peer, and availability refusals are deliberately excluded so
+// an ambiguous or retryable operation is never abandoned.
+func IsDeterministicAdmissionRefusal(err error) bool {
+	if err == nil {
+		return false
+	}
+	var api *APIError
+	if errors.As(err, &api) {
+		switch api.Code {
+		case "illegal", "binding_required":
+			return true
+		}
+	}
+	return false
+}
