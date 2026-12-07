@@ -177,11 +177,11 @@ func (s *Service) adoptPendingFence(ctx context.Context, tenant string) error {
 	res := records.ResolveFencePending(ctx, s.AC, m, probe)
 	switch res.Outcome {
 	case records.FenceResolvedExecuted:
-		if err := records.ClearFencePending(context.WithoutCancel(ctx), s.PG, tenant, m.OpID); err != nil {
+		if err := records.ClearFencePendingExact(context.WithoutCancel(ctx), s.PG, m); err != nil {
 			return fmt.Errorf("handoff: landed fence %s could not clear its pending marker: %w", m.OpID, err)
 		}
 	case records.FenceResolvedNotExecuted:
-		if err := records.ClearFencePending(context.WithoutCancel(ctx), s.PG, tenant, m.OpID); err != nil {
+		if err := records.ClearFencePendingExact(context.WithoutCancel(ctx), s.PG, m); err != nil {
 			return fmt.Errorf("handoff: unexecuted fence %s could not clear its pending marker: %w", m.OpID, err)
 		}
 	default:

@@ -473,3 +473,45 @@ func TestF04LaterStageContentMismatch(t *testing.T) {
 		t.Fatalf("mismatch mutated the admitted state: %+v %v", head.ControlSlot, err)
 	}
 }
+
+// TestF04CallerBindingConflict pins QUAL-2's binding check: a non-nil caller
+// admission binding that conflicts with the owner arguments is a typed
+// content mismatch, not silently overwritten.
+func TestF04CallerBindingConflict(t *testing.T) {
+	fx := newPP10ContinuityFixture(t)
+	ctx := fx.http.ctx
+	tenant := fx.http.e.tenant
+	h, err := fx.operator.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &authority.AppendRequest{Kind: authority.KindRecoveryAdmission, TenantID: tenant, Payload: f04JSON(t, authority.RecoveryAdmissionPayload{RecoveryID: "owner", Generation: 1, PriorLineage: h.ActiveLineage}), ExpectedSlot: h.SlotHead + 1, ExpectedAuthorityHead: h.AuthorityHead, Admission: &authority.AdmissionBinding{Kind: "recovery", ID: "other", Generation: 1}}
+	if _, err := records.RunFenceAppend(ctx, fx.operator, fx.guarded, "recovery", "owner", 1, req, func() error { return nil }); !errors.Is(err, records.ErrFenceAppendContentMismatch) {
+		t.Fatalf("caller binding conflict: %v", err)
+	}
+	m, err := records.PendingFence(ctx, fx.guarded, tenant)
+	if err != nil || m != nil {
+		t.Fatalf("marker inserted after binding conflict: %+v %v", m, err)
+	}
+}
+
+// TestF04ExactMarkerClearPreservesForeign pins QUAL-3: the owner clear must
+// not delete a marker with the same operation id but a different class or
+// generation.
+func TestF04ExactMarkerClearPreservesForeign(t *testing.T) {
+	fx := newPP10ContinuityFixture(t)
+	ctx := fx.http.ctx
+	tenant := fx.http.e.tenant
+	foreign := &records.FencePendingMarker{TenantID: tenant, Kind: "handoff", OpID: "shared", Generation: 2, ExpectedSlot: 5, ExpectedAuthorityHead: 3, Request: json.RawMessage(`{}`)}
+	if err := records.InsertFencePending(ctx, fx.guarded, foreign); err != nil {
+		t.Fatal(err)
+	}
+	owner := &records.FencePendingMarker{TenantID: tenant, Kind: "recovery", OpID: "shared", Generation: 1, ExpectedSlot: 4, ExpectedAuthorityHead: 2, Request: json.RawMessage(`{}`)}
+	if err := records.ClearFencePendingExact(ctx, fx.guarded, owner); err != nil {
+		t.Fatal(err)
+	}
+	m, err := records.PendingFence(ctx, fx.guarded, tenant)
+	if err != nil || m == nil || m.Kind != "handoff" || m.Generation != 2 {
+		t.Fatalf("foreign marker lost: %+v %v", m, err)
+	}
+}

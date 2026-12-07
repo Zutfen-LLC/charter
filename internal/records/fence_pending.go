@@ -211,6 +211,17 @@ func ClearFencePending(ctx context.Context, db *pgxpool.Pool, tenant, opID strin
 	return err
 }
 
+// ClearFencePendingExact removes only the exact owner marker: tenant, kind,
+// operation id, generation, expected slot and expected authority head must
+// all match. A foreign class or generation reusing the same operation id is
+// preserved.
+func ClearFencePendingExact(ctx context.Context, db *pgxpool.Pool, m *FencePendingMarker) error {
+	_, err := db.Exec(ctx, `DELETE FROM synthetic_fence_pending
+		WHERE tenant_id=$1 AND kind=$2 AND op_id=$3 AND generation=$4 AND expected_slot=$5 AND expected_authority_head=$6`,
+		m.TenantID, m.Kind, m.OpID, m.Generation, m.ExpectedSlot, m.ExpectedAuthorityHead)
+	return err
+}
+
 // markerAppend rebuilds the exact append request from the marker's recorded
 // content. The peer field is zeroed: the AC client re-signs each attempt,
 // and the server-side identity is the request content, not the nonce.
@@ -272,24 +283,43 @@ func ensurePending(ctx context.Context, ac FenceAC, m *FencePendingMarker) error
 }
 
 // recordedPendingRequest reconstructs the exact P0-recorded P1 request from a
-// fully verified chain. It is used by later-stage idempotent retries, where
-// the P0 is no longer the tail but remains immutable on the chain.
-func recordedPendingRequest(ctx context.Context, ac FenceAC, tenant, kind, opID string, generation uint64) (*FencePendingMarker, error) {
+// fully verified complete chain, bound to the exact P1 slot: the P0 must be
+// the record immediately before P1 and must embed a request whose expected
+// slot is P1. A historical same-owner P0 at an earlier slot is never selected.
+func recordedPendingRequest(ctx context.Context, ac FenceAC, tenant, kind, opID string, generation uint64, p1Slot uint64) (*FencePendingMarker, error) {
 	chain, err := ac.Chain(ctx, tenant, 0)
 	if err != nil {
 		return nil, err
 	}
+	head, err := ac.Head(ctx, tenant)
+	if err != nil {
+		return nil, err
+	}
+	if err := ac.VerifyChain(chain, head); err != nil {
+		return nil, err
+	}
+	if len(chain) == 0 || chain[0].Slot != 1 || chain[len(chain)-1].Slot != head.SlotHead {
+		return nil, errors.New("authority: pending chain is incomplete")
+	}
+	for i := 1; i < len(chain); i++ {
+		if chain[i].Slot != chain[i-1].Slot+1 {
+			return nil, errors.New("authority: pending chain has a slot gap")
+		}
+	}
+	if p1Slot < 2 {
+		return nil, nil
+	}
 	for i := range chain {
 		r := &chain[i]
-		if r.Kind != authority.KindFencePending || r.TenantID != tenant {
+		if r.Slot != p1Slot-1 || r.TenantID != tenant || r.Kind != authority.KindFencePending {
 			continue
 		}
 		var p authority.FencePendingPayload
 		if json.Unmarshal(r.Payload, &p) != nil {
-			continue
+			return nil, errors.New("pending record payload malformed")
 		}
-		if p.ControlClass != kind || p.OpID != opID || p.Generation != generation {
-			continue
+		if p.ControlClass != kind || p.OpID != opID || p.Generation != generation || p.Request.ExpectedSlot != p1Slot {
+			return nil, nil
 		}
 		body, err := json.Marshal(p.Request)
 		if err != nil {
@@ -667,6 +697,9 @@ func RunFenceAppend(ctx context.Context, ac FenceAC, db *pgxpool.Pool, kind, opI
 	if req == nil {
 		return nil, errors.New("fence append requires the exact request")
 	}
+	if req.Admission != nil && (req.Admission.Kind != kind || req.Admission.ID != opID || req.Admission.Generation != generation) {
+		return nil, fmt.Errorf("%w: caller admission binding conflicts with the owner identity", ErrFenceAppendContentMismatch)
+	}
 	// The caller supplied the P0 slot; P1 occupies the following slot.
 	copyReq := *req
 	copyReq.ExpectedSlot++
@@ -704,7 +737,7 @@ func RunFenceAppend(ctx context.Context, ac FenceAC, db *pgxpool.Pool, kind, opI
 	clear := func() error {
 		clearCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), FenceMarkerInsertTimeout)
 		defer cancel()
-		return ClearFencePending(clearCtx, db, req.TenantID, opID)
+		return ClearFencePendingExact(clearCtx, db, m)
 	}
 	// Pre-admission exclusion (F3): the AC head is authoritative for control
 	// slot ownership. Refuse before inserting a marker that could never
@@ -742,7 +775,7 @@ func RunFenceAppend(ctx context.Context, ac FenceAC, db *pgxpool.Pool, kind, opI
 				// owner marker is cleared (identity-conditional) before
 				// success; a clear failure is not reported as success.
 				executed, exact, _, cerr := classifyChain(ctx, ac, m)
-				recorded, rerr := recordedPendingRequest(ctx, ac, req.TenantID, kind, opID, generation)
+				recorded, rerr := recordedPendingRequest(ctx, ac, req.TenantID, kind, opID, generation, m.ExpectedSlot)
 				if rerr != nil {
 					return nil, rerr
 				}

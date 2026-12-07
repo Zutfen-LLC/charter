@@ -214,7 +214,7 @@ func (s *Service) adoptPendingFence(ctx context.Context, tenant string) (string,
 	res := records.ResolveFencePending(ctx, s.AC, m, probe)
 	switch res.Outcome {
 	case records.FenceResolvedExecuted:
-		if err := records.ClearFencePending(context.WithoutCancel(ctx), s.PG, tenant, m.OpID); err != nil {
+		if err := records.ClearFencePendingExact(context.WithoutCancel(ctx), s.PG, m); err != nil {
 			return "", 0, fmt.Errorf("recovery: landed admission %s could not clear its pending marker: %w", m.OpID, err)
 		}
 		var p authority.RecoveryAdmissionPayload
@@ -226,7 +226,7 @@ func (s *Service) adoptPendingFence(ctx context.Context, tenant string) (string,
 		}
 		return p.RecoveryID, p.Generation, nil
 	case records.FenceResolvedNotExecuted:
-		if err := records.ClearFencePending(context.WithoutCancel(ctx), s.PG, tenant, m.OpID); err != nil {
+		if err := records.ClearFencePendingExact(context.WithoutCancel(ctx), s.PG, m); err != nil {
 			return "", 0, fmt.Errorf("recovery: unexecuted admission %s could not clear its pending marker: %w", m.OpID, err)
 		}
 		detail := []byte("admission " + m.OpID + " not executed")
