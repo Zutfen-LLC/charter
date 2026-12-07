@@ -13,6 +13,128 @@ import (
 	"testing"
 )
 
+// Both writers reach the real link boundary before the winner proceeds. The
+// loser waits for complete winner finalization, then really observes EEXIST.
+func TestBaselineCustodyConcurrentFinalization(t *testing.T) {
+	for _, fault := range []string{"none", "unlink", "cleanup-sync"} {
+		t.Run(fault, func(t *testing.T) {
+			root := t.TempDir()
+			if e := os.Chmod(root, 0700); e != nil {
+				t.Fatal(e)
+			}
+			key := sha256.Sum256([]byte("race binding"))
+			data := []byte("inert race")
+			ready := make(chan struct{})
+			winnerDone := make(chan struct{})
+			result := make(chan error, 1)
+			winner := baselineCustody{root: root, hooks: &custodyHooks{beforeLink: func() { close(ready); <-winnerDone }}}
+			loserReady := make(chan struct{})
+			releaseWinner := make(chan struct{})
+			winner.hooks.beforeLink = func() { <-releaseWinner }
+			loser := baselineCustody{root: root, hooks: &custodyHooks{beforeLink: func() { close(loserReady); <-winnerDone }}}
+			reached := false
+			eexist := false
+			loser.hooks.afterLink = func(e error) { eexist = e == syscall.EEXIST }
+			if fault == "unlink" {
+				loser.hooks.unlink = func(dir int, name string) error { reached = true; return syscall.EIO }
+			}
+			if fault == "cleanup-sync" {
+				loser.hooks.cleanupSync = func(dir int) error { reached = true; return syscall.EIO }
+			}
+			go func() { close(ready); result <- winner.put(key, data) }()
+			<-ready
+			// Wait until the winner has created its pending file by requiring the loser
+			// to reach its own link barrier before releasing either publication.
+			go func() { <-loserReady; close(releaseWinner) }()
+			go func() {
+				if e := <-result; e != nil {
+					result <- e
+				} else {
+					result <- nil
+				}
+				close(winnerDone)
+			}()
+			err := loser.put(key, data)
+			winErr := <-result
+			if winErr != nil {
+				t.Fatalf("winner: %v", winErr)
+			}
+			if !eexist {
+				t.Fatal("real EEXIST not reached")
+			}
+			if fault == "none" && err != nil {
+				t.Fatalf("repeat: %v", err)
+			}
+			if fault != "none" && (!reached || err != errBaselineCustody) {
+				t.Fatalf("fault not propagated: reached=%v err=%v", reached, err)
+			}
+			if fault == "none" {
+				entries, e := os.ReadDir(root)
+				if e != nil || len(entries) != 1 || entries[0].Name() != custodyName(key) {
+					t.Fatalf("entries: %v %v", entries, e)
+				}
+			}
+		})
+	}
+}
+
+func TestBaselineCustodyCloseFailures(t *testing.T) {
+	for _, kind := range []string{"read-file", "root-walk", "directory"} {
+		t.Run(kind, func(t *testing.T) {
+			root := t.TempDir()
+			if e := os.Chmod(root, 0700); e != nil {
+				t.Fatal(e)
+			}
+			key := sha256.Sum256([]byte("close binding"))
+			plain := baselineCustody{root: root}
+			if e := plain.put(key, []byte("inert")); e != nil {
+				t.Fatal(e)
+			}
+			reached := false
+			s := baselineCustody{root: root, hooks: &custodyHooks{afterClose: func(label string) error {
+				if label == kind {
+					reached = true
+					return syscall.EIO
+				}
+				return nil
+			}}}
+			_, err := s.read(key)
+			if !reached || err != errBaselineCustody {
+				t.Fatalf("close failure not propagated: reached=%v err=%v", reached, err)
+			}
+		})
+	}
+}
+
+func TestBaselineCustodyPutFinalizationFailures(t *testing.T) {
+	for _, fault := range []string{"readback", "read-file", "directory", "pending-file"} {
+		t.Run(fault, func(t *testing.T) {
+			root := t.TempDir()
+			if e := os.Chmod(root, 0700); e != nil {
+				t.Fatal(e)
+			}
+			key := sha256.Sum256([]byte("put fault"))
+			hits := 0
+			hooks := &custodyHooks{}
+			if fault == "readback" {
+				hooks.beforeRead = func() error { hits++; return syscall.EIO }
+			} else {
+				hooks.afterClose = func(label string) error {
+					if label == fault {
+						hits++
+						return syscall.EIO
+					}
+					return nil
+				}
+			}
+			err := (baselineCustody{root: root, hooks: hooks}).put(key, []byte("inert"))
+			if hits != 1 || err != errBaselineCustody {
+				t.Fatalf("fault not propagated exactly once: hits=%d err=%v", hits, err)
+			}
+		})
+	}
+}
+
 func TestBaselineCustodyFreshRepeatConflict(t *testing.T) {
 	root := t.TempDir()
 	if err := os.Chmod(root, 0700); err != nil {
