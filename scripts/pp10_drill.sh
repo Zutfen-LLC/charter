@@ -344,7 +344,7 @@ for group in groups:
     subprocess.run(['docker', 'exec', pgb, 'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-U', 'charter', '-d', 'charter', '-c', sql], stdout=subprocess.DEVNULL, check=True)
 for role in payload['roles']:
     name, password, group = role['name'], role['password'], role.get('group')
-    if not re.fullmatch(r'charter_syn_[a-z0-9_]+', name) or not re.fullmatch(r'[a-zA-Z0-9]+', password):
+    if not re.fullmatch(r'charter_syn_[a-z0-9_]+', name) or not re.fullmatch(r'[a-zA-Z0-9_-]+', password):
         raise SystemExit('invalid synthetic login metadata')
     if group not in (None, 'charter_synthetic_inspection', 'charter_synthetic_recovery'):
         raise SystemExit('invalid synthetic group')
