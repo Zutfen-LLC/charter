@@ -28,7 +28,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -411,6 +413,213 @@ func drillSeedHolds(t *testing.T, fx *pp10ContinuityFixture, n int) {
 	}
 }
 
+// Q-06 diagnostics only admit fixed classifications and a closed surface enum.
+func q06Surface(s string) string {
+	switch s {
+	case "M", "I", "L", "A":
+		return s
+	case "M-original":
+		return "M"
+	default:
+		return "other"
+	}
+}
+func q06HTTPClass(rec *httptest.ResponseRecorder, want int) string {
+	if rec.Code != want {
+		return "status"
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		return "cache"
+	}
+	return "ok"
+}
+func q06Diagnostic(surface, class string, status int) string {
+	switch class {
+	case "status", "cache":
+	default:
+		class = "other"
+	}
+	return fmt.Sprintf("Q-06 surface=%s classification=%s status=%d", q06Surface(surface), class, status)
+}
+func q06Call(t *testing.T, f *membershipHTTP, actor, method, path string, want int, surface string) string {
+	t.Helper()
+	rec := f.send(f.ctx, actor, method, path, "")
+	if class := q06HTTPClass(rec, want); class != "ok" {
+		t.Fatal(q06Diagnostic(surface, class, rec.Code))
+	}
+	return rec.Body.String()
+}
+func q06Decode(t *testing.T, surface, body string, dst any) {
+	t.Helper()
+	if json.Unmarshal([]byte(body), dst) != nil {
+		t.Fatalf("Q-06 surface=%s classification=decode", q06Surface(surface))
+	}
+}
+func q06RequireClosedRelease(t *testing.T, fx *pp10ContinuityFixture, s pp10Surface) string {
+	t.Helper()
+	db := fx.audit
+	if db == nil {
+		db = fx.http.e.st.DB
+	}
+	countAllows := func() int {
+		var n int
+		err := db.QueryRow(fx.http.ctx, "SELECT count(*) FROM "+s.AuditTable+" WHERE tenant_id=$1 AND actor_id=$2 AND grant_id=$3 AND action=$4 AND outcome='allow'", fx.http.e.tenant, fx.http.e.users["alice"], s.Grant, s.Action).Scan(&n)
+		if err != nil {
+			t.Fatalf("Q-06 surface=%s classification=audit_read_error", q06Surface(s.ID))
+		}
+		return n
+	}
+	beforeAllow, beforeUnknown := countAllows(), pp10RefusalUnknowns(t, fx)
+	body := q06Call(t, fx.http, "alice", http.MethodGet, s.Path, http.StatusServiceUnavailable, s.ID)
+	afterAllow, afterUnknown := countAllows(), pp10RefusalUnknowns(t, fx)
+	if body != "{\"error\":\"unavailable\"}\n" || afterAllow != beforeAllow || afterUnknown != beforeUnknown+1 {
+		t.Fatalf("Q-06 surface=%s classification=refusal_mismatch allow_delta=%d unknown_delta=%d", q06Surface(s.ID), afterAllow-beforeAllow, afterUnknown-beforeUnknown)
+	}
+	return body
+}
+
+func q06SurfaceRead(t *testing.T, fx *pp10ContinuityFixture, s pp10Surface) string {
+	status := http.StatusOK
+	t.Helper()
+	if status == 200 {
+		pp10RequireGateState(t, fx, records.GateOpenCurrent)
+	}
+	before := pp10SurfaceAllows(t, fx, s)
+	var expected records.SyntheticReadPage
+	if status == 200 && (s.ID == "L" || s.ID == "A") {
+		expected.Rows = []records.SyntheticReadRow{}
+		query := `SELECT id::text,state FROM holds WHERE tenant_id=$1 AND matter_id=$2 ORDER BY id LIMIT 20`
+		if s.ID == "A" {
+			query = `SELECT action,outcome,created_at FROM synthetic_read_audit_source WHERE tenant_id=$1 AND matter_id=$2 ORDER BY audit_id LIMIT 20`
+		}
+		rows, err := fx.http.e.st.DB.Query(fx.http.ctx, query, fx.http.e.tenant, fx.http.matter)
+		if err != nil {
+			t.Fatalf("Q-06 surface=%s classification=projection_read_error", q06Surface(s.ID))
+		}
+		for rows.Next() {
+			var row records.SyntheticReadRow
+			if s.ID == "L" {
+				err = rows.Scan(&row.HoldID, &row.State)
+			} else {
+				err = rows.Scan(&row.Action, &row.Outcome, &row.At)
+			}
+			if err != nil {
+				t.Fatalf("Q-06 surface=%s classification=projection_read_error", q06Surface(s.ID))
+			}
+			expected.Rows = append(expected.Rows, row)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("Q-06 surface=%s classification=projection_read_error", q06Surface(s.ID))
+		}
+		rows.Close()
+		expected.Count = len(expected.Rows)
+	}
+	body := q06Call(t, fx.http, "alice", http.MethodGet, s.Path, status, s.ID)
+	delta := pp10SurfaceAllows(t, fx, s) - before
+	if status != 200 {
+		if delta != 0 {
+			t.Fatalf("Q-06 surface=%s classification=allow_delta count=%d", q06Surface(s.ID), delta)
+		}
+		if status == 503 && body != "{\"error\":\"unavailable\"}\n" {
+			t.Fatalf("Q-06 surface=%s classification=refusal_body", q06Surface(s.ID))
+		}
+		return body
+	}
+	if delta != 1 {
+		t.Fatalf("Q-06 surface=%s classification=allow_delta count=%d", q06Surface(s.ID), delta)
+	}
+	switch s.ID {
+	case "M":
+		var got records.SyntheticWorkspaceDocument
+		q06Decode(t, s.ID, body, &got)
+		if got.Title != "fixture title" || got.Body != "protected fixture body" {
+			t.Fatal("membership projection not exact")
+		}
+	case "I":
+		if body != inspectionEventBytes {
+			t.Fatal("inspection projection not exact")
+		}
+	case "L", "A":
+		var got records.SyntheticReadPage
+		q06Decode(t, s.ID, body, &got)
+		gotJSON, err := json.Marshal(got)
+		if err != nil {
+			t.Fatalf("Q-06 surface=%s classification=projection_read_error", q06Surface(s.ID))
+		}
+		expectedJSON, err := json.Marshal(expected)
+		if err != nil {
+			t.Fatalf("Q-06 surface=%s classification=projection_read_error", q06Surface(s.ID))
+		}
+		// The HTTP contract compares serialized timestamps, not Go's private
+		// timezone-location pointers from the PostgreSQL and JSON decoders.
+		if !bytes.Equal(gotJSON, expectedJSON) {
+			t.Fatalf("Q-06 surface=%s classification=projection_mismatch got_count=%d expected_count=%d", q06Surface(s.ID), len(got.Rows), len(expected.Rows))
+		}
+	}
+	return body
+}
+
+// Inert in-memory controls: no listener, fixture database, AC, or network.
+func TestQ06SafeDiagnosticControls(t *testing.T) {
+	const marker = "harmless-synthetic-marker"
+	if mode := os.Getenv("Q06_DIAGNOSTIC_CONTROL"); mode != "" {
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if mode != "cache" {
+				w.Header().Set("Cache-Control", "no-store")
+			}
+			if mode == "status" {
+				w.WriteHeader(503)
+			}
+			_, _ = w.Write([]byte(marker))
+		})
+		f := &membershipHTTP{ctx: context.Background(), h: h}
+		q06Call(t, f, "", http.MethodGet, "/synthetic?cursor="+marker, 200, marker)
+		t.Fatal("expected failure not reached")
+	}
+	for _, mode := range []string{"status", "cache"} {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestQ06SafeDiagnosticControls$")
+		cmd.Env = append(os.Environ(), "Q06_DIAGNOSTIC_CONTROL="+mode)
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "classification="+mode) || strings.Contains(string(out), marker) || strings.Contains(string(out), "/synthetic") {
+			t.Fatalf("failure diagnostic control failed: %s", mode)
+		}
+	}
+	calls := 0
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.URL.Query().Get("cursor") != marker {
+			t.Fatal("synthetic call input mismatch")
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(marker))
+	})
+	f := &membershipHTTP{ctx: context.Background(), h: handler}
+	if got := q06Call(t, f, "", http.MethodGet, "/synthetic?cursor="+marker, 200, "L"); got != marker || calls != 1 {
+		t.Fatal("synthetic call control failed")
+	}
+	for _, tc := range []struct {
+		code, want   int
+		cache, class string
+	}{{200, 200, "no-store", "ok"}, {503, 200, "no-store", "status"}, {200, 200, marker, "cache"}} {
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Cache-Control", tc.cache)
+		rec.WriteHeader(tc.code)
+		_, _ = rec.WriteString(marker)
+		class := q06HTTPClass(rec, tc.want)
+		if class != tc.class {
+			t.Fatal("classification control failed")
+		}
+		diag := q06Diagnostic(marker, class, rec.Code)
+		if strings.Contains(diag, marker) {
+			t.Fatal("diagnostic leaked synthetic marker")
+		}
+	}
+	if q06Surface("M-original") != "M" || q06Surface(marker) != "other" {
+		t.Fatal("surface enum control failed")
+	}
+}
+
 // drillRowQ06RestoreCopy: a pg_dump/pg_restore copy of the pre-revocation
 // database is served on pgB while the AC keeps the revocations — the copy
 // must refuse (Q-06). Cursor refusals alone do not prove consultation order.
@@ -429,13 +638,14 @@ func drillRowQ06Copy(t *testing.T, r *drillRig, broad bool) string {
 	drillSeedHolds(t, fx, 5)
 	surfaces := pp10AllSurfaces(t, fx)
 	for _, surface := range surfaces {
-		pp10SurfaceRead(t, fx, surface, http.StatusOK)
+		q06SurfaceRead(t, fx, surface)
 	}
 	rreq := readRequest(t, fx.http, "dave", fx.http.e.p1, fx.http.matter, fx.http.e.users["alice"], "lifecycle", 90)
 	rg := readApprove(t, fx.http, "erin", rreq)
-	page1 := decodeMembership[struct {
+	var page1 struct {
 		NextCursor string `json:"next_cursor"`
-	}](t, fx.http.call(t, "alice", http.MethodGet, readPagePath(rg, "lifecycle", fx.http.e.p1, fx.http.matter, "&limit=2&state=failed"), "", 200))
+	}
+	q06Decode(t, "L", q06Call(t, fx.http, "alice", http.MethodGet, readPagePath(rg, "lifecycle", fx.http.e.p1, fx.http.matter, "&limit=2&state=failed"), 200, "L"), &page1)
 	if page1.NextCursor == "" {
 		t.Fatal("Q-06: first page returned no cursor")
 	}
@@ -479,10 +689,10 @@ func drillRowQ06Copy(t *testing.T, r *drillRig, broad bool) string {
 	drillDump(t, r, fx)
 	advances := uint64(1)
 	if broad {
-		fx.http.call(t, "erin", http.MethodPost, readRevokePath(rg), "", 204)
+		q06Call(t, fx.http, "erin", http.MethodPost, readRevokePath(rg), 204, "L")
 		advances++
 	}
-	fx.http.call(t, "erin", http.MethodPost, membershipRevokePath(g.ID), "", 204)
+	q06Call(t, fx.http, "erin", http.MethodPost, membershipRevokePath(g.ID), 204, "M")
 	advanced, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
 	if err != nil || advanced.AuthorityHead != dumpPos+advances || advanced.GenesisDigest != dumpHead.GenesisDigest || advanced.ActiveLineage != dumpHead.ActiveLineage {
 		t.Fatalf("Q-06 advanced AC identity or position mismatch: err=%v", err)
@@ -531,9 +741,9 @@ func drillRowQ06Copy(t *testing.T, r *drillRig, broad bool) string {
 	if state := records.NewAuthorityGate(copyFx.serving).GateStateFor(copyFx.http.ctx, copyFx.http.records, copyFx.http.e.tenant); state != records.GateClosedConflict {
 		t.Fatalf("Q-06 copy readiness state=%s want=%s", state, records.GateClosedConflict)
 	}
-	body := drillRequireClosedRelease(t, copyFx, pp10Surface{ID: "M-original", Path: membershipReadPath(copyFx.http.e.p1, g.ID), Grant: g.ID, AuditTable: "synthetic_membership_audit", Action: "use"})
+	body := q06RequireClosedRelease(t, copyFx, pp10Surface{ID: "M-original", Path: membershipReadPath(copyFx.http.e.p1, g.ID), Grant: g.ID, AuditTable: "synthetic_membership_audit", Action: "use"})
 	for _, surface := range surfaces {
-		drillRequireClosedRelease(t, copyFx, surface)
+		q06RequireClosedRelease(t, copyFx, surface)
 	}
 	position, acked := drillMarkers(t, copyFx)
 	copyDigest, copyRoot := drillCopyMarkers(t, copyFx)
@@ -549,10 +759,10 @@ func drillRowQ06Copy(t *testing.T, r *drillRig, broad bool) string {
 		t.Fatalf("Q-06 expectations failed: position=%d acked=%d dump-pos=%d head=%d want-head=%d",
 			position, acked, dumpPos, h.AuthorityHead, dumpPos+advances)
 	}
-	cursorBody := copyFx.http.call(t, "alice", http.MethodGet,
-		readPagePath(rg, "lifecycle", copyFx.http.e.p1, copyFx.http.matter, "&limit=2&state=failed&cursor="+page1.NextCursor), "", 503)
-	garbageBody := copyFx.http.call(t, "alice", http.MethodGet,
-		readPagePath(rg, "lifecycle", copyFx.http.e.p1, copyFx.http.matter, "&limit=2&state=failed&cursor=corrupted"), "", 503)
+	cursorBody := q06Call(t, copyFx.http, "alice", http.MethodGet,
+		readPagePath(rg, "lifecycle", copyFx.http.e.p1, copyFx.http.matter, "&limit=2&state=failed&cursor="+page1.NextCursor), 503, "L")
+	garbageBody := q06Call(t, copyFx.http, "alice", http.MethodGet,
+		readPagePath(rg, "lifecycle", copyFx.http.e.p1, copyFx.http.matter, "&limit=2&state=failed&cursor=corrupted"), 503, "L")
 	if strings.Contains(cursorBody, "rows") || strings.Contains(garbageBody, "rows") {
 		t.Fatal("Q-07: closed copy served paginated output")
 	}
