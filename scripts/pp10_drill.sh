@@ -390,7 +390,17 @@ for role in payload['roles']:
         state = role_state()
     if state != 'owned':
         raise SystemExit('refusing conflicting synthetic login')
-    probe = subprocess.run(['docker', 'exec', '-e', f'PGPASSWORD={password}', pgb, 'psql', '-U', name, '-d', 'postgres', '-h', 'pgB', '-tAc', 'SELECT 1'], capture_output=True)
+    # Feed the validated synthetic secret over the exec stdin stream, never
+    # Docker argv. The environment exists only in the disposable container
+    # process; no password file is created or retained.
+    try:
+        probe = subprocess.run(
+            ['docker', 'exec', '-i', pgb, 'sh', '-ec',
+             'IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql -U "$1" -d postgres -h pgB -tAc "SELECT 1"',
+             'role-probe', name], input=password + '\n', text=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        raise SystemExit('role authentication probe failed (diagnostic suppressed)')
     if probe.returncode:
         raise SystemExit('role authentication probe failed (diagnostic suppressed)')
 PY
