@@ -229,6 +229,11 @@ func (s *Service) adoptPendingFence(ctx context.Context, tenant string) (string,
 		if err := records.ClearFencePending(context.WithoutCancel(ctx), s.PG, tenant, m.OpID); err != nil {
 			return "", 0, fmt.Errorf("recovery: unexecuted admission %s could not clear its pending marker: %w", m.OpID, err)
 		}
+		detail := []byte("admission " + m.OpID + " not executed")
+		if res.Refusal != nil {
+			detail = []byte("admission " + m.OpID + " refused: " + res.Refusal.Error())
+		}
+		_ = s.audit(context.WithoutCancel(ctx), tenant, "refusal", "deny", detail)
 		return "", 0, nil
 	}
 	return "", 0, fmt.Errorf("recovery: admission %s append outcome unresolved; tenant held closed: %w", m.OpID, records.ErrFenceAppendUnresolved)
