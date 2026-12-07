@@ -874,18 +874,33 @@ func (p *pp10AppendOrder) RoundTrip(request *http.Request) (*http.Response, erro
 	case authority.KindLineageFence:
 		contender = authority.KindRecoveryAdmission
 	}
+	// A fence_pending (P0) record belongs to the control class named in its
+	// payload: it is held exactly like that class's own append (the winner's
+	// P0 passes once both classes have arrived; the contender's P0 waits for
+	// the winner so its CAS loss is deterministic). Without this mapping the
+	// P0 slips past the barrier and takes the shared slot while the winner
+	// is parked, inverting the row's contended ordering.
+	if appendRequest.Kind == authority.KindFencePending {
+		var fp authority.FencePendingPayload
+		if err := json.Unmarshal(appendRequest.Payload, &fp); err == nil && fp.ControlClass != "" {
+			appendRequest.Kind = authority.Kind(fp.ControlClass)
+		}
+	}
 	if appendRequest.Kind != p.winner && appendRequest.Kind != contender {
 		return p.base.RoundTrip(request)
 	}
-	p.arrived <- appendRequest.Kind
 	p.mu.Lock()
 	if p.requests == nil {
 		p.requests = make(map[authority.Kind]authority.AppendRequest)
 	}
-	if p.count < 2 {
+	if _, counted := p.requests[appendRequest.Kind]; !counted {
 		p.requests[appendRequest.Kind] = appendRequest
+		p.count++
+		// Signal each contended class exactly once: the P0 companion and the
+		// class's own append both map to the class, and the consumers count
+		// exactly one arrival per class.
+		p.arrived <- appendRequest.Kind
 	}
-	p.count++
 	if p.count == 2 {
 		close(p.both)
 	}
@@ -1096,7 +1111,9 @@ func pp10Q29ResolutionFirst(t *testing.T, r *drillRig) {
 		t.Fatalf("Q-29 fresh admission after terminal cancel: %v", err)
 	}
 	freshOwner, err := resolved.operator.Head(resolved.http.ctx, resolved.http.e.tenant)
-	if err != nil || freshOwner.SlotHead != beforeFresh.SlotHead+1 || freshOwner.ControlSlot.Kind != "recovery" || freshOwner.ControlSlot.ID != resolveID || freshOwner.ControlSlot.Generation != resolveGen {
+	// The fresh admission's control record is the second record of its atomic
+	// acquisition (its fence_pending companion holds the intermediate slot).
+	if err != nil || freshOwner.SlotHead != beforeFresh.SlotHead+2 || freshOwner.ControlSlot.Kind != "recovery" || freshOwner.ControlSlot.ID != resolveID || freshOwner.ControlSlot.Generation != resolveGen {
 		t.Fatalf("Q-29 fresh admission owner/slot readback failed: %v", err)
 	}
 	lineageDrillSurfaces(t, resolved, surfaces, http.StatusServiceUnavailable)

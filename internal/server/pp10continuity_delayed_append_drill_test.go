@@ -259,7 +259,11 @@ func pp10DelayedAppendRow(t *testing.T, r *drillRig) string {
 				if oerr != nil {
 					t.Fatal(oerr)
 				}
-				if owned.ControlSlot.Kind != "recovery" || owned.ControlSlot.ID != id || owned.ControlSlot.Generation != generation || owned.SlotHead != hRef.SlotHead+1 || owned.AuthorityHead != hRef.AuthorityHead {
+				// The admission takes the control slot as the second record of its
+				// own atomic acquisition: its fence_pending (P0) companion holds the
+				// intermediate slot, so the owning readback sits exactly two slots
+				// past the freshly read head.
+				if owned.ControlSlot.Kind != "recovery" || owned.ControlSlot.ID != id || owned.ControlSlot.Generation != generation || owned.SlotHead != hRef.SlotHead+2 || owned.AuthorityHead != hRef.AuthorityHead {
 					t.Fatal("actual admission did not acquire the sole exact next control slot")
 				}
 			}
