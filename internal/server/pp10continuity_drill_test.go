@@ -519,11 +519,13 @@ func drillRowQ07CursorOrdering(t *testing.T, r *drillRig) string {
 // drillRowQ27PartitionDrain: the AC host is partitioned while an admitted
 // authority write stays prepared/in-doubt beyond 5 s. Closure is observed,
 // the drain refuses positive proof while the transaction is in doubt, and
-// recovery completes only after positive termination.
+// recovery is then driven using a declaration in a live-engine fixture;
+// that declaration does not prove engine resumption exclusion.
 func drillRowQ27PartitionDrain(t *testing.T, r *drillRig) string {
 	fx := newPP10DrillFixture(t, r, r.lineage)
 	req := fx.http.propose(t)
 	g := fx.http.grant(t, req)
+	surfaces := pp10AllSurfaces(t, fx)
 	// The in-doubt writer holds the fixture's search path so the prepared
 	// statement targets the fixture schema like the serving pools do.
 	connCfg, cerr := pgx.ParseConfig(os.Getenv("CHARTER_TEST_DATABASE_URL"))
@@ -556,11 +558,9 @@ func drillRowQ27PartitionDrain(t *testing.T, r *drillRig) string {
 	// Closure is observed beyond the 5 s window: every release across the
 	// window fails closed with the sanitized 503.
 	partitionStart := time.Now()
-	var partitionBody string
 	for time.Since(partitionStart) < 6*time.Second {
-		partitionBody = fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
-		if strings.Contains(partitionBody, "protected fixture body") {
-			t.Fatalf("Q-27 partition closure broken: %s", partitionBody)
+		for _, surface := range surfaces {
+			drillRequireClosedRelease(t, fx, surface)
 		}
 	}
 	if time.Since(partitionStart) < 5*time.Second {
@@ -576,6 +576,24 @@ func drillRowQ27PartitionDrain(t *testing.T, r *drillRig) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	beforeUnproven, err := fx.operator.Chain(fx.http.ctx, fx.http.e.tenant, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforePosition, beforeAck := drillMarkers(t, fx)
+	if _, err := svc.Drain(fx.http.ctx, fx.http.e.tenant, rid, recovery.DrainOptions{
+		OldLineageDigest: fx.lineage.Digest(), Evidence: json.RawMessage(`{"network":"isolated"}`),
+	}); err == nil {
+		t.Fatal("Q-27: recovery drain accepted isolation without positive proof")
+	}
+	afterUnproven, err := fx.operator.Chain(fx.http.ctx, fx.http.e.tenant, 0)
+	if err != nil || !reflect.DeepEqual(beforeUnproven, afterUnproven) {
+		t.Fatalf("Q-27: unproven recovery changed the authority chain: %v", err)
+	}
+	position, ack := drillMarkers(t, fx)
+	if position != beforePosition || ack != beforeAck {
+		t.Fatal("Q-27: unproven recovery changed PostgreSQL authority markers")
+	}
 	drainOpts := recovery.DrainOptions{
 		OldLineageDigest: fx.lineage.Digest(), EngineTerminated: true, TerminationVerified: true,
 		Evidence: json.RawMessage(`{"declared_by":"controller","engine":"terminated","old_pool":"stopped"}`),
@@ -583,9 +601,8 @@ func drillRowQ27PartitionDrain(t *testing.T, r *drillRig) string {
 	if _, err := svc.Drain(fx.http.ctx, fx.http.e.tenant, rid, drainOpts); err == nil {
 		t.Fatal("Q-27: drain accepted positive proof with a prepared transaction outstanding")
 	}
-	// Positive termination with a known outcome: the transaction did not
-	// apply. The drain accepts, the recovery completes, and the grant
-	// still serves its exact projection.
+	// With a declared termination (not physically established in this live
+	// fixture), resolve the prepared transaction without applying its update.
 	if _, err := conn.Exec(fx.http.ctx, "ROLLBACK PREPARED 'drill-q27'"); err != nil {
 		t.Fatalf("rollback prepared: %v", err)
 	}
@@ -676,6 +693,7 @@ func drillRowQ35HandoffACKLoss(t *testing.T, r *drillRig) string {
 	fx := newPP10DrillFixture(t, r, r.lineage)
 	req := fx.http.propose(t)
 	g := fx.http.grant(t, req)
+	surfaces := pp10AllSurfaces(t, fx)
 	next, err := authority.GenerateLineageKey()
 	if err != nil {
 		t.Fatal(err)
@@ -703,10 +721,43 @@ func drillRowQ35HandoffACKLoss(t *testing.T, r *drillRig) string {
 		t.Fatal("Q-35: handoff completed despite injected ACK loss")
 	}
 	handoff.AckFault = nil
+	owned, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil || owned.ControlSlot.Kind != "handoff" || owned.ControlSlot.ID == "" || owned.ControlSlot.Generation == 0 {
+		t.Fatalf("Q-35: missing exact handoff owner after grant: head=%+v err=%v", owned.ControlSlot, err)
+	}
+	chain, err := fx.operator.Chain(fx.http.ctx, fx.http.e.tenant, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	matched := 0
+	var ownedGrant authority.Record
+	var ownedGrantPayload authority.LineageGrantPayload
+	for _, rec := range chain {
+		if rec.Kind != authority.KindLineageGrant {
+			continue
+		}
+		var grant authority.LineageGrantPayload
+		if err := json.Unmarshal(rec.Payload, &grant); err != nil {
+			t.Fatal(err)
+		}
+		if grant.HandoffID == owned.ControlSlot.ID && grant.Generation == owned.ControlSlot.Generation && grant.FencedLineage == fx.lineage.Digest() && grant.NewLineage == next.Digest() {
+			matched++
+			ownedGrant, ownedGrantPayload = rec, grant
+		}
+	}
+	if matched != 1 {
+		t.Fatalf("Q-35: exact owned lineage grant count=%d, want 1", matched)
+	}
 	// The AC host restarts: the durable store keeps the fence and grant.
 	drillSignal(t, r, "restart-ac", "")
 	drillWait(t, r, "restart-ac")
-	fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
+	afterRestart, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil || !reflect.DeepEqual(afterRestart.ControlSlot, owned.ControlSlot) {
+		t.Fatalf("Q-35: exact handoff owner changed across AC restart: err=%v", err)
+	}
+	for _, surface := range surfaces {
+		drillRequireClosedRelease(t, fx, surface)
+	}
 	// A successor handoff cannot win the H-owned precompletion slot.
 	successor, err := authority.GenerateLineageKey()
 	if err != nil {
@@ -715,10 +766,48 @@ func drillRowQ35HandoffACKLoss(t *testing.T, r *drillRig) string {
 	if err := fx.handoff.Handoff(fx.http.ctx, fx.http.e.tenant, fx.lineage.Digest(), successor.Digest(), ev); err == nil {
 		t.Fatal("Q-35: successor handoff won the precompletion slot")
 	}
+	recoverySvc, err := recovery.NewService(fx.operator, fx.guarded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := recoverySvc.Admission(fx.http.ctx, fx.http.e.tenant); err == nil {
+		t.Fatal("Q-35: successor recovery won the precompletion slot")
+	}
+	stillOwned, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil || !reflect.DeepEqual(stillOwned.ControlSlot, owned.ControlSlot) {
+		t.Fatalf("Q-35: successor attempts changed the exact owner: err=%v", err)
+	}
 	// The same owner retries with exact proof: the acknowledgment resumes
 	// and the handoff completes.
 	if err := fx.handoff.RetryAcknowledgment(fx.http.ctx, fx.http.e.tenant); err != nil {
 		t.Fatalf("Q-35 same-owner retry: %v", err)
+	}
+	completeHead, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil || completeHead.ControlSlot.Kind != "" {
+		t.Fatalf("Q-35: completion did not clear owner: err=%v", err)
+	}
+	chain, err = fx.operator.Chain(fx.http.ctx, fx.http.e.tenant, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	terminals := 0
+	for _, rec := range chain {
+		if rec.Kind != authority.KindLineageHandoffComplete {
+			continue
+		}
+		var terminal authority.LineageHandoffCompletePayload
+		if err := json.Unmarshal(rec.Payload, &terminal); err != nil {
+			t.Fatal(err)
+		}
+		if terminal.HandoffID == owned.ControlSlot.ID && terminal.Generation == owned.ControlSlot.Generation {
+			terminals++
+			if terminal.GrantPosition != ownedGrant.Position || terminal.GrantDigest != ownedGrant.Digest || terminal.ReceiptDigest != ownedGrantPayload.ReceiptDigest || terminal.AuditID != ownedGrantPayload.AuditID || terminal.TargetImage != ownedGrantPayload.TargetImage {
+				t.Fatal("Q-35: terminal does not bind exact owned grant and receipt/audit tuple")
+			}
+		}
+	}
+	if terminals != 1 {
+		t.Fatalf("Q-35: exact owned terminal count=%d, want 1", terminals)
 	}
 	newFx := drillRetarget(t, r, fx, next)
 	served := newFx.http.call(t, "alice", http.MethodGet, membershipReadPath(newFx.http.e.p1, g.ID), "", 200)
