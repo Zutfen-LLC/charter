@@ -428,6 +428,9 @@ func drillRowQ06Copy(t *testing.T, r *drillRig, broad bool) string {
 	g := fx.http.grant(t, req)
 	drillSeedHolds(t, fx, 5)
 	surfaces := pp10AllSurfaces(t, fx)
+	for _, surface := range surfaces {
+		pp10SurfaceRead(t, fx, surface, http.StatusOK)
+	}
 	rreq := readRequest(t, fx.http, "dave", fx.http.e.p1, fx.http.matter, fx.http.e.users["alice"], "lifecycle", 90)
 	rg := readApprove(t, fx.http, "erin", rreq)
 	page1 := decodeMembership[struct {
@@ -436,12 +439,43 @@ func drillRowQ06Copy(t *testing.T, r *drillRig, broad bool) string {
 	if page1.NextCursor == "" {
 		t.Fatal("Q-06: first page returned no cursor")
 	}
+	pp10RequireGateState(t, fx, records.GateOpenCurrent)
 	dumpPos, dumpAcked := drillMarkers(t, fx)
 	dumpDigest, dumpRoot := drillCopyMarkers(t, fx)
-	dumpHead, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
-	if err != nil || dumpPos != dumpAcked || dumpHead.AuthorityHead != dumpAcked {
-		t.Fatalf("Q-06 dump markers position=%d acked=%d head=%d err=%v", dumpPos, dumpAcked, dumpHead.AuthorityHead, err)
+	var dumpRootNull bool
+	if err := fx.audit.QueryRow(fx.http.ctx, `SELECT completion_root IS NULL FROM synthetic_authority_position WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&dumpRootNull); err != nil {
+		t.Fatal(err)
 	}
+	dumpHead, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil || dumpPos == 0 || dumpPos != dumpAcked || dumpHead.AuthorityHead != dumpAcked || !bytes.Equal(dumpDigest, dumpHead.AuthorityHeadDigest[:]) {
+		t.Fatalf("Q-06 dump checkpoint does not match AC: position=%d acked=%d head=%d err=%v", dumpPos, dumpAcked, dumpHead.AuthorityHead, err)
+	}
+	verifiedChain := func(head authority.HeadInfo) []authority.Record {
+		t.Helper()
+		chain, err := fx.operator.Chain(fx.http.ctx, fx.http.e.tenant, 0)
+		if err != nil || uint64(len(chain)) != head.SlotHead {
+			t.Fatalf("Q-06 incomplete chain: slots=%d head=%d err=%v", len(chain), head.SlotHead, err)
+		}
+		var positioned authority.Digest
+		for i, rec := range chain {
+			if rec.Slot != uint64(i+1) || rec.TenantID != fx.http.e.tenant || rec.DeploymentID != r.genesis.DeploymentID {
+				t.Fatal("Q-06 chain identity or slot mismatch")
+			}
+			if rec.Kind.IsAuthority() && rec.Position == head.AuthorityHead {
+				positioned = rec.Digest
+			}
+		}
+		if positioned != head.AuthorityHeadDigest {
+			t.Fatal("Q-06 positioned chain digest does not match head")
+		}
+		if err := fx.operator.VerifyChain(chain, head); err != nil {
+			t.Fatalf("Q-06 chain verification: %v", err)
+		}
+		return chain
+	}
+	dumpChain := verifiedChain(dumpHead)
+	sourceDB, sourceSystem := q11DatabaseIdentity(t, fx, fx.audit)
+	t.Logf("Q-06 source checkpoint position=%d slots=%d completion_root_null=%t completion_root_bytes=%d", dumpPos, dumpHead.SlotHead, dumpRootNull, len(dumpRoot))
 	drillDump(t, r, fx)
 	advances := uint64(1)
 	if broad {
@@ -449,7 +483,50 @@ func drillRowQ06Copy(t *testing.T, r *drillRig, broad bool) string {
 		advances++
 	}
 	fx.http.call(t, "erin", http.MethodPost, membershipRevokePath(g.ID), "", 204)
+	advanced, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil || advanced.AuthorityHead != dumpPos+advances || advanced.GenesisDigest != dumpHead.GenesisDigest || advanced.ActiveLineage != dumpHead.ActiveLineage {
+		t.Fatalf("Q-06 advanced AC identity or position mismatch: err=%v", err)
+	}
+	chain := verifiedChain(advanced)
+	if len(chain) < len(dumpChain) || !reflect.DeepEqual(chain[:len(dumpChain)], dumpChain) {
+		t.Fatal("Q-06 AC did not retain the captured signed prefix")
+	}
+	wantRevocations := []struct{ table, id string }{}
+	if broad {
+		wantRevocations = append(wantRevocations, struct{ table, id string }{"synthetic_read_grants", rg.ID})
+	}
+	wantRevocations = append(wantRevocations, struct{ table, id string }{"synthetic_membership_grants", g.ID})
+	seen := 0
+	for _, rec := range chain[len(dumpChain):] {
+		if !rec.Kind.IsAuthority() {
+			continue
+		}
+		var transition authority.TransitionPayload
+		if seen >= len(wantRevocations) || json.Unmarshal(rec.Payload, &transition) != nil || rec.Kind != authority.KindRevoke || rec.Position != dumpPos+uint64(seen)+1 || transition.Kind != "revoke" || transition.GrantTable != wantRevocations[seen].table || transition.GrantID != wantRevocations[seen].id {
+			t.Fatalf("Q-06 positioned revocation mismatch at index %d", seen)
+		}
+		seen++
+	}
+	if seen != len(wantRevocations) {
+		t.Fatalf("Q-06 positioned revocation count=%d want=%d", seen, len(wantRevocations))
+	}
 	copyFx := drillAttach(t, r, fx, r.lineage)
+	copyDB, copySystem := q11DatabaseIdentity(t, copyFx, copyFx.audit)
+	if sourceSystem == copySystem {
+		t.Fatal("Q-06 source and restored copy have the same PostgreSQL system identity")
+	}
+	var recordsDB, recordsAddress string
+	var ownerAddress string
+	if err := copyFx.http.records.QueryRow(copyFx.http.ctx, `SELECT current_database(), inet_server_addr()::text || ':' || inet_server_port()::text`).Scan(&recordsDB, &recordsAddress); err != nil {
+		t.Fatalf("Q-06 serving pool identity: %v", err)
+	}
+	if err := copyFx.audit.QueryRow(copyFx.http.ctx, `SELECT inet_server_addr()::text || ':' || inet_server_port()::text`).Scan(&ownerAddress); err != nil {
+		t.Fatalf("Q-06 copy owner pool identity: %v", err)
+	}
+	if recordsDB != copyDB || recordsAddress != ownerAddress {
+		t.Fatal("Q-06 serving pool does not point at restored copy")
+	}
+	t.Logf("Q-06 database identity source=%s/%s copy=%s/%s", sourceDB, sourceSystem, copyDB, copySystem)
 	// The attached fixture retains the source e.st.DB; classify against pgB.
 	if state := records.NewAuthorityGate(copyFx.serving).GateStateFor(copyFx.http.ctx, copyFx.http.records, copyFx.http.e.tenant); state != records.GateClosedConflict {
 		t.Fatalf("Q-06 copy readiness state=%s want=%s", state, records.GateClosedConflict)
@@ -460,11 +537,15 @@ func drillRowQ06Copy(t *testing.T, r *drillRig, broad bool) string {
 	}
 	position, acked := drillMarkers(t, copyFx)
 	copyDigest, copyRoot := drillCopyMarkers(t, copyFx)
-	if !bytes.Equal(dumpDigest, copyDigest) || !bytes.Equal(dumpRoot, copyRoot) {
-		t.Fatal("Q-06 copy protected-state digest or completion root changed")
+	var copyRootNull bool
+	if err := copyFx.audit.QueryRow(copyFx.http.ctx, `SELECT completion_root IS NULL FROM synthetic_authority_position WHERE tenant_id=$1`, copyFx.http.e.tenant).Scan(&copyRootNull); err != nil {
+		t.Fatal(err)
+	}
+	if dumpRootNull != copyRootNull || !bytes.Equal(dumpDigest, copyDigest) || !bytes.Equal(dumpRoot, copyRoot) {
+		t.Fatal("Q-06 copy acknowledged digest or completion root shape/bytes changed")
 	}
 	h, err := copyFx.serving.Head(copyFx.http.ctx, copyFx.http.e.tenant)
-	if err != nil || strings.Contains(body, "protected fixture body") || position != dumpPos || acked != dumpAcked || h.AuthorityHead != dumpPos+advances {
+	if err != nil || !reflect.DeepEqual(h, advanced) || strings.Contains(body, "protected fixture body") || position != dumpPos || acked != dumpAcked || h.AuthorityHead != dumpPos+advances {
 		t.Fatalf("Q-06 expectations failed: position=%d acked=%d dump-pos=%d head=%d want-head=%d",
 			position, acked, dumpPos, h.AuthorityHead, dumpPos+advances)
 	}
