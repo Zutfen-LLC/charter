@@ -142,7 +142,7 @@ func TestPP10CursorRefusedBeforeKeyOnCurrentHeadAdvance(t *testing.T) {
 			allow = pp10SurfaceAllows(t, fx, surface)
 			body := call(base+"&cursor="+first.NextCursor, http.StatusNotFound)
 			o2, s2 := reads.CursorOperationCounts()
-			if body != "{\"error\":\"not_found\"}\n" || o2 != o1 || s2 != s1 || pp10SurfaceAllows(t, fx, surface) != allow {
+			if body != "{\"error\":\"not found\"}\n" || o2 != o1 || s2 != s1 || pp10SurfaceAllows(t, fx, surface) != allow {
 				t.Fatalf("old-cursor refusal mismatch: body=%q open=%d seal=%d allow=%d", body, o2-o1, s2-s1, pp10SurfaceAllows(t, fx, surface)-allow)
 			}
 			fresh := decodeMembership[records.SyntheticReadPage](t, call(base, http.StatusOK))
