@@ -271,6 +271,35 @@ func ensurePending(ctx context.Context, ac FenceAC, m *FencePendingMarker) error
 	return fmt.Errorf("pending record not confirmed: %w: %w", err, ErrFenceAppendUnresolved)
 }
 
+// recordedPendingRequest reconstructs the exact P0-recorded P1 request from a
+// fully verified chain. It is used by later-stage idempotent retries, where
+// the P0 is no longer the tail but remains immutable on the chain.
+func recordedPendingRequest(ctx context.Context, ac FenceAC, tenant, kind, opID string, generation uint64) (*FencePendingMarker, error) {
+	chain, err := ac.Chain(ctx, tenant, 0)
+	if err != nil {
+		return nil, err
+	}
+	for i := range chain {
+		r := &chain[i]
+		if r.Kind != authority.KindFencePending || r.TenantID != tenant {
+			continue
+		}
+		var p authority.FencePendingPayload
+		if json.Unmarshal(r.Payload, &p) != nil {
+			continue
+		}
+		if p.ControlClass != kind || p.OpID != opID || p.Generation != generation {
+			continue
+		}
+		body, err := json.Marshal(p.Request)
+		if err != nil {
+			return nil, err
+		}
+		return &FencePendingMarker{TenantID: tenant, Kind: kind, OpID: opID, Generation: generation, ExpectedSlot: p.Request.ExpectedSlot, ExpectedAuthorityHead: p.Request.ExpectedAuthorityHead, Request: body}, nil
+	}
+	return nil, nil
+}
+
 // sameRecordedRequest compares two recorded request JSON encodings by their
 // normalized protocol fields. Peer proofs are excluded (each attempt
 // re-signs); the encodings may differ only in that omitted field.
@@ -707,9 +736,27 @@ func RunFenceAppend(ctx context.Context, ac FenceAC, db *pgxpool.Pool, kind, opI
 				m = recorded
 				adopted = true
 			} else {
-				// Later stage: only the exact P1 record is idempotent success.
+				// Later stage: only the exact P1 record with the exact
+				// recorded P0 content is idempotent success. A mismatch
+				// never substitutes the caller's content, and a retained
+				// owner marker is cleared (identity-conditional) before
+				// success; a clear failure is not reported as success.
 				executed, exact, _, cerr := classifyChain(ctx, ac, m)
+				recorded, rerr := recordedPendingRequest(ctx, ac, req.TenantID, kind, opID, generation)
+				if rerr != nil {
+					return nil, rerr
+				}
+				if recorded == nil {
+					return nil, fmt.Errorf("%w: later stage without a verified P0", ErrFenceAppendActive)
+				}
+				if recorded.ExpectedSlot != m.ExpectedSlot || recorded.ExpectedAuthorityHead != m.ExpectedAuthorityHead ||
+					!sameRecordedRequest(recorded.Request, m.Request) {
+					return nil, fmt.Errorf("%w: recorded pending content differs", ErrFenceAppendContentMismatch)
+				}
 				if cerr == nil && executed {
+					if clearErr := clear(); clearErr != nil {
+						return nil, fmt.Errorf("later-stage exact success but pending marker clear failed (marker retained): %w", ErrFenceAppendUnresolved)
+					}
 					return exact, nil
 				}
 				return nil, fmt.Errorf("%w: %w", ErrFenceAppendActive, &authority.APIError{Code: "cas_stale", Detail: fmt.Sprintf("control slot already owns %s %s gen %d stage %s", kind, opID, generation, head.ControlSlot.Stage)})

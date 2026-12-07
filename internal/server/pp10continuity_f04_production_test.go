@@ -414,3 +414,62 @@ func TestF04SameOwnerContentMismatch(t *testing.T) {
 		t.Fatalf("mismatch mutated the pending state: %+v %v", head.ControlSlot, err)
 	}
 }
+
+// TestF04LaterStageExactRetryClearsMarker pins QUAL-3: a later-stage exact
+// retry must clear a retained owner marker before reporting success.
+func TestF04LaterStageExactRetryClearsMarker(t *testing.T) {
+	fx := newPP10ContinuityFixture(t)
+	ctx := fx.http.ctx
+	tenant := fx.http.e.tenant
+	h, err := fx.operator.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding := &authority.AdmissionBinding{Kind: "recovery", ID: "later", Generation: 1}
+	p1 := authority.AppendRequest{Kind: authority.KindRecoveryAdmission, TenantID: tenant, Payload: f04JSON(t, authority.RecoveryAdmissionPayload{RecoveryID: "later", Generation: 1, PriorLineage: h.ActiveLineage}), ExpectedSlot: h.SlotHead + 2, ExpectedAuthorityHead: h.AuthorityHead, Admission: binding}
+	req := p1
+	req.ExpectedSlot = h.SlotHead + 1
+	if _, err := records.RunFenceAppend(ctx, fx.operator, fx.guarded, "recovery", "later", 1, &req, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	marker := &records.FencePendingMarker{TenantID: tenant, Kind: "recovery", OpID: "later", Generation: 1, ExpectedSlot: p1.ExpectedSlot, ExpectedAuthorityHead: p1.ExpectedAuthorityHead, Request: f04JSON(t, p1)}
+	if err := records.InsertFencePending(ctx, fx.guarded, marker); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := records.RunFenceAppend(ctx, fx.operator, fx.guarded, "recovery", "later", 1, &req, func() error { return nil }); err != nil {
+		t.Fatalf("later-stage exact retry: %v", err)
+	}
+	m, err := records.PendingFence(ctx, fx.guarded, tenant)
+	if err != nil || m != nil {
+		t.Fatalf("marker not cleared: %+v %v", m, err)
+	}
+}
+
+// TestF04LaterStageContentMismatch pins QUAL-2's later-stage branch: a
+// different expected authority head or payload is a typed content mismatch,
+// not an idempotent success.
+func TestF04LaterStageContentMismatch(t *testing.T) {
+	fx := newPP10ContinuityFixture(t)
+	ctx := fx.http.ctx
+	tenant := fx.http.e.tenant
+	h, err := fx.operator.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding := &authority.AdmissionBinding{Kind: "recovery", ID: "later-mismatch", Generation: 1}
+	p1 := authority.AppendRequest{Kind: authority.KindRecoveryAdmission, TenantID: tenant, Payload: f04JSON(t, authority.RecoveryAdmissionPayload{RecoveryID: "later-mismatch", Generation: 1, PriorLineage: h.ActiveLineage}), ExpectedSlot: h.SlotHead + 2, ExpectedAuthorityHead: h.AuthorityHead, Admission: binding}
+	req := p1
+	req.ExpectedSlot = h.SlotHead + 1
+	if _, err := records.RunFenceAppend(ctx, fx.operator, fx.guarded, "recovery", "later-mismatch", 1, &req, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	bad := req
+	bad.Payload = f04JSON(t, authority.RecoveryAdmissionPayload{RecoveryID: "different", Generation: 1, PriorLineage: h.ActiveLineage})
+	if _, err := records.RunFenceAppend(ctx, fx.operator, fx.guarded, "recovery", "later-mismatch", 1, &bad, func() error { return nil }); !errors.Is(err, records.ErrFenceAppendContentMismatch) {
+		t.Fatalf("later-stage content mismatch: %v", err)
+	}
+	head, err := fx.operator.Head(ctx, tenant)
+	if err != nil || head.ControlSlot.Stage != "admitted" || head.ControlSlot.ID != "later-mismatch" {
+		t.Fatalf("mismatch mutated the admitted state: %+v %v", head.ControlSlot, err)
+	}
+}
