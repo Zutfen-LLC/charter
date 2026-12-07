@@ -1,32 +1,58 @@
 """Offline execution controls for the actual hosted CI Bash run blocks."""
 
+import hashlib
 import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / '.github/workflows/ci.yml'
 
 
-def workflow_run(name):
-    text = WORKFLOW.read_text()
-    match = re.search(r'^      - name: ' + re.escape(name) + r'\n(.*?)(?=^      - name: |\Z)', text, re.M | re.S)
-    if not match:
-        raise AssertionError(f'missing unique workflow step: {name}')
-    step = match.group(1)
-    run = re.search(r'^        run: (.*)$', step, re.M)
-    if not run:
-        raise AssertionError(f'missing run block: {name}')
-    if run.group(1) != '|':
-        return run.group(1) + '\n'
-    lines = step[run.end() + 1:].splitlines()
-    if not lines or any(line and not line.startswith('          ') for line in lines):
-        raise AssertionError(f'invalid run indentation: {name}')
-    return '\n'.join(line[10:] for line in lines) + '\n'
+# This is a finite admission contract, not a YAML parser. It pins every byte
+# outside the two literal bodies, including job/step identity, ubuntu-latest,
+# absence of inherited defaults, and both step shell declarations. Any other
+# workflow edit requires deliberate review and updating this digest.
+SKELETON_SHA256 = 'c20fde7840df542452737d73821f7e80de45f1798cfd8c21843d768b0fd7bc63'
+
+
+def workflow_run(name, text=None):
+    if name not in ('Format', 'Go tests'):
+        raise AssertionError('unsupported workflow step')
+    text = WORKFLOW.read_text() if text is None else text
+    # The predecessor's Format is a single plain scalar. Admit only this
+    # exact historical spelling and map it to the equivalent literal body.
+    text = text.replace('      - name: Format\n        run: test -z "$(gofmt -l .)"\n',
+                        '      - name: Format\n        run: |\n          test -z "$(gofmt -l .)"\n')
+    blocks = {}
+    skeleton = text
+    for target in ('Format', 'Go tests'):
+        pattern = (r'(?m)(^      - name: ' + re.escape(target) +
+                   r'\n(?:^        [^\n]*\n)*?^        run: \|\n)'
+                   r'((?:^          [^\n]*\n|^\n)*)')
+        matches = list(re.finditer(pattern, skeleton))
+        if len(matches) != 1 or not matches[0].group(2):
+            raise AssertionError(f'missing or ambiguous workflow step: {target}')
+        match = matches[0]
+        blocks[target] = (match.group(1), match.group(2))
+        skeleton = skeleton[:match.start(2)] + '          __BODY__\n' + skeleton[match.end(2):]
+    if hashlib.sha256(skeleton.encode()).hexdigest() != SKELETON_SHA256:
+        raise AssertionError('unsupported workflow structure or shell configuration')
+    header, body = blocks[name]
+    # Derive mode from the admitted step configuration, never its name.
+    shell_lines = re.findall(r'^        shell: (.*)$', header, re.M)
+    if shell_lines == []:
+        argv = ['/bin/bash', '-e']
+    elif shell_lines == ['bash']:
+        argv = ['/bin/bash', '--noprofile', '--norc', '-e', '-o', 'pipefail']
+    else:
+        raise AssertionError('unsupported step shell')
+    return ''.join(line[10:] if line.strip() else line for line in body.splitlines(keepends=True)), argv
 
 
 class HostedStatus(unittest.TestCase):
@@ -62,15 +88,12 @@ exit "${REPORT_EXIT:-0}"
                 file = binary / command
                 file.write_text(body)
                 file.chmod(0o755)
+            body, argv = workflow_run(name)
             script = root / 'workflow-step.sh'
-            script.write_text(workflow_run(name))
+            script.write_text(body)
             env = {'PATH': f'{binary}:/usr/bin:/bin', 'COMMANDS': str(commands),
                    'TMPDIR': directory, **{k: str(v) for k, v in faults.items()}}
-            # GitHub's unspecified Linux shell is bash -e; explicit bash also
-            # supplies --noprofile --norc and -o pipefail.
-            argv = ['/bin/bash', '-e', str(script)] if name == 'Format' else [
-                '/bin/bash', '--noprofile', '--norc', '-e', '-o', 'pipefail', str(script)]
-            result = subprocess.run(argv, cwd=ROOT, env=env, capture_output=True, text=True, timeout=10)
+            result = subprocess.run(argv + [str(script)], cwd=ROOT, env=env, capture_output=True, text=True, timeout=10)
             calls = commands.read_text().splitlines() if commands.exists() else []
             return result, calls
 
@@ -105,6 +128,38 @@ exit "${REPORT_EXIT:-0}"
 
     def test_report_failure_preserves_exact_status(self):
         self.check_go(43, 'report go_status=0 packages=present', REPORT_EXIT=43)
+
+    def test_combined_failure_precedence(self):
+        self.check_go(41, 'report go_status=41 packages=present', TEST_EXIT=41, REPORT_EXIT=43)
+
+    def test_selector_and_shell_drift_refused_before_launch(self):
+        text = WORKFLOW.read_text()
+        mutations = {
+            'wrong job': text.replace('  test:\n', '  other:\n', 1),
+            'duplicate job': text.replace('  test:\n', '  test:\n    runs-on: ubuntu-latest\n  test:\n', 1),
+            'duplicate format': text.replace('      - name: Vet\n', '      - name: Format\n        run: |\n          true\n      - name: Vet\n', 1),
+            'duplicate other job': text + '  other:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Go tests\n        run: |\n          true\n',
+            'workflow defaults': text.replace('jobs:\n', 'defaults:\n  run:\n    shell: sh\njobs:\n', 1),
+            'job defaults': text.replace('    runs-on: ubuntu-latest\n', '    runs-on: ubuntu-latest\n    defaults:\n      run:\n        shell: sh\n', 1),
+            'runner shape': text.replace('runs-on: ubuntu-latest', 'runs-on: [ubuntu-latest]', 1),
+            'step shell': text.replace('        shell: bash\n', '        shell: sh\n', 1),
+            'format explicit shell': text.replace('      - name: Format\n', '      - name: Format\n        shell: bash\n', 1),
+            'quoted name': text.replace('name: Format\n', 'name: "Format"\n', 1),
+            'alternate scalar': text.replace('        run: |\n', '        run: |-\n', 1),
+        }
+        for label, mutated in mutations.items():
+            with self.subTest(label=label), mock.patch.object(Path, 'read_text', return_value=mutated), mock.patch('subprocess.run') as launch:
+                with self.assertRaises(AssertionError):
+                    self.run_step('Format')
+                launch.assert_not_called()
+
+    def test_literal_metadata_tokens_are_body_not_steps(self):
+        text = WORKFLOW.read_text().replace('      - name: Go tests\n        shell: bash\n        run: |\n',
+            '      - name: Go tests\n        shell: bash\n        run: |\n          # shell: sh; name: Go tests\n', 1)
+        body, argv = workflow_run('Go tests', text)
+        self.assertIn('# shell: sh; name: Go tests\n', body)
+        self.assertEqual(argv, ['/bin/bash', '--noprofile', '--norc', '-e', '-o', 'pipefail'])
+        self.assertEqual(workflow_run('Format', text)[1], ['/bin/bash', '-e'])
 
 
 if __name__ == '__main__':
