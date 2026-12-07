@@ -172,6 +172,18 @@ func pp10Q16PhysicalCopy(t *testing.T, r *drillRig) string {
 		t.Fatal(err)
 	}
 	check("attestation")
+	// The positive barriers keep serving logins disabled until completed
+	// requalification; guarded observations do not readmit drained logins.
+	head, err := copyFx.operator.Head(copyFx.http.ctx, copyFx.http.e.tenant)
+	if err != nil || !head.RecoveryActive || head.ControlSlot.Kind != "recovery" || head.ControlSlot.ID != id || head.ControlSlot.Generation != generation {
+		t.Fatalf("pre-completion recovery owner not active: err=%v", err)
+	}
+	for name, fx := range map[string]*pp10ContinuityFixture{"source": source, "restored": copyFx} {
+		if state := records.NewAuthorityGate(fx.serving).GateStateFor(fx.http.ctx, fx.guarded, fx.http.e.tenant); state == records.GateOpenCurrent {
+			t.Fatalf("pre-completion %s gate unexpectedly open", name)
+		}
+	}
+	check("pre-completion guarded observations")
 	if err := svc.Complete(copyFx.http.ctx, copyFx.http.e.tenant, id, generation); err != nil {
 		t.Fatal(err)
 	}
