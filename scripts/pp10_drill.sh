@@ -327,11 +327,15 @@ handle() {
       log "pgA rolled back to the pre-revocation data directory ($SNAP)"
       ;;
     dump)
-      python3 - "$W/markers/dump.payload" "$W/snaps/dump.custom" "$PGA" "$PGB" <<'PY'
+      python3 - "$W/markers/dump.payload" "$W/snaps/dump.custom" "$PGA" "$PGB" "$RUN_ID" <<'PY'
 import json, re, subprocess, sys
 payload = json.load(open(sys.argv[1]))
 out = sys.argv[2]
-pga, pgb = sys.argv[3:5]
+pga, pgb, run_id = sys.argv[3:6]
+if not re.fullmatch(r'[a-zA-Z0-9-]+', run_id):
+    raise SystemExit('invalid drill identity')
+role_owner = f'pp10 archive fixture: {run_id}'
+psql = ['docker', 'exec', '-i', pgb, 'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-U', 'charter', '-d', 'charter']
 schema = payload['schema']
 if not re.fullmatch(r'[a-z_][a-z0-9_]*', schema):
     raise SystemExit('invalid fixture schema')
@@ -344,15 +348,35 @@ for group in groups:
     subprocess.run(['docker', 'exec', pgb, 'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-U', 'charter', '-d', 'charter', '-c', sql], stdout=subprocess.DEVNULL, check=True)
 for role in payload['roles']:
     name, password, group = role['name'], role['password'], role.get('group')
-    if not re.fullmatch(r'charter_syn_[a-z0-9_]+', name) or not re.fullmatch(r'[a-zA-Z0-9_-]+', password):
+    if len(name) > 63 or not re.fullmatch(r'charter_syn_[a-z0-9_]+', name) or not re.fullmatch(r'[a-zA-Z0-9_-]+', password):
         raise SystemExit('invalid synthetic login metadata')
     if group not in (None, 'charter_synthetic_inspection', 'charter_synthetic_recovery'):
         raise SystemExit('invalid synthetic group')
-    grant = f' GRANT {group} TO {name};' if group else ''
-    sql = f"CREATE ROLE {name} LOGIN PASSWORD '{password}';{grant}"
-    created = subprocess.run(['docker', 'exec', '-i', pgb, 'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-U', 'charter', '-d', 'charter'], input=sql, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if created.returncode:
-        raise SystemExit('role provisioning failed (diagnostic suppressed)')
+    def role_state():
+        membership = 'count(*)=0' if group is None else (
+            f"count(*)=1 AND coalesce(bool_and(g.rolname='{group}' "
+            "AND NOT m.admin_option AND m.inherit_option AND m.set_option),false)")
+        query = f"""SELECT CASE WHEN r.rolcanlogin AND r.rolinherit AND NOT r.rolsuper
+            AND NOT r.rolcreatedb AND NOT r.rolcreaterole AND NOT r.rolreplication
+            AND NOT r.rolbypassrls AND r.rolconnlimit=-1 AND r.rolvaliduntil IS NULL
+            AND shobj_description(r.oid, 'pg_authid')='{role_owner}'
+            AND (SELECT {membership} FROM pg_auth_members m JOIN pg_roles g ON g.oid=m.roleid WHERE m.member=r.oid)
+            THEN 'owned' ELSE 'conflict' END FROM pg_roles r WHERE r.rolname='{name}'"""
+        check = subprocess.run(psql + ['-Atq'], input=query, capture_output=True, text=True)
+        if check.returncode or check.stdout.strip() not in ('', 'owned', 'conflict'):
+            raise SystemExit('role catalog validation failed (diagnostic suppressed)')
+        return check.stdout.strip()
+
+    state = role_state()
+    if not state:
+        grant = f' GRANT {group} TO {name};' if group else ''
+        sql = f"BEGIN; CREATE ROLE {name} LOGIN PASSWORD '{password}'; COMMENT ON ROLE {name} IS '{role_owner}';{grant} COMMIT;"
+        created = subprocess.run(psql, input=sql, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if created.returncode:
+            raise SystemExit('role provisioning failed (diagnostic suppressed)')
+        state = role_state()
+    if state != 'owned':
+        raise SystemExit('refusing conflicting synthetic login')
     probe = subprocess.run(['docker', 'exec', '-e', f'PGPASSWORD={password}', pgb, 'psql', '-U', name, '-d', 'postgres', '-h', 'pgB', '-tAc', 'SELECT 1'], capture_output=True)
     if probe.returncode:
         raise SystemExit('role authentication probe failed (diagnostic suppressed)')

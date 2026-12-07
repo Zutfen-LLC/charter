@@ -87,7 +87,7 @@ docker() {
                 (root / name).mkdir()
             (root / 'markers/dump.request').touch()
             (root / 'markers/dump.payload').write_text('{"schema":"fixture","roles":[]}')
-            env = dict(os.environ, W=str(root), PGA='fixture-pg-a', PGB='fixture-pg-b')
+            env = dict(os.environ, W=str(root), PGA='fixture-pg-a', PGB='fixture-pg-b', RUN_ID='fixture')
             # Intercept both the Python subprocess's Docker executable and the
             # host shell's Docker calls. Refuse at the actual restore command.
             fake = root / 'docker'
