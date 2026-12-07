@@ -620,7 +620,7 @@ func RunFenceAppend(ctx context.Context, ac FenceAC, db *pgxpool.Pool, kind, opI
 		return nil, fmt.Errorf("%w: %s %s gen %d stage %s", ErrControlSlotOwned, head.ControlSlot.Kind, head.ControlSlot.ID, head.ControlSlot.Generation, head.ControlSlot.Stage)
 	}
 	if head.SlotHead+1 != p0Slot {
-		return nil, fmt.Errorf("%w: P0 slot %d, AC next slot %d", ErrFenceAppendStale, p0Slot, head.SlotHead+1)
+		return nil, fmt.Errorf("%w: P0 slot %d, AC next slot %d (cas_stale)", ErrFenceAppendStale, p0Slot, head.SlotHead+1)
 	}
 	// Record the exact request content with the peer proofs excluded (each
 	// attempt re-signs; the server-side identity is the content). The field
