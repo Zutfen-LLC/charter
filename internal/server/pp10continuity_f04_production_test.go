@@ -468,6 +468,11 @@ func TestF04LaterStageContentMismatch(t *testing.T) {
 	if _, err := records.RunFenceAppend(ctx, fx.operator, fx.guarded, "recovery", "later-mismatch", 1, &bad, func() error { return nil }); !errors.Is(err, records.ErrFenceAppendContentMismatch) {
 		t.Fatalf("later-stage content mismatch: %v", err)
 	}
+	badHead := req
+	badHead.ExpectedAuthorityHead = h.AuthorityHead + 1
+	if _, err := records.RunFenceAppend(ctx, fx.operator, fx.guarded, "recovery", "later-mismatch", 1, &badHead, func() error { return nil }); !errors.Is(err, records.ErrFenceAppendContentMismatch) {
+		t.Fatalf("later-stage expected-head mismatch: %v", err)
+	}
 	head, err := fx.operator.Head(ctx, tenant)
 	if err != nil || head.ControlSlot.Stage != "admitted" || head.ControlSlot.ID != "later-mismatch" {
 		t.Fatalf("mismatch mutated the admitted state: %+v %v", head.ControlSlot, err)
