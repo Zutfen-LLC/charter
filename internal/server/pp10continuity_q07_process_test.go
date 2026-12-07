@@ -19,6 +19,7 @@ import (
 
 const q07ProcessSelector = "^TestPP10Q07ProcessTransport$"
 const q07ProcessOptIn = "PP10_Q07_PROCESS_CHILD"
+const q07ProcessParentOptIn = "PP10_Q07_PROCESS_TRANSPORT"
 
 type q07Command struct {
 	Op string `json:"op"`
@@ -173,6 +174,13 @@ func TestPP10Q07ProcessTransport(t *testing.T) {
 			t.Fatal("child protocol failed")
 		}
 		return
+	}
+	value, present := os.LookupEnv(q07ProcessParentOptIn)
+	if !present {
+		t.Skip("transport parent opt-in not set")
+	}
+	if value != "1" {
+		t.Fatal("invalid transport parent opt-in")
 	}
 	a, b := q07StartProcess(t), q07StartProcess(t)
 	ar, br := a.receive(t, "ready"), b.receive(t, "ready")
