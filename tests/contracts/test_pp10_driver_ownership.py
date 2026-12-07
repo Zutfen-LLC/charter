@@ -78,6 +78,36 @@ docker() {
                 self.assertTrue((root / f'markers/{marker}.request').is_file())
                 self.assertFalse((root / f'markers/{marker}.done').exists())
 
+    def test_failed_archive_restore_does_not_acknowledge(self):
+        source = SCRIPT.read_text()
+        function = source[source.index('handle() {'):source.index('\n# Build the AC binary first')]
+        with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as temporary:
+            root = Path(temporary)
+            for name in ('markers', 'snaps', 'out'):
+                (root / name).mkdir()
+            (root / 'markers/dump.request').touch()
+            (root / 'markers/dump.payload').write_text('{"schema":"fixture","roles":[]}')
+            env = dict(os.environ, W=str(root), PGA='fixture-pg-a', PGB='fixture-pg-b')
+            # Intercept both the Python subprocess's Docker executable and the
+            # host shell's Docker calls. Refuse at the actual restore command.
+            fake = root / 'docker'
+            fake.write_text('''#!/bin/sh
+printf '%s\\n' "$*" >> "$W/actions"
+case "$*" in
+    *pg_restore*|*ON_ERROR_STOP=0*) exit 42 ;;
+esac
+exit 0
+''')
+            fake.chmod(0o700)
+            env['PATH'] = f"{root}:{env['PATH']}"
+            result = subprocess.run(['bash', '-c', 'set -euo pipefail\nlog() { :; }\n' + function + '\nhandle dump\n'],
+                                    env=env, capture_output=True, text=True)
+            actions = (root / 'actions').read_text()
+            self.assertTrue('pg_restore' in actions or 'ON_ERROR_STOP=0' in actions, actions)
+            self.assertEqual(result.returncode, 42, result.stderr)
+            self.assertTrue((root / 'markers/dump.request').exists())
+            self.assertFalse((root / 'markers/dump.done').exists())
+
 
 if __name__ == '__main__':
     unittest.main()
