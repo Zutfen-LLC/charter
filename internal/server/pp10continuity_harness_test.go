@@ -99,6 +99,7 @@ type pp10ContinuityFixture struct {
 	handoff           *handoff.Service
 	pool              interface{ Close() }
 	guarded           *pgxpool.Pool
+	audit             *pgxpool.Pool
 	listener          net.Listener
 	acServer          *http.Server
 	ac                *authority.Server
@@ -185,7 +186,7 @@ func newPP10ContinuityFixtureFromReads(t *testing.T, f *membershipHTTP) *pp10Con
 		t.Fatalf("gated composition: %v", err)
 	}
 	f.h = gated
-	ff := &pp10ContinuityFixture{http: f, serving: serving, operator: operator, operatorTransport: operatorSwitch, lineage: lineage, handoff: handoffService, pool: f.records, guarded: guarded, listener: ln, acServer: acServer, ac: srv, genesis: genesis, vk: vk}
+	ff := &pp10ContinuityFixture{http: f, serving: serving, operator: operator, operatorTransport: operatorSwitch, lineage: lineage, handoff: handoffService, pool: f.records, guarded: guarded, audit: f.e.st.DB, listener: ln, acServer: acServer, ac: srv, genesis: genesis, vk: vk}
 	ff.counts = func() pp10AuditCounts { return pp10FixtureCounts(t, f) }
 	checkPP10ExpectedHead(t, serving, f.e.tenant)
 	return ff

@@ -213,7 +213,7 @@ func newPP10DrillFixture(t *testing.T, r *drillRig, lineage *authority.LineageKe
 		t.Fatalf("gated composition: %v", err)
 	}
 	f.h = gated
-	ff := &pp10ContinuityFixture{http: f, serving: serving, operator: operator, operatorTransport: operatorTransport, lineage: lineage, handoff: handoffService, pool: f.records, guarded: guarded, genesis: r.genesis, vk: r.vk}
+	ff := &pp10ContinuityFixture{http: f, serving: serving, operator: operator, operatorTransport: operatorTransport, lineage: lineage, handoff: handoffService, pool: f.records, guarded: guarded, audit: f.e.st.DB, genesis: r.genesis, vk: r.vk}
 	ff.counts = func() pp10AuditCounts { return pp10FixtureCounts(t, f) }
 	return ff
 }
@@ -280,9 +280,13 @@ func drillMarkers(t *testing.T, fx *pp10ContinuityFixture) (position, acked uint
 // including attached copies (whose fixture's e.st.DB still points at the source).
 func drillRequireClosedRelease(t *testing.T, fx *pp10ContinuityFixture, s pp10Surface) string {
 	t.Helper()
+	db := fx.audit
+	if db == nil {
+		db = fx.http.e.st.DB
+	}
 	countAllows := func() int {
 		var n int
-		err := fx.http.e.st.DB.QueryRow(fx.http.ctx, "SELECT count(*) FROM "+s.AuditTable+" WHERE tenant_id=$1 AND actor_id=$2 AND grant_id=$3 AND action=$4 AND outcome='allow'", fx.http.e.tenant, fx.http.e.users["alice"], s.Grant, s.Action).Scan(&n)
+		err := db.QueryRow(fx.http.ctx, "SELECT count(*) FROM "+s.AuditTable+" WHERE tenant_id=$1 AND actor_id=$2 AND grant_id=$3 AND action=$4 AND outcome='allow'", fx.http.e.tenant, fx.http.e.users["alice"], s.Grant, s.Action).Scan(&n)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -863,6 +867,23 @@ func attachPool(t *testing.T, copyURL string, base *pgxpool.Pool) *pgxpool.Pool 
 	return pool
 }
 
+// attachOwnerPool opens the copy database with its owner credentials so a
+// restored-copy row can count its own audit rows instead of the source's.
+func attachOwnerPool(t *testing.T, copyURL string, base *pgxpool.Pool) *pgxpool.Pool {
+	t.Helper()
+	cfg, err := pgxpool.ParseConfig(copyURL)
+	if err != nil {
+		t.Fatalf("copy owner pool config: %v", err)
+	}
+	cfg.ConnConfig.RuntimeParams["search_path"] = base.Config().ConnConfig.RuntimeParams["search_path"]
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("copy owner pool connect: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
+}
+
 // drillAttach builds a serving stack over the restored copy on pgB using the
 // same AC, lineage key, and fixture identifiers.
 func drillAttach(t *testing.T, r *drillRig, base *pp10ContinuityFixture, lineage *authority.LineageKey) *pp10ContinuityFixture {
@@ -892,7 +913,7 @@ func drillAttach(t *testing.T, r *drillRig, base *pp10ContinuityFixture, lineage
 	}
 	clone.h = gated
 	clone.foreign = gated
-	ff := &pp10ContinuityFixture{http: clone, serving: base.serving, operator: base.operator, lineage: lineage, handoff: base.handoff, pool: clone.records, guarded: base.guarded, genesis: r.genesis, vk: r.vk}
+	ff := &pp10ContinuityFixture{http: clone, serving: base.serving, operator: base.operator, lineage: lineage, handoff: base.handoff, pool: clone.records, guarded: base.guarded, audit: attachOwnerPool(t, r.copyURL, f.records), genesis: r.genesis, vk: r.vk}
 	ff.counts = func() pp10AuditCounts { return pp10FixtureCounts(t, clone) }
 	return ff
 }

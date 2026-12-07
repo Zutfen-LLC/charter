@@ -372,7 +372,7 @@ func pp10DelayedAppendRow(t *testing.T, r *drillRig) string {
 	} else {
 		t.Logf("PP10_DELAYED_APPEND %s", mustPP10JSON(t, evidence))
 	}
-	return "four real producer requests parked before AC dispatch; recovery admission won before append linearization; stale and refreshed-CAS retries refused without append/ack/authority-row mutation; exact owner/generation and all four durable closed projections verified"
+	return "four real producer requests parked before AC dispatch; the intent case is refused before admission while the resolution, forwarding and cancel cases linearize after admission; stale and refreshed-CAS retries refused without append/ack/authority-row mutation; exact owner/generation and all four durable closed projections verified"
 }
 
 func TestPP10DelayedAppendLocal(t *testing.T) { pp10DelayedAppendRow(t, nil) }

@@ -65,6 +65,15 @@ func TestPP10PreservationAcrossRecovery(t *testing.T) {
 	for _, table := range []string{"holds", "matter_hold_epochs", "tenant_protection", "hold_version_claims", "retention_items", "synthetic_preserve_duties", "hold_custodians", "retention_policies"} {
 		f.exec(t, fmt.Sprintf(`CREATE TRIGGER pp10_preservation_write_witness BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON %s FOR EACH STATEMENT EXECUTE FUNCTION pp10_preservation_write_witness_fn()`, table))
 	}
+	// Positive control: a known preservation-table write must advance the
+	// witness, proving the trigger is installed and observable. Reset it
+	// before measuring the recovery phases.
+	f.exec(t, `UPDATE retention_policies SET retention_seconds=retention_seconds WHERE tenant_id=$1`, f.e.tenant)
+	var witnessCalled bool
+	if err := f.e.st.DB.QueryRow(f.ctx, `SELECT is_called FROM pp10_preservation_write_witness`).Scan(&witnessCalled); err != nil || !witnessCalled {
+		t.Fatalf("Q-16 witness positive control did not fire: called=%t err=%v", witnessCalled, err)
+	}
+	f.exec(t, `ALTER SEQUENCE pp10_preservation_write_witness RESTART WITH 1`)
 	check := func(phase string) {
 		t.Helper()
 		if got := pp10PreservationSnapshot(t, fx); got != before {
