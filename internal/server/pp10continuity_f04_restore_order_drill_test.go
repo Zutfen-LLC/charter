@@ -55,6 +55,10 @@ func init() {
 			id string
 			fn func(*testing.T, *drillRig) string
 		}{"F04-resolver", f04RestoreResolverRow},
+		struct {
+			id string
+			fn func(*testing.T, *drillRig) string
+		}{"F04-B3-DRAIN-FIRST", f04B3DrainFirstRow},
 	)
 }
 
@@ -681,6 +685,149 @@ func f04RestoreResolverRow(t *testing.T, r *drillRig) string {
 	note, _ := json.Marshal(demonstrated)
 	return string(note)
 }
+
+// f04B3DrainFirstRow exercises the same ordering with either the physical
+// restore or a native marker-loss surrogate. The latter is not drill evidence.
+func f04B3DrainFirstRow(t *testing.T, r *drillRig) string {
+	t.Helper()
+	var fx *pp10ContinuityFixture
+	var base http.RoundTripper
+	if r == nil {
+		fx = newPP10ContinuityFixture(t)
+		base = authority.UnixTransport(fx.listener.Addr().String())
+	} else {
+		fx = newPP10DrillFixture(t, r, r.lineage)
+		base = r.transport
+	}
+	surfaces := pp10AllSurfaces(t, fx)
+	// Preserve a separate prior grant state while exercising the I surface.
+	fx.http.call(t, "erin", http.MethodPost, membershipRevokePath(surfaces[0].Grant), "", http.StatusNoContent)
+	var revokedAt *time.Time
+	if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT revoked_at FROM synthetic_membership_grants WHERE tenant_id=$1 AND id=$2`, fx.http.e.tenant, surfaces[0].Grant).Scan(&revokedAt); err != nil || revokedAt == nil {
+		t.Fatalf("B3 prior grant state: revoked_at=%v err=%v", revokedAt, err)
+	}
+	surface := surfaces[1]
+	before := pp10SurfaceAllows(t, fx, surface)
+	if before != 0 {
+		t.Fatalf("B3 initial allows=%d, want 0", before)
+	}
+	f04ParkTrigger(t, fx)
+	if r != nil {
+		drillSignal(t, r, "q08-snapshot", "")
+		drillWait(t, r, "q08-snapshot")
+	}
+	headBefore, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p0Slot := headBefore.SlotHead + 1
+	hold := f04InstallHold(t, fx, base, authority.KindFencePending)
+	join, cancel, fin := f04DriveAdmission(t, fx)
+	defer f04JoinFin(fin)
+	defer cancel()
+	select {
+	case req := <-hold.arrived:
+		if req.TenantID != fx.http.e.tenant || req.ExpectedSlot != p0Slot {
+			t.Fatalf("B3 held P0 identity: tenant=%s slot=%d want=%d", req.TenantID, req.ExpectedSlot, p0Slot)
+		}
+	case <-time.After(25 * time.Second):
+		t.Fatal("B3 pending append never reached transport")
+	}
+	cancel()
+	if _, _, err := join(); err == nil {
+		t.Fatal("B3 held admission unexpectedly succeeded")
+	}
+	if n := f04MarkerRows(t, fx); n != 1 {
+		t.Fatalf("B3 retained marker count=%d, want 1", n)
+	}
+	schedule := "marker-loss surrogate DELETE -> window parked -> P0 delivered -> window committed -> fresh admission -> post-fence refusal"
+	if r == nil {
+		if _, err := fx.http.e.st.DB.Exec(fx.http.ctx, `DELETE FROM synthetic_fence_pending WHERE tenant_id=$1`, fx.http.e.tenant); err != nil {
+			t.Fatalf("B3 marker surrogate delete: %v", err)
+		}
+	} else {
+		schedule = "physical restore -> window parked -> P0 delivered -> window committed -> fresh admission -> post-fence refusal"
+		drillSignal(t, r, "q08-rollback", "")
+		drillWait(t, r, "q08-rollback")
+	}
+	if n := f04MarkerRows(t, fx); n != 0 {
+		t.Fatalf("B3 marker count after loss=%d, want 0", n)
+	}
+	release, pid := f04ParkBlocker(t, fx)
+	ctx, cancelRead := context.WithTimeout(fx.http.ctx, 60*time.Second)
+	defer cancelRead()
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- fx.http.send(ctx, "alice", http.MethodGet, surface.Path, "") }()
+	parked, _ := f04WaitWindowOutcome(t, fx, pid, done)
+	if !parked {
+		t.Fatal("B3 window refused instead of parking")
+	}
+	f04DeliverAndObserve(t, fx, hold, authority.KindFencePending, p0Slot)
+	if !f04ObserveFenceLanded(t, fx, authority.KindFencePending, p0Slot) {
+		t.Fatal("B3 pending record did not land at expected slot")
+	}
+	pendingHead, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil || pendingHead.ControlSlot.Stage != "pending" {
+		t.Fatalf("B3 pending control slot: head=%+v err=%v", pendingHead, err)
+	}
+	release()
+	var resp *httptest.ResponseRecorder
+	select {
+	case resp = <-done:
+	case <-time.After(25 * time.Second):
+		t.Fatal("B3 drain-first window did not finish")
+	}
+	after := pp10SurfaceAllows(t, fx, surface)
+	if resp.Code != http.StatusOK || resp.Body.String() != inspectionEventBytes || after != 1 {
+		t.Fatalf("B3 drain-first status=%d body=%q allows=%d", resp.Code, resp.Body.String(), after)
+	}
+	var afterRevoked *time.Time
+	if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT revoked_at FROM synthetic_membership_grants WHERE tenant_id=$1 AND id=$2`, fx.http.e.tenant, surfaces[0].Grant).Scan(&afterRevoked); err != nil || afterRevoked == nil || !afterRevoked.Equal(*revokedAt) {
+		t.Fatalf("B3 prior grant state changed: revoked_at=%v err=%v", afterRevoked, err)
+	}
+	svc, err := recovery.NewService(fx.operator, fx.guarded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admitCtx, cancelAdmit := context.WithTimeout(fx.http.ctx, 60*time.Second)
+	defer cancelAdmit()
+	id, generation, err := svc.Admission(admitCtx, fx.http.e.tenant)
+	if err != nil {
+		t.Fatalf("B3 fresh admission: %v", err)
+	}
+	p1Slot := p0Slot + 1
+	if !f04ObserveFenceLanded(t, fx, authority.KindRecoveryAdmission, p1Slot) {
+		t.Fatal("B3 admission did not land at the next slot")
+	}
+	head, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil || !head.RecoveryActive || head.ControlSlot.ID != id || head.ControlSlot.Generation != generation {
+		t.Fatalf("B3 admission state: head=%+v err=%v", head, err)
+	}
+	releasePost, postPID := f04ParkBlocker(t, fx)
+	postDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() { postDone <- fx.http.send(ctx, "alice", http.MethodGet, surface.Path, "") }()
+	_, post := f04WaitWindowOutcome(t, fx, postPID, postDone)
+	releasePost()
+	if post == nil {
+		select {
+		case post = <-postDone:
+		case <-time.After(25 * time.Second):
+			t.Fatal("B3 post-fence window did not finish")
+		}
+	}
+	postAllows := pp10SurfaceAllows(t, fx, surface)
+	if post.Code != http.StatusServiceUnavailable || post.Body.String() != "{\"error\":\"unavailable\"}\n" || postAllows != after {
+		t.Fatalf("B3 post-fence status=%d body=%q allows=%d want=%d", post.Code, post.Body.String(), postAllows, after)
+	}
+	note, _ := json.Marshal(map[string]any{
+		"schedule": schedule, "drain_first_status": resp.Code, "drain_first_allows": after,
+		"p0_slot": p0Slot, "p1_slot": p1Slot, "post_fence_status": post.Code, "post_fence_allows": postAllows,
+	})
+	t.Logf("B3 drain-first body=%s results=%s", resp.Body.String(), note)
+	return string(note)
+}
+
+func TestF04B3DrainFirstLocal(t *testing.T) { f04B3DrainFirstRow(t, nil) }
 
 func f04JoinFin(fin <-chan struct{}) {
 	select {
