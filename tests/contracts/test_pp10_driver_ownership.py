@@ -52,6 +52,32 @@ sleep() { return 0; }
             self.assertNotIn('DOCKER', actions, 'provisioning continued after the real parser failed')
             self.assertNotIn('host provisioned', actions, 'failure emitted a false provisioning success')
 
+    def test_failed_restore_clear_never_copies_or_acknowledges(self):
+        source = SCRIPT.read_text()
+        function = source[source.index('handle() {'):source.index('\n# Build the AC binary first')]
+        for marker in ('q07-rollback', 'q08-rollback', 'q10-ac-restore'):
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as temporary:
+                root = Path(temporary)
+                (root / 'markers').mkdir()
+                (root / f'markers/{marker}.request').touch()
+                env = dict(os.environ, W=str(root), PGA='fixture-pg', AC='fixture-ac')
+                fixture = '''set -euo pipefail
+log() { :; }
+sleep() { :; }
+wait_pg() { :; }
+docker() {
+    printf '%s\\n' "$1" >> "$W/actions"
+    if [[ $1 == run ]]; then return 42; fi
+    return 0
+}
+'''
+                result = subprocess.run(['bash', '-c', fixture + function + '\nhandle "$1"\n', 'marker-test', marker],
+                                        env=env, capture_output=True, text=True)
+                self.assertEqual((root / 'actions').read_text().splitlines(), ['stop', 'run'])
+                self.assertEqual(result.returncode, 42, result.stderr)
+                self.assertTrue((root / f'markers/{marker}.request').is_file())
+                self.assertFalse((root / f'markers/{marker}.done').exists())
+
 
 if __name__ == '__main__':
     unittest.main()

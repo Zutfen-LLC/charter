@@ -270,8 +270,8 @@ handle() {
       # Empty the data directory through a helper container (exec cannot run
       # on a stopped container), then restore the snapshot wholesale so no
       # post-snapshot WAL survives.
-      docker run --rm --volumes-from "$PGA" golang:1.26-bookworm \
-        sh -c 'rm -rf /var/lib/postgresql/data/*' >/dev/null 2>&1 || true
+      docker run --rm --network none --volumes-from "$PGA" golang:1.26-bookworm \
+        sh -ec 'find /var/lib/postgresql/data -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +' >/dev/null
       docker cp "$W/snaps/$SNAP/." "$PGA:/var/lib/postgresql/data/"
       docker run --rm --volumes-from "$PGA" -v "$W/snaps/$SNAP":/snap --user 0:0 golang:1.26-bookworm chown -R 999:999 /var/lib/postgresql/data >/dev/null
       docker start "$PGA" >/dev/null; wait_pg "$PGA"
@@ -340,8 +340,8 @@ PY
       # a stopped container), restore the snapshot wholesale, restart the
       # AC on it — the physical rollback the row asserts.
       docker stop "$AC" >/dev/null
-      docker run --rm --volumes-from "$AC" golang:1.26-bookworm \
-        sh -c 'rm -rf /store/*' >/dev/null 2>&1 || true
+      docker run --rm --network none --volumes-from "$AC" golang:1.26-bookworm \
+        sh -ec 'find /store -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +' >/dev/null
       docker cp "$W/ac-snapshot/." "$AC:/store/"
       docker start "$AC" >/dev/null
       sleep 2
