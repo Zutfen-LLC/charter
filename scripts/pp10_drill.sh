@@ -108,31 +108,49 @@ PY
 test -z "$(docker ps -q --filter "name=^/$AC$")"
 
 preserve_attempt() {
-  mkdir -p "$E"
+  mkdir -p "$E" || return 1
   ATTEMPT_E="$E/pp10-drill-$RUN_ID"
   if ! mkdir -m 700 "$ATTEMPT_E" 2>/dev/null; then return 1; fi
-  printf '%s\n' "$HEAD" > "$ATTEMPT_E/producer.sha"
-  chmod 600 "$ATTEMPT_E/producer.sha"
   for file in "$W"/out/*; do
     [ -f "$file" ] || continue
-    file=$(basename "$file")
+    file=${file##*/}
     if [ -f "$W/out/$file" ]; then
-      cp -- "$W/out/$file" "$ATTEMPT_E/$file"
-      chmod 600 "$ATTEMPT_E/$file"
+      cp -- "$W/out/$file" "$ATTEMPT_E/$file" || return 1
+      chmod 600 "$ATTEMPT_E/$file" || return 1
     fi
   done
+  # Write the completion marker only after every artifact was copied.
+  printf '%s\n' "$HEAD" > "$ATTEMPT_E/producer.sha" || return 1
+  return 0
 }
 cleanup() {
+  local rc=$? cleanup_failed=0 resource
+  trap - EXIT
   for resource in "$GO" "$AC" "$PGA" "$PGB"; do
     if [ "$(docker inspect -f '{{ index .Config.Labels "pp10-run" }}' "$resource" 2>/dev/null || true)" = "$RUN_ID" ]; then
-      docker rm -f "$resource" >/dev/null 2>&1 || true
+      if ! docker rm -fv "$resource" >/dev/null; then
+        printf '[drill] failed to remove owned container %s\n' "$resource" >&2
+        cleanup_failed=1
+      fi
     fi
   done
+  # A failed/aborted test may still be a child during cleanup. Its primary
+  # status is collected before the success path, so this wait only reaps it.
   if [ -n "${TESTPID:-}" ]; then wait "$TESTPID" 2>/dev/null || true; fi
-  preserve_attempt >/dev/null 2>&1 || true
-  if [ "$(docker network inspect -f '{{ index .Labels "pp10-run" }}' "$NET" 2>/dev/null || true)" = "$RUN_ID" ]; then
-    docker network rm "$NET" >/dev/null 2>&1 || true
+  if [ -z "${ATTEMPT_E:-}" ] || [ ! -f "$ATTEMPT_E/producer.sha" ]; then
+    if ! preserve_attempt; then
+      printf '[drill] failed to preserve attempt %s\n' "$RUN_ID" >&2
+      cleanup_failed=1
+    fi
   fi
+  if [ "$(docker network inspect -f '{{ index .Labels "pp10-run" }}' "$NET" 2>/dev/null || true)" = "$RUN_ID" ]; then
+    if ! docker network rm "$NET" >/dev/null; then
+      printf '[drill] failed to remove owned network %s\n' "$NET" >&2
+      cleanup_failed=1
+    fi
+  fi
+  if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+  exit "$cleanup_failed"
 }
 trap cleanup EXIT
 
