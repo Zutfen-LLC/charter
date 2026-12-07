@@ -4,9 +4,11 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"testing"
+	"time"
 )
 
 func pp10SeedPreservationWitness(t *testing.T, fx *pp10ContinuityFixture) {
@@ -86,6 +88,13 @@ func pp10NewPreservationWitness(t *testing.T, fx *pp10ContinuityFixture) func(st
 		if err != nil {
 			t.Fatal(err)
 		}
+		// Explicit rollback below checks the success path; this safety net also
+		// runs before testdb's pool cleanup after Fatal or context cancellation.
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = tx.Rollback(ctx)
+		}()
 		projection := fmt.Sprintf(`SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY to_jsonb(x))::text,'[]') FROM %s x WHERE tenant_id=$1`, control.table)
 		var prior, changed string
 		if err := tx.QueryRow(f.ctx, projection, f.e.tenant).Scan(&prior); err != nil {
