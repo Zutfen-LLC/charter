@@ -36,6 +36,7 @@ var authorityGrantTables = map[string]bool{
 type authorityPlan struct {
 	kind, subKind, grantTable, grantID, actorID, projectID, matterID, scope string
 	op                                                                      func(ctx context.Context, tx pgx.Tx, p store.Principal) error
+	bindGrantID                                                             func(ctx context.Context, tx pgx.Tx, p store.Principal) (string, error)
 	beforeRow                                                               func(ctx context.Context, tx pgx.Tx, p store.Principal) (string, string)
 	afterRow                                                                func(ctx context.Context, p store.Principal) (string, string)
 }
@@ -180,6 +181,12 @@ func (s *SyntheticInspection) transition(ctx context.Context, actor store.Princi
 
 	// Phase 0: the intent is durable on the AC before any commit, carrying
 	// the exact before-state of the target row.
+	if plan.bindGrantID != nil {
+		plan.grantID, err = plan.bindGrantID(ctx, tx, p)
+		if err != nil || plan.grantID == "" {
+			return ErrSyntheticUnavailable
+		}
+	}
 	beforeTable, beforeID := plan.grantTable, plan.grantID
 	if plan.beforeRow != nil {
 		beforeTable, beforeID = plan.beforeRow(ctx, tx, p)

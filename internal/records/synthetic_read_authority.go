@@ -186,14 +186,25 @@ func (s *SyntheticProtectedReads) Approve(ctx context.Context, p store.Principal
 	}
 	var out SyntheticReadGrant
 	if s.fixture.inspection.gate != nil {
+		var boundID string
 		// Four-phase authority transition (§7.1). The grant populated by
 		// the inner approve op is the response: discarding it would return
 		// a zero-valued grant to the caller (the gated path must match the
 		// ordinary path's result contract).
 		if terr := s.fixture.inspection.transition(ctx, p, authorityPlan{
 			kind: "approve", grantTable: "synthetic_read_grants", actorID: p.UserID,
+			bindGrantID: func(ctx context.Context, tx pgx.Tx, p store.Principal) (string, error) {
+				err := tx.QueryRow(ctx, `SELECT COALESCE((SELECT id FROM synthetic_read_grants WHERE tenant_id=$1 AND request_id=$2), gen_random_uuid())::text`, p.TenantID, id).Scan(&boundID)
+				return boundID, err
+			},
 			op: func(ctx context.Context, tx pgx.Tx, p store.Principal) error {
-				return s.approveOp(ctx, tx, p, id, presented, &out)
+				if err := s.approveOp(ctx, tx, p, id, presented, boundID, &out); err != nil {
+					return err
+				}
+				if out.ID != boundID {
+					return ErrSyntheticUnavailable
+				}
+				return nil
 			},
 			afterRow: func(ctx context.Context, p store.Principal) (string, string) {
 				var grantID string
@@ -209,7 +220,7 @@ func (s *SyntheticProtectedReads) Approve(ctx context.Context, p store.Principal
 		return out, nil
 	}
 	err = s.transaction(ctx, p, func(ctx context.Context, tx pgx.Tx, p store.Principal) error {
-		return s.approveOp(ctx, tx, p, id, presented, &out)
+		return s.approveOp(ctx, tx, p, id, presented, "", &out)
 	})
 	if err != nil {
 		return SyntheticReadGrant{}, err
@@ -219,7 +230,7 @@ func (s *SyntheticProtectedReads) Approve(ctx context.Context, p store.Principal
 
 // approveOp is the shared approve body (governance checks, mutation and
 // audit) used by both the ordinary path and the gated transition.
-func (s *SyntheticProtectedReads) approveOp(ctx context.Context, tx pgx.Tx, p store.Principal, id string, presented []byte, out *SyntheticReadGrant) error {
+func (s *SyntheticProtectedReads) approveOp(ctx context.Context, tx pgx.Tx, p store.Principal, id string, presented []byte, boundID string, out *SyntheticReadGrant) error {
 	r, g, err := findReadIntent(ctx, tx, p.TenantID, id, false)
 	if err != nil {
 		return err
@@ -266,8 +277,8 @@ func (s *SyntheticProtectedReads) approveOp(ctx context.Context, tx pgx.Tx, p st
 		return nil
 	}
 	err = tx.QueryRow(ctx, `WITH decision AS (SELECT clock_timestamp() AS at)
- INSERT INTO synthetic_read_grants(tenant_id,request_id,sponsor_id,reader_id,owner_id,owner_epoch,approved_at,expires_at)
- SELECT $1,$2,$3,$4,$5,$6,at,at+$7*interval '1 second' FROM decision RETURNING id::text,expires_at`, p.TenantID, r.id, r.sponsor, r.reader, p.UserID, epoch, r.lifetime).
+ INSERT INTO synthetic_read_grants(id,tenant_id,request_id,sponsor_id,reader_id,owner_id,owner_epoch,approved_at,expires_at)
+ SELECT COALESCE(NULLIF($8,'')::uuid,gen_random_uuid()),$1,$2,$3,$4,$5,$6,at,at+$7*interval '1 second' FROM decision RETURNING id::text,expires_at`, p.TenantID, r.id, r.sponsor, r.reader, p.UserID, epoch, r.lifetime, boundID).
 		Scan(&out.ID, &out.ExpiresAt)
 	if err != nil {
 		return err
