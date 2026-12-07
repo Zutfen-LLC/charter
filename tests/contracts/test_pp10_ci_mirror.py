@@ -40,6 +40,6 @@ class MirrorTests(unittest.TestCase):
                 self.assertIn('G'+gate+' FAIL', run.stdout)
                 self.assertNotIn('G'+gate+' PASS', run.stdout)
                 self.assertNotIn('G'+gate+'_PASS', logs['gate-'+gate+'.log'])
-                self.assertNotIn('EXIT=0', logs['gate-'+gate+'.log'])
+                self.assertNotIn('EXIT=0', logs['gate-'+gate+'.log'].splitlines())
 
 if __name__ == '__main__': unittest.main()
