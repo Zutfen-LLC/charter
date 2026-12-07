@@ -346,6 +346,19 @@ groups = ('charter_evidence_app', 'charter_workspace_app', 'charter_budget_app')
 for group in groups:
     sql = f'DO $$ BEGIN CREATE ROLE {group} NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;'
     subprocess.run(['docker', 'exec', pgb, 'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-U', 'charter', '-d', 'charter', '-c', sql], stdout=subprocess.DEVNULL, check=True)
+# Reject all group drift, including every parent edge regardless of INHERIT
+# or SET options. A parentless group cannot reach any transitive parent.
+for group in (*groups, 'charter_synthetic_inspection', 'charter_synthetic_recovery'):
+    query = f"""SELECT CASE WHEN NOT r.rolcanlogin AND r.rolinherit AND NOT r.rolsuper
+        AND NOT r.rolcreatedb AND NOT r.rolcreaterole AND NOT r.rolreplication
+        AND NOT r.rolbypassrls AND r.rolconnlimit=-1 AND r.rolvaliduntil IS NULL
+        AND NOT EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member=r.oid)
+        THEN 'owned' ELSE 'conflict' END FROM pg_roles r WHERE r.rolname='{group}'"""
+    check = subprocess.run(psql + ['-Atq'], input=query, capture_output=True, text=True)
+    if check.returncode or check.stdout.strip() not in ('owned', 'conflict'):
+        raise SystemExit('fixture group catalog validation failed (diagnostic suppressed)')
+    if check.stdout.strip() != 'owned':
+        raise SystemExit('refusing conflicting fixture group')
 for role in payload['roles']:
     name, password, group = role['name'], role['password'], role.get('group')
     if len(name) > 63 or not re.fullmatch(r'charter_syn_[a-z0-9_]+', name) or not re.fullmatch(r'[a-zA-Z0-9_-]+', password):

@@ -95,6 +95,7 @@ docker() {
 printf '%s\\n' "$*" >> "$W/actions"
 case "$*" in
     *pg_restore*|*ON_ERROR_STOP=0*) exit 42 ;;
+    *"-Atq"*) cat >/dev/null; printf 'owned\\n' ;;
 esac
 exit 0
 ''')
@@ -107,6 +108,53 @@ exit 0
             self.assertEqual(result.returncode, 42, result.stderr)
             self.assertTrue((root / 'markers/dump.request').exists())
             self.assertFalse((root / 'markers/dump.done').exists())
+
+    def test_archive_refuses_simulated_group_parent_before_copy(self):
+        # Offline actual-handler control: the fake catalog models a benign
+        # NOLOGIN parent edge, not an actual PostgreSQL query result.
+        source = SCRIPT.read_text()
+        function = source[source.index('handle() {'):source.index('\n# Build the AC binary first')]
+        with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as temporary:
+            root = Path(temporary)
+            for name in ('markers', 'snaps', 'out'):
+                (root / name).mkdir()
+            (root / 'markers/dump.request').touch()
+            (root / 'markers/dump.payload').write_text(
+                '{"schema":"fixture","roles":[{"name":"charter_syn_test","password":"synthetic","group":"charter_synthetic_inspection"}]}')
+            fake = root / 'docker'
+            fake.write_text('''#!/usr/bin/env python3
+import os, pathlib, sys
+root = pathlib.Path(os.environ['W'])
+args = ' '.join(sys.argv[1:])
+with (root / 'actions').open('a') as out: out.write(args + '\\n')
+if '-Atq' in sys.argv:
+    sql = sys.stdin.read()
+    with (root / 'queries').open('a') as out: out.write(sql + '\\n')
+    # Synthetic catalog: all group attributes are least-privilege, but the
+    # inspection group has one harmless parent. A parent-edge query refuses.
+    if 'pg_auth_members' in sql and 'm.member=r.oid' in sql and 'NOT EXISTS' in sql and "r.rolname='charter_synthetic_inspection'" in sql:
+        print('conflict')
+    else:
+        print('owned')
+''')
+            fake.chmod(0o700)
+            env = dict(os.environ, W=str(root), PGA='fixture-pg-a', PGB='fixture-pg-b', RUN_ID='fixture', PATH=f"{root}:{os.environ['PATH']}")
+            result = subprocess.run(['bash', '-c', 'set -euo pipefail\nlog() { :; }\n' + function + '\nhandle dump\n'], env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0, 'simulated parent edge accepted')
+            self.assertIn('refusing conflicting fixture group', result.stderr)
+            self.assertTrue((root / 'markers/dump.request').exists())
+            self.assertFalse((root / 'markers/dump.done').exists())
+            actions = (root / 'actions').read_text()
+            self.assertNotIn('DROP DATABASE', actions)
+            self.assertNotIn('CREATE DATABASE', actions)
+            self.assertNotIn('pg_restore', actions)
+            self.assertNotIn('PGPASSWORD=', actions)
+            self.assertNotIn('CREATE ROLE charter_syn_test', actions)
+            self.assertNotIn('ALTER ROLE', actions)
+            self.assertNotIn('GRANT charter_synthetic_inspection', actions)
+            queries = (root / 'queries').read_text()
+            self.assertIn('NOT EXISTS', queries)
+            self.assertIn('m.member=r.oid', queries)
 
 
 if __name__ == '__main__':
