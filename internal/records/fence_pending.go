@@ -616,12 +616,12 @@ func RunFenceAppend(ctx context.Context, ac FenceAC, db *pgxpool.Pool, kind, opI
 	}
 	if head.ControlSlot.Kind != "" {
 		if head.ControlSlot.Kind == kind && head.ControlSlot.ID == opID && head.ControlSlot.Generation == generation {
-			return nil, fmt.Errorf("%w: %s %s gen %d stage %s", ErrFenceAppendActive, kind, opID, generation, head.ControlSlot.Stage)
+			return nil, fmt.Errorf("%w: %w", ErrFenceAppendActive, &authority.APIError{Code: "cas_stale", Detail: fmt.Sprintf("control slot already owns %s %s gen %d stage %s", kind, opID, generation, head.ControlSlot.Stage)})
 		}
-		return nil, fmt.Errorf("%w: %s %s gen %d stage %s", ErrControlSlotOwned, head.ControlSlot.Kind, head.ControlSlot.ID, head.ControlSlot.Generation, head.ControlSlot.Stage)
+		return nil, fmt.Errorf("%w: %w", ErrControlSlotOwned, &authority.APIError{Code: "cas_stale", Detail: fmt.Sprintf("control slot owned by %s %s gen %d stage %s", head.ControlSlot.Kind, head.ControlSlot.ID, head.ControlSlot.Generation, head.ControlSlot.Stage)})
 	}
 	if head.SlotHead+1 != p0Slot {
-		return nil, fmt.Errorf("%w: P0 slot %d, AC next slot %d (cas_stale)", ErrFenceAppendStale, p0Slot, head.SlotHead+1)
+		return nil, fmt.Errorf("%w: %w", ErrFenceAppendStale, &authority.APIError{Code: "cas_stale", Detail: fmt.Sprintf("P0 slot %d, AC next slot %d", p0Slot, head.SlotHead+1)})
 	}
 	// Record the exact request content with the peer proofs excluded (each
 	// attempt re-signs; the server-side identity is the content). The field
