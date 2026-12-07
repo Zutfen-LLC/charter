@@ -97,6 +97,16 @@ func replayClosedSurfaces(t *testing.T, fx *pp10ContinuityFixture, surfaces []pp
 
 func replayIdentity(t *testing.T, fx *pp10ContinuityFixture, svc *recovery.Service, recoveryID string, generation uint64, fenceID string, step recovery.StepPlan, wantReceipt, wantProgress bool) {
 	t.Helper()
+	replayIdentityCursor(t, fx, svc, recoveryID, generation, fenceID, step, wantReceipt, wantProgress, nil)
+}
+
+type replayCursorExpectation struct {
+	position, acked uint64
+	ackDigest       []byte
+}
+
+func replayIdentityCursor(t *testing.T, fx *pp10ContinuityFixture, svc *recovery.Service, recoveryID string, generation uint64, fenceID string, step recovery.StepPlan, wantReceipt, wantProgress bool, expected *replayCursorExpectation) {
+	t.Helper()
 	chain, err := fx.operator.Chain(fx.http.ctx, fx.http.e.tenant, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -157,11 +167,16 @@ func replayIdentity(t *testing.T, fx *pp10ContinuityFixture, svc *recovery.Servi
 		t.Fatal("AC recovery control slot/owner/generation changed before terminal completion")
 	}
 	var pos, acked uint64
-	if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT position,acked_position FROM synthetic_authority_position WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&pos, &acked); err != nil {
+	var ackDigest []byte
+	if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT position,acked_position,acked_digest FROM synthetic_authority_position WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&pos, &acked, &ackDigest); err != nil {
 		t.Fatal(err)
 	}
-	if pos != acked {
-		t.Fatalf("replay cursor is split: position=%d acked=%d", pos, acked)
+	if expected == nil {
+		if pos != acked {
+			t.Fatalf("replay cursor is split: position=%d acked=%d", pos, acked)
+		}
+	} else if pos != expected.position || acked != expected.acked || !equalReplayBytes(ackDigest, expected.ackDigest) {
+		t.Fatalf("replay cursor differs from exact prepared state: position=%d want=%d acked=%d want=%d digest_equal=%t", pos, expected.position, acked, expected.acked, equalReplayBytes(ackDigest, expected.ackDigest))
 	}
 }
 
@@ -280,6 +295,14 @@ func replayGapRevokes(t *testing.T, fx *pp10ContinuityFixture, svc *recovery.Ser
 		}
 		byGrant[identity] = surface
 	}
+	var initialPosition, initialAcked uint64
+	var initialAckDigest []byte
+	if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT position,acked_position,acked_digest FROM synthetic_authority_position WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&initialPosition, &initialAcked, &initialAckDigest); err != nil {
+		return err
+	}
+	if initialPosition != cap.ImagePosition || initialAcked != cap.ImagePosition {
+		return fmt.Errorf("initial replay cursor differs from captured image: position=%d acked=%d image=%d", initialPosition, initialAcked, cap.ImagePosition)
+	}
 	seen := make(map[string]bool, len(surfaces))
 	index := uint64(0)
 	predecessor := ""
@@ -355,7 +378,9 @@ func replayGapRevokes(t *testing.T, fx *pp10ContinuityFixture, svc *recovery.Ser
 		if err := svc.Step(fx.http.ctx, fx.http.e.tenant, rid, cap.FenceID, step); err != nil {
 			return fmt.Errorf("step %s: %w", step.ID, err)
 		}
-		replayIdentity(t, fx, svc, rid, generation, cap.FenceID, step, true, true)
+		// The applied cursor advances atomically with each receipt; the image
+		// acknowledgment remains unchanged until the S6 completion transaction.
+		replayIdentityCursor(t, fx, svc, rid, generation, cap.FenceID, step, true, true, &replayCursorExpectation{position: source.Position, acked: cap.ImagePosition, ackDigest: initialAckDigest})
 		predecessor = step.ID
 		index++
 	}
@@ -501,6 +526,64 @@ func replayDrillQ25(t *testing.T, r *drillRig) string {
 	}
 	sameShape := replaySamePositionIntent(t, r, fx, surfaces, "q25")
 	return replayRowNote(t, r, "Q-25", map[string]any{"position_shape": "behind_head_and_same_position_intent", "gap_records": len(cap.Gap), "closed_surfaces": len(surfaces), "allow_counts_before": before, "image_position": cap.ImagePosition, "recovery_id": rid, "generation": generation, "barrier": barrierReceipt, "same_position": sameShape})
+}
+
+// This native surrogate creates a behind-head gap without a physical restore:
+// the AC receives four transitions while PostgreSQL retains its original image.
+// It exercises the same Q-25 replay and completion assertions, not topology.
+func TestPP10ReplayGapCursorLocal(t *testing.T) {
+	fx := newPP10ContinuityFixture(t)
+	surfaces := pp10AllSurfaces(t, fx)
+	for _, surface := range surfaces {
+		table, id := "synthetic_read_grants", surface.Grant
+		if surface.ID == "M" {
+			table = "synthetic_membership_grants"
+		} else if surface.ID == "I" {
+			table = "synthetic_inspection_requests"
+			if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT id::text FROM synthetic_inspection_requests WHERE tenant_id=$1 AND grant_id=$2`, fx.http.e.tenant, surface.Grant).Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		head, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr := authority.TransitionPayload{Kind: "revoke", GrantTable: table, GrantID: id, ActorID: "replay-fixture", IntentID: "q25-local-" + surface.ID}
+		if _, _, err = fx.operator.Append(fx.http.ctx, &authority.AppendRequest{Kind: authority.KindIntent, TenantID: fx.http.e.tenant, ExpectedSlot: head.SlotHead + 1, ExpectedAuthorityHead: head.AuthorityHead, Payload: replayJSON(t, authority.IntentPayload{IntentID: tr.IntentID, Transition: tr})}); err != nil {
+			t.Fatal(err)
+		}
+		head, err = fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err = fx.operator.Append(fx.http.ctx, &authority.AppendRequest{Kind: authority.KindRevoke, TenantID: fx.http.e.tenant, Position: head.AuthorityHead + 1, GoverningDigest: authority.Digest{1}, ExpectedSlot: head.SlotHead + 1, ExpectedAuthorityHead: head.AuthorityHead, Payload: replayJSON(t, tr)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := make(map[string]int, len(surfaces))
+	for _, surface := range surfaces {
+		before[surface.ID] = pp10SurfaceAllows(t, fx, surface)
+	}
+	svc := replayRecovery(t, fx)
+	rid, generation, cap, barrier := replayBarrierStart(t, nil, fx, svc, surfaces)
+	if err := replayGapRevokes(t, fx, svc, rid, generation, cap, surfaces); err != nil {
+		t.Fatal(err)
+	}
+	replayGateClosed(t, fx)
+	if err := svc.Attest(fx.http.ctx, fx.http.e.tenant, rid, generation); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Complete(fx.http.ctx, fx.http.e.tenant, rid, generation); err != nil {
+		t.Fatal(err)
+	}
+	pp10ReopenAfterQualification(t, fx, barrier)
+	for _, surface := range surfaces {
+		fx.http.call(t, "alice", http.MethodGet, surface.Path, "", http.StatusNotFound)
+		if pp10SurfaceAllows(t, fx, surface) != before[surface.ID] {
+			t.Fatalf("%s recovery changed allow count", surface.ID)
+		}
+	}
+	replaySamePositionIntent(t, nil, fx, surfaces, "q25-local")
 }
 
 // This native entry point exercises shared row assertions but cannot qualify
