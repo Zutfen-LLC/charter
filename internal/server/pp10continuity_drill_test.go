@@ -282,7 +282,7 @@ func drillRequireClosedRelease(t *testing.T, fx *pp10ContinuityFixture, s pp10Su
 	t.Helper()
 	countAllows := func() int {
 		var n int
-		err := fx.http.records.QueryRow(fx.http.ctx, "SELECT count(*) FROM "+s.AuditTable+" WHERE tenant_id=$1 AND actor_id=$2 AND grant_id=$3 AND action=$4 AND outcome='allow'", fx.http.e.tenant, fx.http.e.users["alice"], s.Grant, s.Action).Scan(&n)
+		err := fx.http.e.st.DB.QueryRow(fx.http.ctx, "SELECT count(*) FROM "+s.AuditTable+" WHERE tenant_id=$1 AND actor_id=$2 AND grant_id=$3 AND action=$4 AND outcome='allow'", fx.http.e.tenant, fx.http.e.users["alice"], s.Grant, s.Action).Scan(&n)
 		if err != nil {
 			t.Fatal(err)
 		}
