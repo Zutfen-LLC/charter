@@ -628,7 +628,15 @@ func (s *SyntheticInspection) resolveIntent(ctx context.Context, tenant string, 
 // missing, extra or malformed fields cannot constitute an authenticated proof.
 var inspectionUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
+// 512 bytes comfortably accommodates PostgreSQL's five fixed keys, two
+// canonical UUIDs, three numeric tokens of up to 40 bytes, and JSON spacing.
+// Bound the entire input before the decoder or projection map can allocate.
+const inspectionProjectionMaxBytes = 512
+
 func inspectionProjection(raw []byte) (map[string]json.RawMessage, bool) {
+	if len(raw) > inspectionProjectionMaxBytes {
+		return nil, false
+	}
 	d := json.NewDecoder(bytes.NewReader(raw))
 	tok, err := d.Token()
 	if err != nil || tok != json.Delim('{') {
@@ -641,7 +649,12 @@ func inspectionProjection(raw []byte) (map[string]json.RawMessage, bool) {
 			return nil, false
 		}
 		k, ok := token.(string)
-		if !ok {
+		if !ok || len(m) >= 5 {
+			return nil, false
+		}
+		switch k {
+		case "grant_id", "approver_id", "revoked_at", "expires_at", "approval_revision":
+		default:
 			return nil, false
 		}
 		if _, exists := m[k]; exists {
