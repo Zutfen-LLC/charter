@@ -4,12 +4,17 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"sync/atomic"
 	"testing"
 
+	"github.com/Zutfen-LLC/charter/internal/authority"
 	"github.com/Zutfen-LLC/charter/internal/records"
 	"github.com/Zutfen-LLC/charter/internal/recovery"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -168,6 +173,26 @@ func pp10Q16PhysicalCopy(t *testing.T, r *drillRig) string {
 		t.Fatal(err)
 	}
 	check("invalidation")
+	// S6 has not run: retain each image's own checkpoint, not an assumed
+	// common position. Read the guarded pool against this owner baseline below.
+	type checkpoint struct {
+		position, acked uint64
+		digest          []byte
+	}
+	checkpointFor := func(fx *pp10ContinuityFixture, pool *pgxpool.Pool) checkpoint {
+		t.Helper()
+		var c checkpoint
+		if err := pool.QueryRow(fx.http.ctx, `SELECT position,acked_position,acked_digest FROM synthetic_authority_position WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&c.position, &c.acked, &c.digest); err != nil {
+			t.Fatalf("checkpoint read: %v", err)
+		}
+		return c
+	}
+	sourceCheckpoint := checkpointFor(source, source.audit)
+	copyCheckpoint := checkpointFor(copyFx, copyFx.audit)
+	gapEnd := capture.Gap[len(capture.Gap)-1]
+	if sourceCheckpoint.position != gapEnd.Position || sourceCheckpoint.acked != gapEnd.Position || !bytes.Equal(sourceCheckpoint.digest, gapEnd.Digest[:]) || copyCheckpoint.position != gapEnd.Position || copyCheckpoint.acked != capture.ImagePosition || !bytes.Equal(copyCheckpoint.digest, capture.ImageDigest[:]) {
+		t.Fatal("pre-S6 image checkpoints do not match captured recovery history")
+	}
 	if err := svc.Attest(copyFx.http.ctx, copyFx.http.e.tenant, id, generation); err != nil {
 		t.Fatal(err)
 	}
@@ -178,10 +203,74 @@ func pp10Q16PhysicalCopy(t *testing.T, r *drillRig) string {
 	if err != nil || !head.RecoveryActive || head.ControlSlot.Kind != "recovery" || head.ControlSlot.ID != id || head.ControlSlot.Generation != generation {
 		t.Fatalf("pre-completion recovery owner not active: err=%v", err)
 	}
-	for name, fx := range map[string]*pp10ContinuityFixture{"source": source, "restored": copyFx} {
-		if state := records.NewAuthorityGate(fx.serving).GateStateFor(fx.http.ctx, fx.guarded, fx.http.e.tenant); state == records.GateOpenCurrent {
-			t.Fatalf("pre-completion %s gate unexpectedly open", name)
+	chain, err := copyFx.operator.Chain(copyFx.http.ctx, copyFx.http.e.tenant, 0)
+	if err != nil {
+		t.Fatalf("pre-completion chain read: %v", err)
+	}
+	if err := copyFx.operator.VerifyChain(chain, head); err != nil {
+		t.Fatalf("pre-completion chain verification: %v", err)
+	}
+	if len(chain) == 0 || uint64(len(chain)) != head.SlotHead {
+		t.Fatal("pre-completion chain is not complete")
+	}
+	var att *authority.Record
+	for i := range chain {
+		if chain[i].Slot != uint64(i+1) || chain[i].TenantID != copyFx.http.e.tenant {
+			t.Fatal("pre-completion chain slot or tenant mismatch")
 		}
+		if chain[i].Position == head.AuthorityHead && chain[i].Kind == authority.KindRecoveryAttestation {
+			att = &chain[i]
+		}
+	}
+	var payload authority.RecoveryAttestationPayload
+	if att == nil || json.Unmarshal(att.Payload, &payload) != nil || !head.AttestationHead || att.Digest != head.AuthorityHeadDigest || payload.RecoveryID != id || payload.Generation != generation || payload.FenceID != capture.FenceID || payload.GapFrom != capture.ImagePosition+1 || payload.GapTo != capture.Gap[len(capture.Gap)-1].Position || payload.PostRecoveryDigest != head.PostRecoveryDigest {
+		t.Fatal("pre-completion positioned attestation mismatch")
+	}
+	// Observations are sequential, not atomic with gate evaluation. The
+	// authenticated head and signed chain endpoint are checked around them.
+	for _, image := range []struct {
+		name       string
+		fx         *pp10ContinuityFixture
+		db, system string
+		want       checkpoint
+	}{{"source", source, sourceDB, sourceSystem, sourceCheckpoint}, {"restored", copyFx, copyDB, copySystem, copyCheckpoint}} {
+		fx := image.fx
+		tx, err := fx.guarded.Begin(fx.http.ctx)
+		if err != nil {
+			t.Fatalf("%s guarded begin: %v", image.name, err)
+		}
+		var db, system string
+		var got checkpoint
+		err = tx.QueryRow(fx.http.ctx, `SELECT current_database(), system_identifier::text FROM pg_control_system()`).Scan(&db, &system)
+		if err == nil {
+			err = tx.QueryRow(fx.http.ctx, `SELECT position,acked_position,acked_digest FROM synthetic_authority_position WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&got.position, &got.acked, &got.digest)
+		}
+		rollbackErr := tx.Rollback(fx.http.ctx)
+		if err != nil || rollbackErr != nil || db != image.db || system != image.system || got.position != image.want.position || got.acked != image.want.acked || !bytes.Equal(got.digest, image.want.digest) {
+			t.Fatalf("%s guarded identity/checkpoint mismatch: read=%v rollback=%v", image.name, err, rollbackErr)
+		}
+		servingHead, servingErr := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+		if servingErr != nil {
+			var api *authority.APIError
+			if !errors.As(servingErr, &api) || (api.Code != "forbidden" && api.Code != "cas_stale") || api.Head == nil {
+				t.Fatalf("%s serving snapshot unavailable (inconclusive): %v", image.name, servingErr)
+			}
+		}
+		if servingHead.GenesisDigest != head.GenesisDigest || servingHead.SlotHead != head.SlotHead || servingHead.AuthorityHead != head.AuthorityHead || servingHead.AuthorityHeadDigest != head.AuthorityHeadDigest || servingHead.ControlSlot != head.ControlSlot || !servingHead.RecoveryActive {
+			t.Fatalf("%s serving snapshot does not match operator recovery head", image.name)
+		}
+		if state := records.NewAuthorityGate(fx.serving).GateStateFor(fx.http.ctx, fx.guarded, fx.http.e.tenant); state != records.GateRecoveryPending {
+			t.Fatalf("%s pre-completion gate = %s, want recovery pending", image.name, state)
+		}
+		t.Logf("%s guarded checkpoint and serving snapshot observed before RECOVERY_PENDING; separate calls, not atomic", image.name)
+	}
+	after, err := copyFx.operator.Head(copyFx.http.ctx, copyFx.http.e.tenant)
+	if err != nil || !reflect.DeepEqual(after, head) {
+		t.Fatalf("pre-completion operator head changed during observations: %v", err)
+	}
+	afterChain, err := copyFx.operator.Chain(copyFx.http.ctx, copyFx.http.e.tenant, 0)
+	if err != nil || copyFx.operator.VerifyChain(afterChain, after) != nil || len(afterChain) != len(chain) || afterChain[len(afterChain)-1].Digest != chain[len(chain)-1].Digest {
+		t.Fatalf("pre-completion signed chain endpoint changed: %v", err)
 	}
 	check("pre-completion guarded observations")
 	if err := svc.Complete(copyFx.http.ctx, copyFx.http.e.tenant, id, generation); err != nil {
