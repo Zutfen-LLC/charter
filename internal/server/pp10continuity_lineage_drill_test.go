@@ -875,15 +875,22 @@ func (p *pp10AppendOrder) RoundTrip(request *http.Request) (*http.Response, erro
 		contender = authority.KindRecoveryAdmission
 	}
 	// A fence_pending (P0) record belongs to the control class named in its
-	// payload: it is held exactly like that class's own append (the winner's
-	// P0 passes once both classes have arrived; the contender's P0 waits for
-	// the winner so its CAS loss is deterministic). Without this mapping the
-	// P0 slips past the barrier and takes the shared slot while the winner
-	// is parked, inverting the row's contended ordering.
+	// payload (the control-slot kind): it is held exactly like that class's
+	// own append (the winner's P0 passes once both classes have arrived; the
+	// contender's P0 waits for the winner so its CAS loss is deterministic).
+	// Without this mapping the P0 slips past the barrier and takes the shared
+	// slot while the winner is parked, inverting the row's contended ordering.
 	if appendRequest.Kind == authority.KindFencePending {
 		var fp authority.FencePendingPayload
 		if err := json.Unmarshal(appendRequest.Payload, &fp); err == nil && fp.ControlClass != "" {
-			appendRequest.Kind = authority.Kind(fp.ControlClass)
+			switch fp.ControlClass {
+			case "recovery":
+				appendRequest.Kind = authority.KindRecoveryAdmission
+			case "handoff":
+				appendRequest.Kind = authority.KindLineageFence
+			default:
+				appendRequest.Kind = authority.Kind(fp.ControlClass)
+			}
 		}
 	}
 	if appendRequest.Kind != p.winner && appendRequest.Kind != contender {
