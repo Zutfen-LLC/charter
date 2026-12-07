@@ -1,6 +1,7 @@
 package records
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -107,7 +108,7 @@ func readCursorBinding(p store.Principal, q SyntheticReadQuery, r readIntent, g 
 		q.State, q.Outcome, q.Limit, r.digest, g.ExpiresAt.UTC().UnixMicro()})
 }
 
-func (s *SyntheticProtectedReads) readCursor(projection, token string, binding []byte) (string, error) {
+func (s *SyntheticProtectedReads) readCursor(ctx context.Context, projection, token string, binding []byte) (string, error) {
 	if token == "" {
 		return "", nil
 	}
@@ -115,6 +116,18 @@ func (s *SyntheticProtectedReads) readCursor(projection, token string, binding [
 	if err != nil || base64.RawURLEncoding.EncodeToString(sealed) != token {
 		return "", ErrNotFound
 	}
+	prefix, err := cursorHeadCommitment(ctx)
+	if err != nil {
+		return "", ErrNotFound
+	}
+	keyLen := 16
+	if projection == ProjectionAudit {
+		keyLen = 8
+	}
+	if len(sealed) != len(prefix)+keyLen+s.cursor.Overhead() || !bytes.Equal(sealed[:len(prefix)], prefix) {
+		return "", ErrNotFound
+	}
+	sealed = sealed[len(prefix):]
 	s.cursorOpens.Add(1)
 	key, err := s.cursor.Open(nil, nil, sealed, binding)
 	if err != nil {
@@ -132,7 +145,7 @@ func (s *SyntheticProtectedReads) readCursor(projection, token string, binding [
 	return hex.EncodeToString(key), nil
 }
 
-func (s *SyntheticProtectedReads) nextCursor(projection, last string, binding []byte) (string, error) {
+func (s *SyntheticProtectedReads) nextCursor(ctx context.Context, projection, last string, binding []byte) (string, error) {
 	var key []byte
 	if projection == ProjectionAudit {
 		value, err := strconv.ParseInt(last, 10, 64)
@@ -147,8 +160,12 @@ func (s *SyntheticProtectedReads) nextCursor(projection, last string, binding []
 			return "", err
 		}
 	}
+	prefix, err := cursorHeadCommitment(ctx)
+	if err != nil {
+		return "", err
+	}
 	s.cursorSeals.Add(1)
-	return base64.RawURLEncoding.EncodeToString(s.cursor.Seal(nil, nil, key, binding)), nil
+	return base64.RawURLEncoding.EncodeToString(s.cursor.Seal(prefix, nil, key, binding)), nil
 }
 
 func readReleaseLive(ctx context.Context, tx pgx.Tx, expiry time.Time) error {
@@ -219,7 +236,7 @@ func (s *SyntheticProtectedReads) Read(ctx context.Context, p store.Principal, q
 		if err != nil {
 			return err
 		}
-		last, err := s.readCursor(q.Projection, q.Cursor, binding)
+		last, err := s.readCursor(ctx, q.Projection, q.Cursor, binding)
 		if err != nil {
 			return r.audit(ctx, tx, p, "read", "cursor", nil)
 		}
@@ -261,7 +278,7 @@ func (s *SyntheticProtectedReads) page(ctx context.Context, tx pgx.Tx, tenant st
 	out := SyntheticReadPage{Rows: make([]SyntheticReadRow, 0, q.Limit)}
 	for rows.Next() {
 		if len(out.Rows) == q.Limit {
-			out.NextCursor, err = s.nextCursor(r.projection, last, binding)
+			out.NextCursor, err = s.nextCursor(ctx, r.projection, last, binding)
 			if err != nil {
 				return SyntheticReadPage{}, err
 			}
