@@ -327,35 +327,40 @@ handle() {
       log "pgA rolled back to the pre-revocation data directory ($SNAP)"
       ;;
     dump)
-      python3 - "$W/markers/dump.payload" "$W/snaps/dump.sql" "$PGA" "$PGB" <<'PY'
-import json, os, subprocess, sys
+      python3 - "$W/markers/dump.payload" "$W/snaps/dump.custom" "$PGA" "$PGB" <<'PY'
+import json, re, subprocess, sys
 payload = json.load(open(sys.argv[1]))
 out = sys.argv[2]
 pga, pgb = sys.argv[3:5]
-with open(out, "wb") as fh:
-    subprocess.run(["docker", "exec", pga, "pg_dump", "-U", "charter", "charter"], stdout=fh, check=True)
-for role in payload["roles"]:
-    group = role.get("group")
-    grant = f" GRANT {group} TO {role['name']};" if group else ""
-    sql = f"BEGIN; CREATE ROLE {role['name']} LOGIN PASSWORD '{role['password']}';{grant} EXCEPTION WHEN duplicate_object THEN NULL; END;"
-    sql = "DO $$ " + f"BEGIN CREATE ROLE {role['name']} LOGIN PASSWORD '{role['password']}';{grant} EXCEPTION WHEN duplicate_object THEN NULL; END $$;"
-    created = subprocess.run(["docker", "exec", pgb, "psql", "-U", "charter", "-d", "charter", "-c", sql], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if created.returncode != 0:
-        raise SystemExit("role provisioning failed (diagnostic suppressed)")
-    probe = subprocess.run(["docker", "exec", "-e", f"PGPASSWORD={role['password']}", pgb, "psql", "-U", role["name"], "-d", "postgres", "-h", "pgB", "-tAc", "SELECT 1"], capture_output=True, text=True)
-    if probe.returncode != 0:
-        raise SystemExit("role authentication probe failed (diagnostic suppressed)")
-chk = subprocess.run(["docker", "exec", pgb, "psql", "-U", "charter", "-d", "charter", "-tAc", "SELECT rolname FROM pg_roles WHERE rolname LIKE 'charter_syn_%'"], capture_output=True, text=True)
-print(f"roles right after creation: {chk.stdout.strip()!r} err={chk.stderr.strip()!r}")
-print("roles created on pgB")
+schema = payload['schema']
+if not re.fullmatch(r'[a-z_][a-z0-9_]*', schema):
+    raise SystemExit('invalid fixture schema')
+with open(out, 'wb') as fh:
+    subprocess.run(['docker', 'exec', pga, 'pg_dump', '-U', 'charter', '-Fc', '-n', schema, 'charter'], stdout=fh, check=True)
+# Only named, non-login fixture roles can be referenced by migration ACLs.
+groups = ('charter_evidence_app', 'charter_workspace_app', 'charter_budget_app')
+for group in groups:
+    sql = f'DO $$ BEGIN CREATE ROLE {group} NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;'
+    subprocess.run(['docker', 'exec', pgb, 'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-U', 'charter', '-d', 'charter', '-c', sql], stdout=subprocess.DEVNULL, check=True)
+for role in payload['roles']:
+    name, password, group = role['name'], role['password'], role.get('group')
+    if not re.fullmatch(r'charter_syn_[a-z0-9_]+', name) or not re.fullmatch(r'[a-zA-Z0-9]+', password):
+        raise SystemExit('invalid synthetic login metadata')
+    if group not in (None, 'charter_synthetic_inspection', 'charter_synthetic_recovery'):
+        raise SystemExit('invalid synthetic group')
+    grant = f' GRANT {group} TO {name};' if group else ''
+    sql = f"CREATE ROLE {name} LOGIN PASSWORD '{password}';{grant}"
+    created = subprocess.run(['docker', 'exec', '-i', pgb, 'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-U', 'charter', '-d', 'charter'], input=sql, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if created.returncode:
+        raise SystemExit('role provisioning failed (diagnostic suppressed)')
+    probe = subprocess.run(['docker', 'exec', '-e', f'PGPASSWORD={password}', pgb, 'psql', '-U', name, '-d', 'postgres', '-h', 'pgB', '-tAc', 'SELECT 1'], capture_output=True)
+    if probe.returncode:
+        raise SystemExit('role authentication probe failed (diagnostic suppressed)')
 PY
-      docker exec "$PGB" psql -U charter -d charter -c 'DROP DATABASE IF EXISTS charter_copy' -q >/dev/null
-      docker exec "$PGB" psql -U charter -d charter -c 'CREATE DATABASE charter_copy OWNER charter' -q >/dev/null
-      docker exec -i "$PGB" psql -U charter -d charter_copy -q -v ON_ERROR_STOP=0 <"$W/snaps/dump.sql" >"$W/out/restore.log" 2>&1 || true
-      docker exec "$PGB" psql -U charter -d charter -tAc "SELECT rolname FROM pg_roles WHERE rolname LIKE 'charter_syn_%'" > "$W/out/roles.txt"
-      log "post-restore roles: $(tr '\n' ' ' < "$W/out/roles.txt")"
-      echo "post-restore sysid: $(docker exec "$PGB" psql -U charter -d charter -tAc 'SELECT system_identifier::text FROM pg_control_system()')"
-      log "pgA dumped and restored to pgB:charter_copy"
+      docker exec "$PGB" psql -X -v ON_ERROR_STOP=1 -U charter -d charter -c 'DROP DATABASE IF EXISTS charter_copy' -q >/dev/null
+      docker exec "$PGB" psql -X -v ON_ERROR_STOP=1 -U charter -d charter -c 'CREATE DATABASE charter_copy OWNER charter' -q >/dev/null
+      docker exec -i "$PGB" pg_restore --exit-on-error -U charter -d charter_copy <"$W/snaps/dump.custom" >"$W/out/restore.log" 2>&1
+      log "schema archive restored to pgB:charter_copy with errors fatal"
       ;;
     partition|measure-partition)
       docker network disconnect "$NET" "$AC" >/dev/null
