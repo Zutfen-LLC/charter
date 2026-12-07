@@ -31,6 +31,9 @@ func TestF04HistoricalAdmissionReingest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := srv.Close(); err != nil {
+		t.Fatal(err)
+	}
 	restarted, err := NewServer(dir)
 	if err != nil || restarted.tenants[tenant].slot.Stage != "admitted" {
 		t.Fatalf("historical replay: %v", err)
@@ -54,7 +57,7 @@ func TestF04PendingClearAndDisplacement(t *testing.T) {
 	for _, mode := range []string{"clear", "displace"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
-			_, _, op, _, _ := startAC(t, dir)
+			srv, _, op, _, _ := startAC(t, dir)
 			ctx := context.Background()
 			tenant := "f04-" + mode
 			b := &AdmissionBinding{Kind: "recovery", ID: "r", Generation: 1}
@@ -85,17 +88,21 @@ func TestF04PendingClearAndDisplacement(t *testing.T) {
 			if err != nil || h.ControlSlot.Kind != "" {
 				t.Fatalf("slot after exit: %+v %v", h.ControlSlot, err)
 			}
+			if err := srv.Close(); err != nil {
+				t.Fatal(err)
+			}
 			restarted, err := NewServer(dir)
 			if err != nil || restarted.tenants[tenant].slot.Kind != "" {
 				t.Fatalf("restart after exit: %v", err)
 			}
+			_ = restarted.Close()
 		})
 	}
 }
 
 func TestF04PendingRecordContentAndRestart(t *testing.T) {
 	dir := t.TempDir()
-	_, _, op, _, _ := startAC(t, dir)
+	srv, _, op, _, _ := startAC(t, dir)
 	ctx := context.Background()
 	tenant := "f04-content"
 	binding := &AdmissionBinding{Kind: "recovery", ID: "r", Generation: 1}
@@ -110,12 +117,29 @@ func TestF04PendingRecordContentAndRestart(t *testing.T) {
 	if err != nil || retry.Digest != first.Digest || retry.Slot != first.Slot {
 		t.Fatalf("idempotent pending: %v", err)
 	}
+	if err := srv.Close(); err != nil {
+		t.Fatal(err)
+	}
 	restarted, err := NewServer(dir)
 	if err != nil {
 		t.Fatalf("restart: %v", err)
 	}
 	if restarted.tenants[tenant].slot.Stage != "pending" {
 		t.Fatal("pending state not restored")
+	}
+	_ = restarted.Close()
+}
+
+func TestF04PendingRecordContentVariants(t *testing.T) {
+	dir := t.TempDir()
+	srv, _, op, _, _ := startAC(t, dir)
+	ctx := context.Background()
+	tenant := "f04-content-variants"
+	binding := &AdmissionBinding{Kind: "recovery", ID: "r", Generation: 1}
+	p1 := &AppendRequest{Kind: KindRecoveryAdmission, TenantID: tenant, ExpectedSlot: 2, Admission: binding, Payload: mustJSON(t, RecoveryAdmissionPayload{RecoveryID: "r", Generation: 1})}
+	raw, _ := json.Marshal(map[string]any{"control_class": "recovery", "op_id": "r", "generation": 1, "request": p1})
+	if _, _, err := op.Append(ctx, &AppendRequest{Kind: KindFencePending, TenantID: tenant, ExpectedSlot: 1, Payload: raw}); err != nil {
+		t.Fatalf("pending: %v", err)
 	}
 	variants := []struct {
 		name   string
@@ -141,8 +165,12 @@ func TestF04PendingRecordContentAndRestart(t *testing.T) {
 	if _, _, err := op.Append(ctx, p1); err != nil {
 		t.Fatalf("exact admission: %v", err)
 	}
-	restarted, err = NewServer(dir)
+	if err := srv.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := NewServer(dir)
 	if err != nil || restarted.tenants[tenant].slot.Stage != "admitted" {
 		t.Fatalf("admission restart: %v", err)
 	}
+	_ = restarted.Close()
 }

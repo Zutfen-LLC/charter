@@ -27,6 +27,7 @@ func startAC(t *testing.T, dir string) (*Server, *Client, *Client, *OperatorKey,
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = srv.Close() })
 	sock := filepath.Join(dir, "ac.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
@@ -162,7 +163,7 @@ func TestBootstrapIntentTransitionAcknowledge(t *testing.T) {
 
 func TestRestartPersistenceAndTamperRefusal(t *testing.T) {
 	dir := t.TempDir()
-	_, svc, op, _, lineage := startAC(t, dir)
+	srv, svc, op, _, lineage := startAC(t, dir)
 	const tenant = "t2"
 	bootstrapHandoff(t, op, tenant, lineage.Digest(), 1)
 	ctx := context.Background()
@@ -175,6 +176,9 @@ func TestRestartPersistenceAndTamperRefusal(t *testing.T) {
 	}
 
 	// Restart from disk: state must be identical.
+	if err := srv.Close(); err != nil {
+		t.Fatal(err)
+	}
 	srv2, err := NewServer(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -203,6 +207,9 @@ func TestRestartPersistenceAndTamperRefusal(t *testing.T) {
 		tampered = append(append(tampered, line...), '\n')
 	}
 	if err := os.WriteFile(path, tampered, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv2.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := NewServer(dir); err == nil {

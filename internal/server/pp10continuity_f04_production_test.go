@@ -186,3 +186,122 @@ func TestF04AdoptChainPendingWithoutMarker(t *testing.T) {
 		t.Fatalf("adoption state %+v %v", h.ControlSlot, err)
 	}
 }
+
+// TestF04PreAdmissionRefusesOwnedSlot pins the F3 pre-admission exclusion:
+// an admission for a different operation must refuse before inserting a
+// marker when the AC control slot is already owned.
+func TestF04PreAdmissionRefusesOwnedSlot(t *testing.T) {
+	fx := newPP10ContinuityFixture(t)
+	ctx := fx.http.ctx
+	tenant := fx.http.e.tenant
+	h, err := fx.operator.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1 := authority.AppendRequest{Kind: authority.KindRecoveryAdmission, TenantID: tenant, Payload: f04JSON(t, authority.RecoveryAdmissionPayload{RecoveryID: "owner-a", Generation: 1, PriorLineage: h.ActiveLineage}), ExpectedSlot: h.SlotHead + 2, ExpectedAuthorityHead: h.AuthorityHead, Admission: &authority.AdmissionBinding{Kind: "recovery", ID: "owner-a", Generation: 1}}
+	p0 := authority.FencePendingPayload{ControlClass: "recovery", OpID: "owner-a", Generation: 1, Request: p1}
+	if _, _, err := fx.operator.Append(ctx, &authority.AppendRequest{Kind: authority.KindFencePending, TenantID: tenant, Payload: f04JSON(t, p0), ExpectedSlot: h.SlotHead + 1, ExpectedAuthorityHead: h.AuthorityHead}); err != nil {
+		t.Fatal(err)
+	}
+	req := &authority.AppendRequest{Kind: authority.KindRecoveryAdmission, TenantID: tenant, Payload: f04JSON(t, authority.RecoveryAdmissionPayload{RecoveryID: "owner-b", Generation: 1, PriorLineage: h.ActiveLineage}), ExpectedSlot: h.SlotHead + 1, ExpectedAuthorityHead: h.AuthorityHead}
+	if _, err := records.RunFenceAppend(ctx, fx.operator, fx.guarded, "recovery", "owner-b", 1, req, func() error { return nil }); !errors.Is(err, records.ErrControlSlotOwned) {
+		t.Fatalf("pre-admission refusal: %v", err)
+	}
+	m, err := records.PendingFence(ctx, fx.guarded, tenant)
+	if err != nil || m != nil {
+		t.Fatalf("stranded marker: %+v %v", m, err)
+	}
+}
+
+// TestF04ClearExitAbandonsDeterministicRefusal pins the F2 explicit exit:
+// a content-deterministic P1 refusal with a verified chain and no conflict
+// is abandoned by occupying P1's slot with fence_pending_clear, and the
+// marker is cleared.
+func TestF04ClearExitAbandonsDeterministicRefusal(t *testing.T) {
+	fx := newPP10ContinuityFixture(t)
+	ctx := fx.http.ctx
+	tenant := fx.http.e.tenant
+	h, err := fx.operator.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The malformed recovery_admission payload passes P0's structural
+	// binding and is deterministically refused by P1's payload validation.
+	req := &authority.AppendRequest{Kind: authority.KindRecoveryAdmission, TenantID: tenant, Payload: json.RawMessage(`{}`), ExpectedSlot: h.SlotHead + 1, ExpectedAuthorityHead: h.AuthorityHead}
+	if _, err := records.RunFenceAppend(ctx, fx.operator, fx.guarded, "recovery", "bad-p1", 1, req, func() error { return nil }); err == nil {
+		t.Fatal("malformed admission was accepted")
+	}
+	m, err := records.PendingFence(ctx, fx.guarded, tenant)
+	if err != nil || m != nil {
+		t.Fatalf("marker retained after clear: %+v %v", m, err)
+	}
+	head, err := fx.operator.Head(ctx, tenant)
+	if err != nil || head.ControlSlot.Kind != "" {
+		t.Fatalf("slot not cleared: %+v %v", head.ControlSlot, err)
+	}
+	chain, err := fx.operator.Chain(ctx, tenant, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for i := range chain {
+		if chain[i].Kind == authority.KindFencePendingClear {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("fence_pending_clear record missing")
+	}
+}
+
+func f04JSON(t *testing.T, v any) json.RawMessage {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// TestF04PreparedHolderBoundaryBypass exercises the prepared/in-doubt holder
+// path: AcquireTenantBoundary must classify the holder as prepared, take the
+// tenant recheck advisory lock across the append, and return a live probe.
+// The ordinary-window two-order race is covered by the D-15 physical row and
+// the boundary construction; this test proves the prepared classification and
+// bypass are actually reached with real PostgreSQL.
+func TestF04PreparedHolderBoundaryBypass(t *testing.T) {
+	fx := newPP10ContinuityFixture(t)
+	ctx := fx.http.ctx
+	tenant := fx.http.e.tenant
+	conn, err := fx.guarded.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, "BEGIN"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `SELECT true FROM tenants WHERE id=$1 FOR NO KEY UPDATE`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	gid := "f04-prepared-" + tenant
+	if _, err := conn.Exec(ctx, "PREPARE TRANSACTION '"+gid+"'"); err != nil {
+		t.Fatalf("prepare transaction: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = fx.guarded.Exec(context.Background(), "ROLLBACK PREPARED '"+gid+"'")
+	})
+	release, probe, err := records.AcquireTenantBoundary(ctx, fx.guarded, tenant)
+	if err != nil {
+		t.Fatalf("prepared-holder boundary: %v", err)
+	}
+	if probe == nil || probe() != nil {
+		release()
+		t.Fatal("prepared-holder bypass probe is not live")
+	}
+	release()
+	var remaining int
+	if err := fx.guarded.QueryRow(ctx, `SELECT count(*) FROM pg_prepared_xacts WHERE gid=$1`, gid).Scan(&remaining); err != nil || remaining != 1 {
+		t.Fatalf("prepared holder inventory: %d %v", remaining, err)
+	}
+}

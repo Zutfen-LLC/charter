@@ -322,6 +322,9 @@ func pp10SurfaceRowQ10(t *testing.T, r *drillRig) string {
 				if err := fx.acServer.Close(); err != nil {
 					t.Fatal(err)
 				}
+				if err := fx.ac.Close(); err != nil {
+					t.Fatal(err)
+				}
 				_ = fx.listener.Close() // http.Server.Close already closes its listener.
 				if err := os.RemoveAll(filepath.Dir(fx.listener.Addr().String())); err != nil {
 					t.Fatal(err)

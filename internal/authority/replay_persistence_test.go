@@ -16,7 +16,7 @@ func TestReplayPersistenceFailuresKeepExclusiveRecoveryClosed(t *testing.T) {
 		for _, boundary := range []string{"open_failure", "fsync_failure"} {
 			t.Run(string(kind)+"/"+boundary, func(t *testing.T) {
 				dir := t.TempDir()
-				_, _, operator, _, lineage := startAC(t, dir)
+				srv, _, operator, _, lineage := startAC(t, dir)
 				const tenant = "replay-durability"
 				ctx := context.Background()
 				bootstrapHandoff(t, operator, tenant, lineage.Digest(), 1)
@@ -82,6 +82,9 @@ func TestReplayPersistenceFailuresKeepExclusiveRecoveryClosed(t *testing.T) {
 				bytes, err := os.ReadFile(path)
 				if err != nil || string(bytes) != string(prefix) {
 					t.Fatal("failed replay append changed durable history")
+				}
+				if err := srv.Close(); err != nil {
+					t.Fatal(err)
 				}
 				restarted, err := NewServer(dir)
 				if err != nil {

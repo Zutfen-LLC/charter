@@ -20,7 +20,7 @@ func TestPersistenceFailureCannotExposeUnwrittenAuthority(t *testing.T) {
 func checkPersistenceFailure(t *testing.T, boundary string) {
 	t.Helper()
 	dir := t.TempDir()
-	_, serving, operator, _, lineage := startAC(t, dir)
+	srv, serving, operator, _, lineage := startAC(t, dir)
 	const tenant = "persistence-failure"
 	bootstrapHandoff(t, operator, tenant, lineage.Digest(), 1)
 	ctx := context.Background()
@@ -86,6 +86,9 @@ func checkPersistenceFailure(t *testing.T, boundary string) {
 	retained, err := os.ReadFile(path)
 	if err != nil || string(retained) != string(original) {
 		t.Fatal("failed append altered retained durable prefix")
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatal(err)
 	}
 	restarted, err := NewServer(dir)
 	if err != nil {
