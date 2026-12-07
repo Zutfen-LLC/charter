@@ -52,6 +52,7 @@ func pp10Q11PhysicalCopy(t *testing.T, r *drillRig) string {
 	position, ack := drillMarkers(t, source)
 	drillDump(t, r, source)
 	source.http.call(t, "erin", http.MethodPost, pp10SurfaceRevokePath(inspection), "", http.StatusNoContent)
+	sourceAuditBefore := source.counts()
 	copyFx := drillAttach(t, r, source, r.lineage)
 	// Never pass source-owner or source-guarded connections to recovery helpers.
 	clonedEnv := *copyFx.http.e
@@ -79,6 +80,9 @@ func pp10Q11PhysicalCopy(t *testing.T, r *drillRig) string {
 	rid, generation, err := svc.Admission(copyFx.http.ctx, copyFx.http.e.tenant)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := svc.Drain(copyFx.http.ctx, copyFx.http.e.tenant, rid, recovery.DrainOptions{OldLineageDigest: copyFx.lineage.Digest()}); err == nil {
+		t.Fatal("Q-11 accepted a drain without positive evidence")
 	}
 	sourceBarrier := pp10PositiveBarrier(t, source, rid, generation)
 	copyBarrier := pp10PositiveBarrier(t, copyFx, rid, generation)
@@ -172,6 +176,9 @@ func pp10Q11PhysicalCopy(t *testing.T, r *drillRig) string {
 		s.Grant = rg.ID
 		s.Path = readPagePath(rg, projection, f.e.p1, f.matter, "")
 		pp10Q11Audit(t, copyFx, s.AuditTable, s.Order, "alice", "read", "allow", func() { pp10SurfaceRead(t, copyFx, s, http.StatusOK) })
+	}
+	if after := source.counts(); after != sourceAuditBefore {
+		t.Fatalf("Q-11 source audit changed during copy recovery and use: before=%+v after=%+v", sourceAuditBefore, after)
 	}
 	return fmt.Sprintf("physical copy guarded recovery completed with one gap revoke, gap-touched invalidation, old grants/cursors denied and fresh M/I/L/A request/approve/use; source=%s copy=%s; other Q-11 clauses not claimed", sourceSystem, copySystem)
 }
