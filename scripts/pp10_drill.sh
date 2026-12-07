@@ -15,6 +15,21 @@ CONTROLLER_GID=$(id -g)
 REPO=$(cd "$(dirname "$0")/.." && git rev-parse --show-toplevel)
 BASE_W=${PP10_DRILL_WORK:-/home/zutfen/charter-74-drill}
 NET=charter74drill
+PGA=drill-pgA
+PGB=drill-pgB
+AC=drill-ac
+GO=drill-go
+if [[ -n ${PP10_DRILL_NAMESPACE:-} ]]; then
+  if [[ ! $PP10_DRILL_NAMESPACE =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; then
+    printf '[drill] invalid resource namespace\n' >&2
+    exit 2
+  fi
+  NET=$PP10_DRILL_NAMESPACE-net
+  PGA=$PP10_DRILL_NAMESPACE-pgA
+  PGB=$PP10_DRILL_NAMESPACE-pgB
+  AC=$PP10_DRILL_NAMESPACE-ac
+  GO=$PP10_DRILL_NAMESPACE-go
+fi
 PGPW=${PP10_DRILL_PG_PASSWORD:-test}
 E=${PP10_DRILL_EVIDENCE:-/home/zutfen/charter-74-evidence}
 ROWS=${*:-}
@@ -38,7 +53,7 @@ RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$-$(openssl rand -hex 8)"
 W="$BASE_W/attempt-$RUN_ID"
 ACSTORE="$BASE_W/acstore-$RUN_ID"
 PRIVATE="$BASE_W/private-$RUN_ID"
-for resource in "$NET" drill-pgA drill-pgB drill-ac drill-go; do
+for resource in "$NET" "$PGA" "$PGB" "$AC" "$GO"; do
   if docker inspect "$resource" >/dev/null 2>&1; then
     printf '[drill] refusing pre-existing resource: %s\\n' "$resource" >&2
     exit 2
@@ -90,7 +105,7 @@ PY
 }
 # The AC store must start empty each run: the rig provisions it with fresh
 # operator keys (root-owned leftovers from prior runs are removed in-container).
-test -z "$(docker ps -q --filter name=^/drill-ac$)"
+test -z "$(docker ps -q --filter "name=^/$AC$")"
 
 preserve_attempt() {
   mkdir -p "$E"
@@ -108,7 +123,7 @@ preserve_attempt() {
   done
 }
 cleanup() {
-  for resource in drill-go drill-ac drill-pgA drill-pgB; do
+  for resource in "$GO" "$AC" "$PGA" "$PGB"; do
     if [ "$(docker inspect -f '{{ index .Config.Labels "pp10-run" }}' "$resource" 2>/dev/null || true)" = "$RUN_ID" ]; then
       docker rm -f "$resource" >/dev/null 2>&1 || true
     fi
@@ -156,16 +171,16 @@ chmod 600 "$PRIVATE/tls"/*-key.pem "$PRIVATE/tls/ca-key.pem"
 cp "$PRIVATE/tls/ca.pem" "$PRIVATE/tls/client.pem" "$PRIVATE/tls/client-key.pem" "$W/client-tls/"
 chmod 600 "$W/client-tls/"*
 
-docker run -d --name drill-pgA --label "pp10-run=$RUN_ID" --network "$NET" --network-alias pgA \
+docker run -d --name "$PGA" --label "pp10-run=$RUN_ID" --network "$NET" --network-alias pgA \
   --env-file "$PRIVATE/postgres.env" \
   postgres:16 -c max_prepared_transactions=10 >/dev/null
 OWN_PGA=1
-docker run -d --name drill-pgB --label "pp10-run=$RUN_ID" --network "$NET" --network-alias pgB \
+docker run -d --name "$PGB" --label "pp10-run=$RUN_ID" --network "$NET" --network-alias pgB \
   --env-file "$PRIVATE/postgres.env" \
   postgres:16 -c max_prepared_transactions=10 >/dev/null
 OWN_PGB=1
-wait_pg drill-pgA
-wait_pg drill-pgB
+wait_pg "$PGA"
+wait_pg "$PGB"
 # Authenticate over TCP with the actual private credential before any row.
 for endpoint in pgA pgB; do
   docker run --rm --network "$NET" --env-file "$PRIVATE/postgres.env" \
@@ -191,7 +206,7 @@ PY
 # must stay empty (the composition ACL check requires it). pgB needs only the
 # cluster-level group roles the dump/restore grants reference; they are
 # created idempotently without touching public.
-docker exec -i drill-pgB psql -U charter -d charter -q -v ON_ERROR_STOP=1 <<'SQL'
+docker exec -i "$PGB" psql -U charter -d charter -q -v ON_ERROR_STOP=1 <<'SQL'
 DO $$ BEGIN
   CREATE ROLE charter_synthetic_inspection NOLOGIN;
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
@@ -199,7 +214,7 @@ DO $$ BEGIN
   CREATE ROLE charter_synthetic_recovery NOLOGIN;
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 SQL
-log "pgB group roles provisioned (pgA left clean for the fixture) sysid=$(docker exec drill-pgB psql -U charter -d charter -tAc 'SELECT system_identifier::text FROM pg_control_system()' | tr -d '[:space:]')"
+log "pgB group roles provisioned (pgA left clean for the fixture) sysid=$(docker exec "$PGB" psql -U charter -d charter -tAc 'SELECT system_identifier::text FROM pg_control_system()' | tr -d '[:space:]')"
 
 handle() {
   local name=$1
@@ -207,80 +222,81 @@ handle() {
     keygen)
       local pub
       pub=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["operator_pub"])' "$W/markers/keygen.payload")
-      docker run -d --name drill-ac --label "pp10-run=$RUN_ID" --network "$NET" --network-alias ac \
+      docker run -d --name "$AC" --label "pp10-run=$RUN_ID" --network "$NET" --network-alias ac \
         -v "$ACSTORE":/store -v "$W/out":/ac:ro -v "$PRIVATE/tls":/tls:ro \
         golang:1.26-bookworm /ac/charter-ac -store /store -addr :9091 \
         -deployment charter74-drill -operator-key "$pub" \
         -tls-cert /tls/server.pem -tls-key /tls/server-key.pem -tls-client-ca /tls/ca.pem >/dev/null
       OWN_AC=1
       sleep 2
-      docker cp drill-ac:/store/genesis.json "$W/public/genesis.json" >/dev/null
+      docker cp "$AC:/store/genesis.json" "$W/public/genesis.json" >/dev/null
       chmod 600 "$W/public/genesis.json"
       log "charter-ac host provisioned with verified mTLS; only public genesis shared"
       ;;
     q07-snapshot|q08-snapshot)
       SNAP=${name%%-*}
-      docker stop drill-pgA >/dev/null
+      docker stop "$PGA" >/dev/null
       rm -rf "$W/snaps/$SNAP"
-      docker cp drill-pgA:/var/lib/postgresql/data "$W/snaps/$SNAP" 2>/dev/null || {
-        docker start drill-pgA >/dev/null; log "snapshot failed"; exit 1; }
-      docker start drill-pgA >/dev/null; wait_pg drill-pgA
+      docker cp "$PGA:/var/lib/postgresql/data" "$W/snaps/$SNAP" 2>/dev/null || {
+        docker start "$PGA" >/dev/null; log "snapshot failed"; exit 1; }
+      docker start "$PGA" >/dev/null; wait_pg "$PGA"
       log "pgA snapshot taken ($SNAP)"
       ;;
     q07-rollback|q08-rollback)
       SNAP=${name%%-*}
-      docker stop drill-pgA >/dev/null
+      docker stop "$PGA" >/dev/null
       # Empty the data directory through a helper container (exec cannot run
       # on a stopped container), then restore the snapshot wholesale so no
       # post-snapshot WAL survives.
-      docker run --rm --volumes-from drill-pgA golang:1.26-bookworm \
+      docker run --rm --volumes-from "$PGA" golang:1.26-bookworm \
         sh -c 'rm -rf /var/lib/postgresql/data/*' >/dev/null 2>&1 || true
-      docker cp "$W/snaps/$SNAP/." drill-pgA:/var/lib/postgresql/data/
-      docker run --rm --volumes-from drill-pgA -v "$W/snaps/$SNAP":/snap --user 0:0 golang:1.26-bookworm chown -R 999:999 /var/lib/postgresql/data >/dev/null
-      docker start drill-pgA >/dev/null; wait_pg drill-pgA
+      docker cp "$W/snaps/$SNAP/." "$PGA:/var/lib/postgresql/data/"
+      docker run --rm --volumes-from "$PGA" -v "$W/snaps/$SNAP":/snap --user 0:0 golang:1.26-bookworm chown -R 999:999 /var/lib/postgresql/data >/dev/null
+      docker start "$PGA" >/dev/null; wait_pg "$PGA"
       log "pgA rolled back to the pre-revocation data directory ($SNAP)"
       ;;
     dump)
-      python3 - "$W/markers/dump.payload" "$W/snaps/dump.sql" <<'PY'
+      python3 - "$W/markers/dump.payload" "$W/snaps/dump.sql" "$PGA" "$PGB" <<'PY'
 import json, os, subprocess, sys
 payload = json.load(open(sys.argv[1]))
 out = sys.argv[2]
+pga, pgb = sys.argv[3:5]
 with open(out, "wb") as fh:
-    subprocess.run(["docker", "exec", "drill-pgA", "pg_dump", "-U", "charter", "charter"], stdout=fh, check=True)
+    subprocess.run(["docker", "exec", pga, "pg_dump", "-U", "charter", "charter"], stdout=fh, check=True)
 for role in payload["roles"]:
     group = role.get("group")
     grant = f" GRANT {group} TO {role['name']};" if group else ""
     sql = f"BEGIN; CREATE ROLE {role['name']} LOGIN PASSWORD '{role['password']}';{grant} EXCEPTION WHEN duplicate_object THEN NULL; END;"
     sql = "DO $$ " + f"BEGIN CREATE ROLE {role['name']} LOGIN PASSWORD '{role['password']}';{grant} EXCEPTION WHEN duplicate_object THEN NULL; END $$;"
-    created = subprocess.run(["docker", "exec", "drill-pgB", "psql", "-U", "charter", "-d", "charter", "-c", sql], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    created = subprocess.run(["docker", "exec", pgb, "psql", "-U", "charter", "-d", "charter", "-c", sql], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if created.returncode != 0:
         raise SystemExit("role provisioning failed (diagnostic suppressed)")
-    probe = subprocess.run(["docker", "exec", "-e", f"PGPASSWORD={role['password']}", "drill-pgB", "psql", "-U", role["name"], "-d", "postgres", "-h", "pgB", "-tAc", "SELECT 1"], capture_output=True, text=True)
+    probe = subprocess.run(["docker", "exec", "-e", f"PGPASSWORD={role['password']}", pgb, "psql", "-U", role["name"], "-d", "postgres", "-h", "pgB", "-tAc", "SELECT 1"], capture_output=True, text=True)
     if probe.returncode != 0:
         raise SystemExit("role authentication probe failed (diagnostic suppressed)")
-chk = subprocess.run(["docker", "exec", "drill-pgB", "psql", "-U", "charter", "-d", "charter", "-tAc", "SELECT rolname FROM pg_roles WHERE rolname LIKE 'charter_syn_%'"], capture_output=True, text=True)
+chk = subprocess.run(["docker", "exec", pgb, "psql", "-U", "charter", "-d", "charter", "-tAc", "SELECT rolname FROM pg_roles WHERE rolname LIKE 'charter_syn_%'"], capture_output=True, text=True)
 print(f"roles right after creation: {chk.stdout.strip()!r} err={chk.stderr.strip()!r}")
 print("roles created on pgB")
 PY
-      docker exec drill-pgB psql -U charter -d charter -c 'DROP DATABASE IF EXISTS charter_copy' -q >/dev/null
-      docker exec drill-pgB psql -U charter -d charter -c 'CREATE DATABASE charter_copy OWNER charter' -q >/dev/null
-      docker exec -i drill-pgB psql -U charter -d charter_copy -q -v ON_ERROR_STOP=0 <"$W/snaps/dump.sql" >"$W/out/restore.log" 2>&1 || true
-      docker exec drill-pgB psql -U charter -d charter -tAc "SELECT rolname FROM pg_roles WHERE rolname LIKE 'charter_syn_%'" > "$W/out/roles.txt"
+      docker exec "$PGB" psql -U charter -d charter -c 'DROP DATABASE IF EXISTS charter_copy' -q >/dev/null
+      docker exec "$PGB" psql -U charter -d charter -c 'CREATE DATABASE charter_copy OWNER charter' -q >/dev/null
+      docker exec -i "$PGB" psql -U charter -d charter_copy -q -v ON_ERROR_STOP=0 <"$W/snaps/dump.sql" >"$W/out/restore.log" 2>&1 || true
+      docker exec "$PGB" psql -U charter -d charter -tAc "SELECT rolname FROM pg_roles WHERE rolname LIKE 'charter_syn_%'" > "$W/out/roles.txt"
       log "post-restore roles: $(tr '\n' ' ' < "$W/out/roles.txt")"
-      echo "post-restore sysid: $(docker exec drill-pgB psql -U charter -d charter -tAc 'SELECT system_identifier::text FROM pg_control_system()')"
+      echo "post-restore sysid: $(docker exec "$PGB" psql -U charter -d charter -tAc 'SELECT system_identifier::text FROM pg_control_system()')"
       log "pgA dumped and restored to pgB:charter_copy"
       ;;
     partition|measure-partition)
-      docker network disconnect "$NET" drill-ac >/dev/null
+      docker network disconnect "$NET" "$AC" >/dev/null
       log "AC host partitioned from the network"
       ;;
     reunite|measure-reunite)
-      docker network connect --alias ac "$NET" drill-ac >/dev/null
+      docker network connect --alias ac "$NET" "$AC" >/dev/null
       sleep 1
       log "AC host reattached"
       ;;
     restart-ac)
-      docker restart drill-ac >/dev/null
+      docker restart "$AC" >/dev/null
       sleep 2
       log "AC host restarted (durable store preserved)"
       ;;
@@ -289,11 +305,11 @@ PY
       # PostgreSQL acked position. The store is written by the AC container
       # (root), so the copy goes through the docker daemon like the pgA
       # snapshots: stop, docker cp out, restart.
-      docker stop drill-ac >/dev/null
+      docker stop "$AC" >/dev/null
       rm -rf "$W/ac-snapshot"
-      docker cp drill-ac:/store "$W/ac-snapshot" 2>/dev/null || {
-        docker start drill-ac >/dev/null; log "ac snapshot failed"; exit 1; }
-      docker start drill-ac >/dev/null
+      docker cp "$AC:/store" "$W/ac-snapshot" 2>/dev/null || {
+        docker start "$AC" >/dev/null; log "ac snapshot failed"; exit 1; }
+      docker start "$AC" >/dev/null
       sleep 2
       log "AC store snapshot taken (q10)"
       ;;
@@ -301,11 +317,11 @@ PY
       # Empty the live store through a helper container (exec cannot run on
       # a stopped container), restore the snapshot wholesale, restart the
       # AC on it — the physical rollback the row asserts.
-      docker stop drill-ac >/dev/null
-      docker run --rm --volumes-from drill-ac golang:1.26-bookworm \
+      docker stop "$AC" >/dev/null
+      docker run --rm --volumes-from "$AC" golang:1.26-bookworm \
         sh -c 'rm -rf /store/*' >/dev/null 2>&1 || true
-      docker cp "$W/ac-snapshot/." drill-ac:/store/
-      docker start drill-ac >/dev/null
+      docker cp "$W/ac-snapshot/." "$AC:/store/"
+      docker start "$AC" >/dev/null
       sleep 2
       log "AC store restored to the pre-append snapshot (q10)"
       ;;
@@ -335,7 +351,7 @@ fi
 
 verify_source_snapshot
 OWN_GO=1
-docker run --rm --user "$CONTROLLER_UID:$CONTROLLER_GID" --name drill-go --label "pp10-run=$RUN_ID" --network "$NET" \
+docker run --rm --user "$CONTROLLER_UID:$CONTROLLER_GID" --name "$GO" --label "pp10-run=$RUN_ID" --network "$NET" \
   -v "$SOURCE":/src:ro -v /home/zutfen/go/pkg/mod:/mods -v "$W/build-cache":/cache \
   -v "$W":/work -v "$W/client-tls":/tls:ro -w /src \
   -e GOTOOLCHAIN=local -e GOMODCACHE=/mods -e GOCACHE=/cache -e GOPROXY=off -e HOME=/cache \
