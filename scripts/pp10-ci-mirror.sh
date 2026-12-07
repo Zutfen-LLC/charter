@@ -1,19 +1,32 @@
 #!/bin/bash
 # Run from the source tree under the caller's provisioned, isolated environment.
 # Usage: bash scripts/pp10-ci-mirror.sh NEW_EVIDENCE_DIR
-set -u
+set -uo pipefail
+umask 077
 if [ "$#" -ne 1 ] || [ -e "$1" ]; then echo 'supply a new evidence directory' >&2; exit 2; fi
 E=$1
-mkdir -p "$E" || exit 2
 head_before=$(git rev-parse HEAD) || exit 2
-[ -z "$(git status --porcelain)" ] || { echo 'source tree must be clean' >&2; exit 2; }
+status_before=$(git status --porcelain) || { echo 'initial git status failed' >&2; exit 2; }
+[ -z "$status_before" ] || { echo 'source tree must be clean' >&2; exit 2; }
+mkdir -- "$E" || exit 2
 fail=0
 gate() {
-  local n=$1 command=$2 rc
+  local n=$1 command=$2 rc log first last
+  local -a pipeline_status
+  log=$E/gate-$n.log
   printf '=== G%s\n' "$n"
-  { printf 'HEAD=%s\n' "$head_before"; sh -c "$command"; } >"$E/gate-$n.log" 2>&1
-  rc=$?
-  printf 'EXIT=%s\n' "$rc" >>"$E/gate-$n.log"
+  # Keep command status separate from the evidence writer's status. The
+  # writer must finish before recording or publishing the gate result.
+  { printf 'HEAD=%s\n' "$head_before" || exit 125; sh -c "$command"; } 2>&1 | tee -- "$log" >/dev/null
+  pipeline_status=("${PIPESTATUS[@]}")
+  rc=${pipeline_status[0]}
+  if [ "${pipeline_status[1]}" -ne 0 ] || [ ! -f "$log" ] || [ -L "$log" ] ||
+     ! printf 'EXIT=%s\n' "$rc" >>"$log" ||
+     ! IFS= read -r first <"$log" || ! last=$(tail -n 1 -- "$log") ||
+     [ "$first" != "HEAD=$head_before" ] || [ "$last" != "EXIT=$rc" ]; then
+    printf 'G%s: cannot persist and verify %s\n' "$n" "$log" >&2
+    rc=125
+  fi
   if [ "$rc" -eq 0 ]; then printf 'G%s PASS\n' "$n"; else printf 'G%s FAIL\n' "$n"; fail=$((fail+1)); fi
 }
 gate 01 'out=$(gofmt -l .) || exit $?; [ -z "$out" ] || { printf "%s\n" "$out"; exit 1; }; echo G01_PASS'
@@ -36,6 +49,14 @@ printf "LIST_EXIT=%s TEST_EXIT=%s REPORT_EXIT=%s\n" "$list_status" "$go_status" 
 echo G11_PASS'
 gate 12 'PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/contracts && echo G12_PASS'
 head_after=$(git rev-parse HEAD) || exit 2
-if [ "$head_before" != "$head_after" ] || [ -n "$(git status --porcelain)" ]; then echo 'source identity changed' >&2; fail=$((fail+1)); fi
-printf 'FAILURES=%s\n' "$fail" | tee "$E/summary.txt"
+status_after=$(git status --porcelain) || { echo 'final git status failed' >&2; exit 2; }
+if [ "$head_before" != "$head_after" ] || [ -n "$status_after" ]; then echo 'source identity changed' >&2; fail=$((fail+1)); fi
+summary=FAILURES=$fail
+if ! printf '%s\n' "$summary" | tee -- "$E/summary.txt" >/dev/null ||
+   [ ! -f "$E/summary.txt" ] || [ -L "$E/summary.txt" ] ||
+   ! stored=$(cat -- "$E/summary.txt") || [ "$stored" != "$summary" ]; then
+  echo 'cannot persist and verify gate summary' >&2
+  exit 2
+fi
+printf '%s\n' "$summary"
 [ "$fail" -eq 0 ]
