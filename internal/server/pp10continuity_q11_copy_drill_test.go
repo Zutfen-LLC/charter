@@ -136,5 +136,42 @@ func pp10Q11PhysicalCopy(t *testing.T, r *drillRig) string {
 			t.Fatalf("Q-11 unexpected membership output %q", body)
 		}
 	})
-	return fmt.Sprintf("physical copy guarded recovery completed with one gap revoke, gap-touched invalidation, old grants/cursors denied and fresh membership request/approve/use; source=%s copy=%s; remaining Q-11 clauses not claimed", sourceSystem, copySystem)
+	f := copyFx.http
+	var holdID string
+	if err := f.e.st.DB.QueryRow(f.ctx, `SELECT hold_id::text FROM synthetic_inspection_requests WHERE tenant_id=$1 AND grant_id=$2`, f.e.tenant, inspection.Grant).Scan(&holdID); err != nil {
+		t.Fatal(err)
+	}
+	var ir records.SyntheticRequestResult
+	pp10Q11Audit(t, copyFx, inspection.AuditTable, inspection.Order, "dave", "request", "allow", func() {
+		ir = decodeMembership[records.SyntheticRequestResult](t, f.call(t, "dave", "POST", "/v1/synthetic/inspection/requests", fmt.Sprintf(`{"project_id":%q,"matter_id":%q,"turn_id":%q,"hold_id":%q,"reviewer_id":%q,"purpose":"surface qualification"}`, f.e.p1, f.matter, f.fixture.turn.TurnID, holdID, f.e.users["alice"]), 201))
+	})
+	var ig records.SyntheticGrant
+	pp10Q11Audit(t, copyFx, inspection.AuditTable, inspection.Order, "erin", "approve", "allow", func() {
+		ig = decodeMembership[records.SyntheticGrant](t, f.call(t, "erin", "POST", "/v1/synthetic/inspection/requests/"+ir.ID+"/approve", fmt.Sprintf(`{"selection_digest":%q}`, ir.Digest), 201))
+	})
+	if ig.ID == "" || ig.ID == inspection.Grant {
+		t.Fatal("Q-11 inspection grant identity not fresh")
+	}
+	freshInspection := inspection
+	freshInspection.Grant = ig.ID
+	freshInspection.Path = "/v1/synthetic/inspection/grants/" + ig.ID + "/events"
+	pp10Q11Audit(t, copyFx, inspection.AuditTable, inspection.Order, "alice", "use", "allow", func() { pp10SurfaceRead(t, copyFx, freshInspection, http.StatusOK) })
+	for _, old := range []pp10Surface{lifecycle, audit} {
+		projection := "lifecycle"
+		if old.ID == "A" {
+			projection = "audit"
+		}
+		var rr records.SyntheticReadRequest
+		pp10Q11Audit(t, copyFx, old.AuditTable, old.Order, "dave", "request", "allow", func() { rr = readRequest(t, f, "dave", f.e.p1, f.matter, f.e.users["alice"], projection, 90) })
+		var rg records.SyntheticReadGrant
+		pp10Q11Audit(t, copyFx, old.AuditTable, old.Order, "erin", "approve", "allow", func() { rg = readApprove(t, f, "erin", rr) })
+		if rg.ID == "" || rg.ID == old.Grant {
+			t.Fatalf("Q-11 %s grant identity not fresh", old.ID)
+		}
+		s := old
+		s.Grant = rg.ID
+		s.Path = readPagePath(rg, projection, f.e.p1, f.matter, "")
+		pp10Q11Audit(t, copyFx, s.AuditTable, s.Order, "alice", "read", "allow", func() { pp10SurfaceRead(t, copyFx, s, http.StatusOK) })
+	}
+	return fmt.Sprintf("physical copy guarded recovery completed with one gap revoke, gap-touched invalidation, old grants/cursors denied and fresh M/I/L/A request/approve/use; source=%s copy=%s; other Q-11 clauses not claimed", sourceSystem, copySystem)
 }
