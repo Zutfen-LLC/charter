@@ -90,6 +90,9 @@ func pp10Q16PhysicalCopy(t *testing.T, r *drillRig) string {
 			t.Fatalf("%s pool outside copy", name)
 		}
 	}
+	if got := pp10PreservationSnapshot(t, source); got != baseline {
+		t.Fatal("source preservation baseline changed after dump/revoke")
+	}
 	if got := pp10PreservationSnapshot(t, copyFx); got != baseline {
 		t.Fatal("restored preservation baseline differs from source")
 	}
