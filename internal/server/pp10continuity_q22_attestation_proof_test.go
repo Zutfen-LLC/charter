@@ -13,6 +13,7 @@ import (
 
 	"github.com/Zutfen-LLC/charter/internal/authority"
 	"github.com/Zutfen-LLC/charter/internal/records"
+	"github.com/Zutfen-LLC/charter/internal/recovery"
 )
 
 // q22Canonical independently frames the PG governing rows; the SQL row
@@ -117,6 +118,13 @@ func TestPP10Q22R7IndependentAttestation(t *testing.T) {
 		t.Fatal(err)
 	}
 	pp10CheckReplayStep(t, fx, rid, generation, cap.FenceID, step, true, true)
+	if err := svc.Invalidate(fx.http.ctx, fx.http.e.tenant, rid, cap.FenceID, []recovery.Invalidation{{GrantTable: "synthetic_membership_grants", GrantID: membership.Grant, Reason: "gap_touched"}}); err != nil {
+		t.Fatal(err)
+	}
+	var markerCount int
+	if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT count(*) FROM synthetic_grant_invalidations WHERE tenant_id=$1 AND grant_table='synthetic_membership_grants' AND grant_id=$2`, fx.http.e.tenant, membership.Grant).Scan(&markerCount); err != nil || markerCount != 1 {
+		t.Fatalf("exact gap-touched invalidation marker: count=%d err=%v", markerCount, err)
+	}
 	if err := svc.Attest(fx.http.ctx, fx.http.e.tenant, rid, generation); err != nil {
 		t.Fatal(err)
 	}
