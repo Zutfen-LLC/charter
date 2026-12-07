@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Zutfen-LLC/charter/internal/store"
@@ -24,8 +25,16 @@ import (
 const MaxSyntheticReadPage = 50
 
 type SyntheticProtectedReads struct {
-	fixture *SyntheticMembership
-	cursor  cipher.AEAD
+	fixture     *SyntheticMembership
+	cursor      cipher.AEAD
+	cursorOpens atomic.Uint64
+	cursorSeals atomic.Uint64
+}
+
+// CursorOperationCounts reports actual AEAD calls on this store instance.
+// It neither exposes the cursor key nor changes cursor acceptance.
+func (s *SyntheticProtectedReads) CursorOperationCounts() (opens, seals uint64) {
+	return s.cursorOpens.Load(), s.cursorSeals.Load()
 }
 
 // NewSyntheticProtectedReadStore requires explicit isolated fixture credentials.
@@ -106,6 +115,7 @@ func (s *SyntheticProtectedReads) readCursor(projection, token string, binding [
 	if err != nil || base64.RawURLEncoding.EncodeToString(sealed) != token {
 		return "", ErrNotFound
 	}
+	s.cursorOpens.Add(1)
 	key, err := s.cursor.Open(nil, nil, sealed, binding)
 	if err != nil {
 		return "", ErrNotFound
@@ -137,6 +147,7 @@ func (s *SyntheticProtectedReads) nextCursor(projection, last string, binding []
 			return "", err
 		}
 	}
+	s.cursorSeals.Add(1)
 	return base64.RawURLEncoding.EncodeToString(s.cursor.Seal(nil, nil, key, binding)), nil
 }
 
