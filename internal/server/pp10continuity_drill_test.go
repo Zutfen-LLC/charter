@@ -276,6 +276,27 @@ func drillMarkers(t *testing.T, fx *pp10ContinuityFixture) (position, acked uint
 	return position, acked
 }
 
+// drillRequireClosedRelease measures each refusal against the serving database,
+// including attached copies (whose fixture's e.st.DB still points at the source).
+func drillRequireClosedRelease(t *testing.T, fx *pp10ContinuityFixture, s pp10Surface) string {
+	t.Helper()
+	countAllows := func() int {
+		var n int
+		err := fx.http.records.QueryRow(fx.http.ctx, "SELECT count(*) FROM "+s.AuditTable+" WHERE tenant_id=$1 AND actor_id=$2 AND grant_id=$3 AND action=$4 AND outcome='allow'", fx.http.e.tenant, fx.http.e.users["alice"], s.Grant, s.Action).Scan(&n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	beforeAllow, beforeUnknown := countAllows(), pp10RefusalUnknowns(t, fx)
+	body := fx.http.call(t, "alice", http.MethodGet, s.Path, "", http.StatusServiceUnavailable)
+	afterAllow, afterUnknown := countAllows(), pp10RefusalUnknowns(t, fx)
+	if body != "{\"error\":\"unavailable\"}\n" || afterAllow != beforeAllow || afterUnknown != beforeUnknown+1 {
+		t.Fatalf("%s refusal: body=%q allow delta=%d unknown delta=%d; want sanitized body, 0 allows, 1 unknown", s.ID, body, afterAllow-beforeAllow, afterUnknown-beforeUnknown)
+	}
+	return body
+}
+
 // drillRowQ08Rollback is the structural case (Q-08): pgA's data directory is
 // rolled back to a pre-revocation snapshot — no hook, no marker — while the
 // AC keeps the revocation. The gate must refuse and the guarded recovery
@@ -284,17 +305,27 @@ func drillRowQ08Rollback(t *testing.T, r *drillRig) string {
 	fx := newPP10DrillFixture(t, r, r.lineage)
 	req := fx.http.propose(t)
 	g := fx.http.grant(t, req)
+	surfaces := pp10AllSurfaces(t, fx)
 	before := fx.counts()
+	snapshotPos, snapshotAck := drillMarkers(t, fx)
+	snapshotHead, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil || snapshotPos != snapshotAck || snapshotHead.AuthorityHead != snapshotPos {
+		t.Fatalf("Q-08 snapshot markers position=%d acked=%d head=%d err=%v", snapshotPos, snapshotAck, snapshotHead.AuthorityHead, err)
+	}
 	drillSignal(t, r, "q08-snapshot", "")
 	drillWait(t, r, "q08-snapshot")
 	fx.http.call(t, "erin", http.MethodPost, membershipRevokePath(g.ID), "", 204)
 	head, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
-	if err != nil || head.AuthorityHead != 3 {
+	if err != nil || head.AuthorityHead != snapshotHead.AuthorityHead+1 {
 		t.Fatalf("post-revoke head: %v head=%d", err, head.AuthorityHead)
 	}
 	drillSignal(t, r, "q08-rollback", "")
 	drillWait(t, r, "q08-rollback")
-	body := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
+	pp10RequireGateState(t, fx, records.GateClosedConflict)
+	body := drillRequireClosedRelease(t, fx, pp10Surface{ID: "M-original", Path: membershipReadPath(fx.http.e.p1, g.ID), Grant: g.ID, AuditTable: "synthetic_membership_audit", Action: "use"})
+	for _, surface := range surfaces {
+		drillRequireClosedRelease(t, fx, surface)
+	}
 	after := fx.counts()
 	var revoked *string
 	if err := fx.http.records.QueryRow(fx.http.ctx,
@@ -306,16 +337,16 @@ func drillRowQ08Rollback(t *testing.T, r *drillRig) string {
 		t.Fatalf("Q-08 rollback did not restore the live grant image: revoked_at=%s", *revoked)
 	}
 	position, acked := drillMarkers(t, fx)
-	h2, _ := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
-	if strings.Contains(body, "protected fixture body") || after.Allow != before.Allow || position != 2 || acked != 2 || h2.AuthorityHead != 3 {
+	h2, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil || strings.Contains(body, "protected fixture body") || after.Allow != before.Allow || position != snapshotPos || acked != snapshotAck || h2.AuthorityHead != head.AuthorityHead {
 		t.Fatalf("Q-08 expectations failed: allow delta=%d position=%d acked=%d head=%d", after.Allow-before.Allow, position, acked, h2.AuthorityHead)
 	}
-	note := drillReconcile(t, fx, "re-drive-revoke", "synthetic_membership_grants", g.ID, "recorded revocation at authority head 3 unacknowledged by the restored database")
+	note := drillReconcile(t, fx, "re-drive-revoke", "synthetic_membership_grants", g.ID, "recorded revocation unacknowledged by the restored database")
 	denied := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
 	if strings.Contains(denied, "protected fixture body") {
 		t.Fatal("Q-08: revoked grant served after guarded recovery")
 	}
-	return "data-dir rollback: sanitized 503 (AC head 3 vs restored markers 2, live grant image, zero allow); guarded recovery reconciled and re-opened; " + note
+	return "data-dir rollback: sanitized 503 (AC one beyond restored markers, live grant image, zero allow); guarded recovery remains held closed; " + note
 }
 
 func drillReconcile(t *testing.T, fx *pp10ContinuityFixture, stepID, grantTable, grantID, rationale string) string {
@@ -374,6 +405,7 @@ func drillRowQ06RestoreCopy(t *testing.T, r *drillRig) string {
 	req := fx.http.propose(t)
 	g := fx.http.grant(t, req)
 	drillSeedHolds(t, fx, 5)
+	surfaces := pp10AllSurfaces(t, fx)
 	rreq := readRequest(t, fx.http, "dave", fx.http.e.p1, fx.http.matter, fx.http.e.users["alice"], "lifecycle", 90)
 	rg := readApprove(t, fx.http, "erin", rreq)
 	page1 := decodeMembership[struct {
@@ -383,14 +415,25 @@ func drillRowQ06RestoreCopy(t *testing.T, r *drillRig) string {
 		t.Fatal("Q-06: first page returned no cursor")
 	}
 	dumpPos, dumpAcked := drillMarkers(t, fx)
+	dumpHead, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil || dumpPos != dumpAcked || dumpHead.AuthorityHead != dumpAcked {
+		t.Fatalf("Q-06 dump markers position=%d acked=%d head=%d err=%v", dumpPos, dumpAcked, dumpHead.AuthorityHead, err)
+	}
 	drillDump(t, r, fx)
 	fx.http.call(t, "erin", http.MethodPost, readRevokePath(rg), "", 204)
 	fx.http.call(t, "erin", http.MethodPost, membershipRevokePath(g.ID), "", 204)
 	copyFx := drillAttach(t, r, fx, r.lineage)
-	body := copyFx.http.call(t, "alice", http.MethodGet, membershipReadPath(copyFx.http.e.p1, g.ID), "", 503)
+	// The attached fixture retains the source e.st.DB; classify against pgB.
+	if state := records.NewAuthorityGate(copyFx.serving).GateStateFor(copyFx.http.ctx, copyFx.http.records, copyFx.http.e.tenant); state != records.GateClosedConflict {
+		t.Fatalf("Q-06 copy readiness state=%s want=%s", state, records.GateClosedConflict)
+	}
+	body := drillRequireClosedRelease(t, copyFx, pp10Surface{ID: "M-original", Path: membershipReadPath(copyFx.http.e.p1, g.ID), Grant: g.ID, AuditTable: "synthetic_membership_audit", Action: "use"})
+	for _, surface := range surfaces {
+		drillRequireClosedRelease(t, copyFx, surface)
+	}
 	position, acked := drillMarkers(t, copyFx)
-	h, _ := copyFx.serving.Head(copyFx.http.ctx, copyFx.http.e.tenant)
-	if strings.Contains(body, "protected fixture body") || position != dumpPos || acked != dumpAcked || h.AuthorityHead != dumpPos+2 {
+	h, err := copyFx.serving.Head(copyFx.http.ctx, copyFx.http.e.tenant)
+	if err != nil || strings.Contains(body, "protected fixture body") || position != dumpPos || acked != dumpAcked || h.AuthorityHead != dumpPos+2 {
 		t.Fatalf("Q-06 expectations failed: position=%d acked=%d dump-pos=%d head=%d want-head=%d",
 			position, acked, dumpPos, h.AuthorityHead, dumpPos+2)
 	}
@@ -401,12 +444,18 @@ func drillRowQ06RestoreCopy(t *testing.T, r *drillRig) string {
 	if strings.Contains(cursorBody, "rows") || strings.Contains(garbageBody, "rows") {
 		t.Fatal("Q-07: closed copy served paginated output")
 	}
-	return "restored copy refused: sanitized 503 (copy markers at dump head vs AC head beyond); original-process and corrupted cursors refused by the gate before cursor-key consultation"
+	return "restored copy refused: sanitized 503 (copy markers at dump head vs AC head beyond); original-process and corrupted cursors refused; cursor-key ordering not instrumented"
 }
 
 func drillRowQ07CursorOrdering(t *testing.T, r *drillRig) string {
 	fx := newPP10DrillFixture(t, r, r.lineage)
 	drillSeedHolds(t, fx, 5)
+	surfaces := pp10AllSurfaces(t, fx)
+	// Inspection decisions populate the audit projection with multiple rows.
+	pp10SurfaceRead(t, fx, surfaces[1], 200)
+	pp10SurfaceRead(t, fx, surfaces[1], 200)
+	audit := surfaces[3]
+	audit.Path += "&limit=1"
 	rreq := readRequest(t, fx.http, "dave", fx.http.e.p1, fx.http.matter, fx.http.e.users["alice"], "lifecycle", 90)
 	rg := readApprove(t, fx.http, "erin", rreq)
 	page1 := decodeMembership[struct {
@@ -415,21 +464,48 @@ func drillRowQ07CursorOrdering(t *testing.T, r *drillRig) string {
 	if page1.NextCursor == "" {
 		t.Fatal("Q-07: first page returned no cursor")
 	}
+	auditPage := decodeMembership[records.SyntheticReadPage](t, fx.http.call(t, "alice", http.MethodGet, audit.Path, "", 200))
+	if auditPage.NextCursor == "" {
+		t.Fatal("Q-07: audit first page returned no cursor")
+	}
+	beforePos, beforeAck := drillMarkers(t, fx)
+	beforeHead, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil || beforePos != beforeAck || beforeHead.AuthorityHead != beforeAck {
+		t.Fatalf("Q-07 pre-snapshot markers position=%d acked=%d head=%d err=%v", beforePos, beforeAck, beforeHead.AuthorityHead, err)
+	}
 	drillSignal(t, r, "q07-snapshot", "")
 	drillWait(t, r, "q07-snapshot")
 	fx.http.call(t, "erin", http.MethodPost, readRevokePath(rg), "", 204)
 	drillSignal(t, r, "q07-rollback", "")
 	drillWait(t, r, "q07-rollback")
-	// The rolled-back image holds the pre-revocation state: the gate is
-	// closed (CONFLICT) and refuses both a valid pre-rollback cursor and a
-	// corrupted one with the sanitized 503 before any cursor-key
-	// consultation — the identical refusal shape proves the gate ran first.
-	cursorBody := fx.http.call(t, "alice", http.MethodGet,
-		readPagePath(rg, "lifecycle", fx.http.e.p1, fx.http.matter, "&limit=2&state=failed&cursor="+page1.NextCursor), "", 503)
-	garbageBody := fx.http.call(t, "alice", http.MethodGet,
-		readPagePath(rg, "lifecycle", fx.http.e.p1, fx.http.matter, "&limit=2&state=failed&cursor=corrupted"), "", 503)
+	// Equal sanitized responses cover both cursor inputs, but do not alone
+	// instrument or prove the ordering of cursor-key consultation.
+	pp10RequireGateState(t, fx, records.GateClosedConflict)
+	position, acked := drillMarkers(t, fx)
+	head, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil || position != beforePos || acked != beforeAck || head.AuthorityHead != beforeHead.AuthorityHead+1 {
+		t.Fatalf("Q-07 post-rollback markers position=%d acked=%d head=%d err=%v", position, acked, head.AuthorityHead, err)
+	}
+	life := pp10Surface{ID: "L", Path: readPagePath(rg, "lifecycle", fx.http.e.p1, fx.http.matter, "&limit=2&state=failed"), Grant: rg.ID, AuditTable: "synthetic_read_decisions", Action: "read"}
+	cursorLife := life
+	cursorLife.Path += "&cursor=" + page1.NextCursor
+	cursorBody := drillRequireClosedRelease(t, fx, cursorLife)
+	garbageLife := life
+	garbageLife.Path += "&cursor=corrupted"
+	garbageBody := drillRequireClosedRelease(t, fx, garbageLife)
 	if strings.Contains(cursorBody, "rows") || strings.Contains(garbageBody, "rows") || cursorBody != garbageBody {
-		t.Fatal("Q-07: cursor consulted before gate refusal")
+		t.Fatal("Q-07: cursor refusal mismatch")
+	}
+	cursorAudit := audit
+	cursorAudit.Path += "&cursor=" + auditPage.NextCursor
+	drillRequireClosedRelease(t, fx, cursorAudit)
+	garbageAudit := audit
+	garbageAudit.Path += "&cursor=corrupted"
+	drillRequireClosedRelease(t, fx, garbageAudit)
+	position, acked = drillMarkers(t, fx)
+	head, err = fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil || position != beforePos || acked != beforeAck || head.AuthorityHead != beforeHead.AuthorityHead+1 {
+		t.Fatalf("Q-07 post-refusal markers position=%d acked=%d head=%d err=%v", position, acked, head.AuthorityHead, err)
 	}
 	note := drillReconcile(t, fx, "q07-re-drive-revoke", "synthetic_read_grants", rg.ID, "recorded reads-grant revocation unacknowledged by the restored database")
 	denied := fx.http.call(t, "alice", http.MethodGet,
@@ -437,7 +513,7 @@ func drillRowQ07CursorOrdering(t *testing.T, r *drillRig) string {
 	if strings.Contains(denied, "rows") {
 		t.Fatal("Q-07: revoked grant served after guarded recovery")
 	}
-	return "data-dir rollback: valid and corrupted cursors refused identically by the closed gate before cursor-key consultation; " + note
+	return "data-dir rollback: valid pre-rollback and corrupted L/A cursors returned sanitized refusals; cursor-key ordering and restored-process mint are not instrumented; " + note
 }
 
 // drillRowQ27PartitionDrain: the AC host is partitioned while an admitted

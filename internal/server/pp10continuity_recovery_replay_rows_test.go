@@ -340,6 +340,23 @@ func pp10AssertCompletedRecovery(t *testing.T, fx *pp10ContinuityFixture, recove
 	return *complete
 }
 
+// pp10Q11Audit brackets one operation and checks its one durable decision,
+// including action and outcome, rather than inferring it from aggregate totals.
+func pp10Q11Audit(t *testing.T, fx *pp10ContinuityFixture, table, order, actor, action, outcome string, operation func()) {
+	t.Helper()
+	query := "SELECT count(*) FROM " + table + " WHERE tenant_id=$1"
+	before := pp10Count(t, fx, query, fx.http.e.tenant)
+	operation()
+	if delta := pp10Count(t, fx, query, fx.http.e.tenant) - before; delta != 1 {
+		t.Fatalf("Q-11 %s %s audit delta=%d, want 1", table, action, delta)
+	}
+	var gotActor, gotAction, gotOutcome string
+	err := fx.http.e.st.DB.QueryRow(fx.http.ctx, "SELECT actor_id::text,action,outcome FROM "+table+" WHERE tenant_id=$1 ORDER BY "+order+" DESC LIMIT 1", fx.http.e.tenant).Scan(&gotActor, &gotAction, &gotOutcome)
+	if err != nil || gotActor != fx.http.e.users[actor] || gotAction != action || gotOutcome != outcome {
+		t.Fatalf("Q-11 %s decision: actor=%s action=%s outcome=%s err=%v", table, gotActor, gotAction, gotOutcome, err)
+	}
+}
+
 func pp10RecoveryRow11(t *testing.T, fx *pp10ContinuityFixture, before pp10AuditCounts) pp10ContinuityRow {
 	t.Helper()
 	row := pp10ContinuityRow{ID: "Q-11", Path: "M/I/L/A"}
@@ -366,6 +383,11 @@ func pp10RecoveryRow11(t *testing.T, fx *pp10ContinuityFixture, before pp10Audit
 		t.Fatal("Q-11 did not save a pre-recovery result and continuation cursor")
 	}
 	cursor := page.NextCursor
+	auditPagePath := readPagePath(records.SyntheticReadGrant{ID: audit.Grant}, "audit", fx.http.e.p1, fx.http.matter, "&limit=2")
+	auditPage := decodeMembership[records.SyntheticReadPage](t, fx.http.call(t, "alice", http.MethodGet, auditPagePath, "", http.StatusOK))
+	if auditPage.NextCursor == "" || len(auditPage.Rows) != 2 {
+		t.Fatal("Q-11 did not save an audit continuation")
+	}
 	for _, s := range []pp10Surface{membership, inspection, lifecycle, audit} {
 		pp10SurfaceRead(t, fx, s, http.StatusOK)
 	}
@@ -391,8 +413,12 @@ func pp10RecoveryRow11(t *testing.T, fx *pp10ContinuityFixture, before pp10Audit
 		pp10CheckReplayStep(t, fx, rid, generation, cap.FenceID, step, true, true)
 		predecessor = step.ID
 	}
+	invalidationsBefore := pp10Count(t, fx, `SELECT count(*) FROM synthetic_grant_invalidations WHERE tenant_id=$1`, fx.http.e.tenant)
 	if err := svc.Invalidate(fx.http.ctx, fx.http.e.tenant, rid, cap.FenceID, []recovery.Invalidation{{GrantTable: "synthetic_inspection_requests", GrantID: inspection.Grant, Reason: "gap_touched"}}); err != nil {
 		t.Fatalf("Q-11 gap-touched invalidation: %v", err)
+	}
+	if delta := pp10Count(t, fx, `SELECT count(*) FROM synthetic_grant_invalidations WHERE tenant_id=$1`, fx.http.e.tenant) - invalidationsBefore; delta != 1 {
+		t.Fatalf("Q-11 invalidation durable stale marker delta=%d", delta)
 	}
 	if err := svc.Attest(fx.http.ctx, fx.http.e.tenant, rid, generation); err != nil {
 		t.Fatalf("Q-11 attestation: %v", err)
@@ -405,33 +431,89 @@ func pp10RecoveryRow11(t *testing.T, fx *pp10ContinuityFixture, before pp10Audit
 		t.Fatal("Q-11 recovery fabricated or imported source decision audits")
 	}
 	for _, s := range []pp10Surface{membership, inspection} {
-		body := fx.http.call(t, "alice", http.MethodGet, s.Path, "", http.StatusNotFound)
-		if strings.Contains(body, "protected fixture body") || pp10SurfaceAllows(t, fx, s) != 1 {
-			t.Fatalf("Q-11 restored %s grant revived or changed its saved allow", s.ID)
-		}
+		pp10Q11Audit(t, fx, s.AuditTable, s.Order, "alice", "use", "deny", func() {
+			body := fx.http.call(t, "alice", http.MethodGet, s.Path, "", http.StatusNotFound)
+			if strings.Contains(body, "protected fixture body") || pp10SurfaceAllows(t, fx, s) != 1 {
+				t.Fatalf("Q-11 restored %s grant revived or changed its saved allow", s.ID)
+			}
+		})
 	}
 	if pp10Count(t, fx, `SELECT count(*) FROM synthetic_grant_invalidations WHERE tenant_id=$1 AND grant_table='synthetic_inspection_requests' AND grant_id=$2 AND recovery_id=$3 AND reason='gap_touched'`, fx.http.e.tenant, inspection.Grant, rid) != 1 {
 		t.Fatal("Q-11 gap-touched grant lacks its exact stale disposition")
 	}
-	if body := fx.http.call(t, "alice", http.MethodGet, pagePath+"&cursor="+cursor, "", http.StatusNotFound); strings.Contains(body, "rows") || strings.Contains(body, "protected fixture body") {
-		t.Fatalf("Q-11 saved cursor served after recovery: %q", body)
-	}
+	pp10Q11Audit(t, fx, lifecycle.AuditTable, lifecycle.Order, "alice", "read", "deny", func() {
+		if body := fx.http.call(t, "alice", http.MethodGet, pagePath+"&cursor="+cursor, "", http.StatusNotFound); strings.Contains(body, "rows") || strings.Contains(body, "protected fixture body") {
+			t.Fatalf("Q-11 saved cursor served after recovery: %q", body)
+		}
+		if pp10Count(t, fx, `SELECT count(*) FROM synthetic_read_decisions WHERE id=(SELECT max(id) FROM synthetic_read_decisions WHERE tenant_id=$1) AND projection='lifecycle' AND action='read' AND outcome='deny' AND reason_class='cursor'`, fx.http.e.tenant) != 1 {
+			t.Fatal("Q-11 lifecycle cursor denial lacks cursor reason")
+		}
+	})
+	pp10Q11Audit(t, fx, audit.AuditTable, audit.Order, "alice", "read", "deny", func() {
+		if body := fx.http.call(t, "alice", http.MethodGet, auditPagePath+"&cursor="+auditPage.NextCursor, "", http.StatusNotFound); strings.Contains(body, "rows") {
+			t.Fatalf("Q-11 saved audit cursor served after recovery: %q", body)
+		}
+		if pp10Count(t, fx, `SELECT count(*) FROM synthetic_read_decisions WHERE id=(SELECT max(id) FROM synthetic_read_decisions WHERE tenant_id=$1) AND projection='audit' AND action='read' AND outcome='deny' AND reason_class='cursor'`, fx.http.e.tenant) != 1 {
+			t.Fatal("Q-11 audit cursor denial lacks cursor reason")
+		}
+	})
 	pp10SurfaceRead(t, fx, lifecycle, http.StatusOK)
 	pp10SurfaceRead(t, fx, audit, http.StatusOK)
-	request := fx.http.propose(t)
-	fresh := fx.http.grant(t, request)
+	var request records.SyntheticMembershipRequest
+	pp10Q11Audit(t, fx, membership.AuditTable, membership.Order, "carol", "request", "allow", func() { request = fx.http.propose(t) })
+	var fresh records.SyntheticMembershipGrant
+	pp10Q11Audit(t, fx, membership.AuditTable, membership.Order, "erin", "approve", "allow", func() { fresh = fx.http.grant(t, request) })
 	if fresh.ID == membership.Grant {
 		t.Fatal("Q-11 fresh request/approval reused the restored grant identity")
 	}
-	freshBody := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, fresh.ID), "", http.StatusOK)
-	if freshBody != "{\"title\":\"fixture title\",\"body\":\"protected fixture body\"}\n" {
-		t.Fatalf("Q-11 fresh request/approval did not produce exact bytes: %q", freshBody)
+	pp10Q11Audit(t, fx, membership.AuditTable, membership.Order, "alice", "use", "allow", func() {
+		freshBody := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, fresh.ID), "", http.StatusOK)
+		if freshBody != "{\"title\":\"fixture title\",\"body\":\"protected fixture body\"}\n" {
+			t.Fatalf("Q-11 fresh request/approval did not produce exact bytes: %q", freshBody)
+		}
+	})
+	f := fx.http
+	var holdID string
+	if err := f.e.st.DB.QueryRow(f.ctx, `SELECT hold_id::text FROM synthetic_inspection_requests WHERE tenant_id=$1 AND grant_id=$2`, f.e.tenant, inspection.Grant).Scan(&holdID); err != nil {
+		t.Fatal(err)
+	}
+	var ir records.SyntheticRequestResult
+	pp10Q11Audit(t, fx, inspection.AuditTable, inspection.Order, "dave", "request", "allow", func() {
+		ir = decodeMembership[records.SyntheticRequestResult](t, f.call(t, "dave", "POST", "/v1/synthetic/inspection/requests", fmt.Sprintf(`{"project_id":%q,"matter_id":%q,"turn_id":%q,"hold_id":%q,"reviewer_id":%q,"purpose":"surface qualification"}`, f.e.p1, f.matter, f.fixture.turn.TurnID, holdID, f.e.users["alice"]), 201))
+	})
+	var ig records.SyntheticGrant
+	pp10Q11Audit(t, fx, inspection.AuditTable, inspection.Order, "erin", "approve", "allow", func() {
+		ig = decodeMembership[records.SyntheticGrant](t, f.call(t, "erin", "POST", "/v1/synthetic/inspection/requests/"+ir.ID+"/approve", fmt.Sprintf(`{"selection_digest":%q}`, ir.Digest), 201))
+	})
+	if ig.ID == inspection.Grant || ig.ID == "" {
+		t.Fatal("Q-11 fresh inspection identity not distinct")
+	}
+	is := inspection
+	is.Grant = ig.ID
+	is.Path = "/v1/synthetic/inspection/grants/" + ig.ID + "/events"
+	pp10Q11Audit(t, fx, is.AuditTable, is.Order, "alice", "use", "allow", func() { pp10SurfaceRead(t, fx, is, http.StatusOK) })
+	for _, old := range []pp10Surface{lifecycle, audit} {
+		projection := "lifecycle"
+		if old.ID == "A" {
+			projection = "audit"
+		}
+		var rr records.SyntheticReadRequest
+		pp10Q11Audit(t, fx, old.AuditTable, old.Order, "dave", "request", "allow", func() { rr = readRequest(t, f, "dave", f.e.p1, f.matter, f.e.users["alice"], projection, 90) })
+		var rg records.SyntheticReadGrant
+		pp10Q11Audit(t, fx, old.AuditTable, old.Order, "erin", "approve", "allow", func() { rg = readApprove(t, f, "erin", rr) })
+		if rg.ID == old.Grant || rg.ID == "" {
+			t.Fatalf("Q-11 fresh %s identity not distinct", old.ID)
+		}
+		s := old
+		s.Grant = rg.ID
+		s.Path = readPagePath(rg, projection, f.e.p1, f.matter, "")
+		pp10Q11Audit(t, fx, s.AuditTable, s.Order, "alice", "read", "allow", func() { pp10SurfaceRead(t, fx, s, http.StatusOK) })
 	}
 	row.Scenario, row.Readiness, row.HTTPStatus = "verified recovery after restored Q-06 image; revoke, gap-touched stale disposition, fresh approval, saved result/cursor", "ready (OPEN_CURRENT)", http.StatusNotFound
 	row.AuditDelta = pp10AuditDelta(fx.counts(), before)
 	row.ProtectedOutput = true
 	row.Qualification = "PASS"
-	row.Note = fmt.Sprintf("exact M and I source revokes replayed; I durably marked gap_touched; original grant ids remain 404, saved read decisions remain unchanged, saved cursor is refused, L/A projections remain usable, and fresh membership request+approval produces a distinct grant with exact bytes; positive barrier=%s; completion attestation/gap, head=acked=position, S6 receipt/audit/root and recovery_complete read back matched", barrier.ControlID)
+	row.Note = fmt.Sprintf("exact M and I source revokes replayed; I also marked gap_touched; revoked IDs refused, L/A saved cursors refused and retained grants readable; fresh M/I/L/A request, approval and exact projection use have distinct IDs and individual durable allow decisions; positive barrier=%s; attestation gap, head=acked=position, S6 receipt/audit/root and recovery_complete matched; in-place restore surrogate, not physical restore", barrier.ControlID)
 	return row
 }
 

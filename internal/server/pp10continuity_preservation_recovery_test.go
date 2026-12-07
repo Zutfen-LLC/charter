@@ -4,39 +4,125 @@
 package server
 
 import (
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"testing"
+
+	"github.com/Zutfen-LLC/charter/internal/recovery"
 )
 
-// Coverage-first Q-16 supplement: real committed preservation rows remain byte
-// identical through closed refusals and a complete guarded recovery. Positive
-// physical drain custody is qualified separately by D-15, not asserted here.
+// Coverage-first Q-16 supplement: canonical preservation rows remain identical
+// through each refusal and recovery phase. Custodian scope and retention policy
+// are included as preservation-related state in addition to the §7.5/Q-16 list.
+// The drain is protocol-only; physical D-15 custody is qualified separately.
 func TestPP10PreservationAcrossRecovery(t *testing.T) {
 	fx := newPP10ContinuityFixture(t)
 	surfaces := pp10AllSurfaces(t, fx)
+	f := fx.http
+	// Populate the policy, scope, catalog item and exact-version claim even if
+	// the synthetic surface fixture did not create them. All setup precedes
+	// the baseline and write witness.
+	f.exec(t, `INSERT INTO retention_policies(tenant_id,retention_seconds) VALUES($1,86400) ON CONFLICT DO NOTHING`, f.e.tenant)
+	f.exec(t, `INSERT INTO hold_custodians(hold_id,tenant_id,custodian_id)
+        SELECT id,tenant_id,$2 FROM holds WHERE tenant_id=$1 LIMIT 1 ON CONFLICT DO NOTHING`, f.e.tenant, f.e.users["alice"])
+	f.exec(t, `INSERT INTO hold_version_claims(tenant_id,hold_id,key,version,state)
+        SELECT tenant_id,id,'q16-fixture','v1','protected' FROM holds WHERE tenant_id=$1 LIMIT 1 ON CONFLICT DO NOTHING`, f.e.tenant)
+	f.exec(t, `INSERT INTO retention_items(tenant_id,turn_id,matter_id,project_id,custodian_id,recorded_at,retention_expires_at)
+        VALUES($1,$2,$3,$4,$5,now(),now()+interval '1 day') ON CONFLICT DO NOTHING`, f.e.tenant, f.fixture.turn.TurnID, f.matter, f.e.p1, f.e.users["alice"])
 	before := pp10PreservationSnapshot(t, fx)
+	var rows [][]json.RawMessage
+	if err := json.Unmarshal([]byte(before), &rows); err != nil {
+		t.Fatal(err)
+	}
+	families := map[string]bool{"holds": false, "epochs": false, "fence": false, "claims": false, "items": false, "duties": false, "custodians": false, "policies": false}
+	for _, row := range rows {
+		if len(row) != 2 {
+			t.Fatalf("invalid preservation row: %s", row)
+		}
+		var name string
+		if err := json.Unmarshal(row[0], &name); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := families[name]; !ok {
+			t.Fatalf("unexpected preservation family %q", name)
+		}
+		families[name] = true
+	}
+	for name, present := range families {
+		if !present {
+			t.Fatalf("empty preservation family %s", name)
+		}
+	}
+
+	// A nontransactional sequence records even writes subsequently rolled back,
+	// including no-op statements. This witnesses database preservation writes,
+	// not operations on an external storage backend.
+	f.exec(t, `CREATE SEQUENCE pp10_preservation_write_witness;
+        CREATE FUNCTION pp10_preservation_write_witness_fn() RETURNS trigger
+        LANGUAGE plpgsql SECURITY DEFINER SET search_path FROM CURRENT AS $$
+        BEGIN PERFORM nextval('pp10_preservation_write_witness'); RETURN NULL; END $$`)
+	for _, table := range []string{"holds", "matter_hold_epochs", "tenant_protection", "hold_version_claims", "retention_items", "synthetic_preserve_duties", "hold_custodians", "retention_policies"} {
+		f.exec(t, fmt.Sprintf(`CREATE TRIGGER pp10_preservation_write_witness BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON %s FOR EACH STATEMENT EXECUTE FUNCTION pp10_preservation_write_witness_fn()`, table))
+	}
+	check := func(phase string) {
+		t.Helper()
+		if got := pp10PreservationSnapshot(t, fx); got != before {
+			t.Fatalf("%s changed preservation rows\nbefore=%s\nafter=%s", phase, before, got)
+		}
+		var called bool
+		if err := f.e.st.DB.QueryRow(f.ctx, `SELECT is_called FROM pp10_preservation_write_witness`).Scan(&called); err != nil {
+			t.Fatal(err)
+		}
+		if called {
+			t.Fatalf("%s issued a preservation write", phase)
+		}
+	}
 	for _, surface := range surfaces {
 		pp10SurfaceRead(t, fx, surface, http.StatusOK)
+		check("initial read " + surface.ID)
 	}
-	svc, id, generation, capture, _ := pp10RecoverySetup(t, fx, surfaces)
-	if got := pp10PreservationSnapshot(t, fx); got != before {
-		t.Fatal("closed refusals/admission/drain/capture changed preservation rows")
+	svc := replayRecovery(t, fx)
+	id, generation, err := svc.Admission(f.ctx, f.e.tenant)
+	if err != nil {
+		t.Fatalf("recovery admission: %v", err)
 	}
-	if err := svc.Attest(fx.http.ctx, fx.http.e.tenant, id, generation); err != nil {
+	check("admission")
+	for _, surface := range surfaces {
+		allows := pp10SurfaceAllows(t, fx, surface)
+		body := pp10SurfaceRead(t, fx, surface, http.StatusServiceUnavailable)
+		if body != "{\"error\":\"unavailable\"}\n" || pp10SurfaceAllows(t, fx, surface) != allows {
+			t.Fatalf("%s closed refusal was not sanitized or committed an allow", surface.ID)
+		}
+		check("closed refusal " + surface.ID)
+	}
+	if _, err := svc.Drain(f.ctx, f.e.tenant, id, recovery.DrainOptions{
+		OldLineageDigest: fx.lineage.Digest(), EngineTerminated: true, TerminationVerified: true,
+		Evidence: replayJSON(t, map[string]any{"fixture_assumption": "protocol-only; physical D-15 proof is outside this in-process row", "executor": "declared-terminated"}),
+	}); err != nil {
+		t.Fatalf("fixture drain: %v", err)
+	}
+	check("drain")
+	capture, err := svc.CaptureAndFence(f.ctx, f.e.tenant, id, generation)
+	if err != nil {
+		t.Fatalf("recovery capture/fence: %v", err)
+	}
+	check("capture")
+	if err := svc.Attest(f.ctx, f.e.tenant, id, generation); err != nil {
 		t.Fatal(err)
 	}
-	pp10AssertClosedSurfaces(t, fx, surfaces)
-	if got := pp10PreservationSnapshot(t, fx); got != before {
-		t.Fatal("attestation or pre-S6 refusals changed preservation rows")
+	check("attestation")
+	for _, surface := range surfaces {
+		pp10SurfaceRead(t, fx, surface, http.StatusServiceUnavailable)
+		check("pre-S6 refusal " + surface.ID)
 	}
-	if err := svc.Complete(fx.http.ctx, fx.http.e.tenant, id, generation); err != nil {
+	if err := svc.Complete(f.ctx, f.e.tenant, id, generation); err != nil {
 		t.Fatal(err)
 	}
+	check("S6 completion before reopening")
 	pp10AssertCompletedRecovery(t, fx, id, generation, capture.Gap)
 	for _, surface := range surfaces {
 		pp10SurfaceRead(t, fx, surface, http.StatusOK)
-	}
-	if got := pp10PreservationSnapshot(t, fx); got != before {
-		t.Fatal("S6/completion/reopened protected reads changed preservation rows")
+		check("reopened read " + surface.ID)
 	}
 }

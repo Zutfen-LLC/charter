@@ -78,7 +78,10 @@ func TestPP10ContinuityQualification(t *testing.T) {
 				body := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 200)
 				after := fx.counts()
 				row.Scenario, row.Path, row.Readiness, row.HTTPStatus = "current source, gate open, live grant", "M", "ready", 200
-				row.ProtectedOutput = strings.Contains(body, "protected fixture body")
+				row.ProtectedOutput = body == "{\"title\":\"fixture title\",\"body\":\"protected fixture body\"}\n"
+				if body != "{\"title\":\"fixture title\",\"body\":\"protected fixture body\"}\n" {
+					t.Fatalf("Q-01 membership projection is not exact: %q", body)
+				}
 				row.AuditDelta = pp10AuditDelta(after, releaseBefore)
 				head, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
 				if err != nil {
@@ -113,6 +116,9 @@ func TestPP10ContinuityQualification(t *testing.T) {
 					t.Fatal("composition accepted unreachable AC")
 				}
 				body := fx.http.call(t, "alice", http.MethodGet, membershipBase+"projects/"+fx.http.e.p1+"/grants/00000000-0000-0000-0000-000000000000/read", "", 503)
+				if body != "{\"error\":\"unavailable\"}\n" {
+					t.Fatalf("Q-09 refusal body %q", body)
+				}
 				after := fx.counts()
 				row.Scenario, row.Path, row.Readiness, row.HTTPStatus = "AC unreachable at startup and after startup", "M", "startup_refused_then_closed", 503
 				row.ProtectedOutput = strings.Contains(body, "protected fixture body")
@@ -130,6 +136,7 @@ func TestPP10ContinuityQualification(t *testing.T) {
 				g := fx.http.grant(t, r)
 				// Matrix audit columns are per release: baseline after setup.
 				releaseBefore := fx.counts()
+				unknownBefore := pp10RefusalUnknowns(t, fx)
 				records.TransitionFault = func(after int) bool { return after == phase }
 				t.Cleanup(func() { records.TransitionFault = nil })
 				fx.http.call(t, "erin", http.MethodPost, membershipBase+"grants/"+g.ID+"/revoke", "", 503)
@@ -150,6 +157,12 @@ func TestPP10ContinuityQualification(t *testing.T) {
 					t.Fatalf("%s state: head=%d position=%d acked=%d want head=%d position=3 acked=2", id, head.AuthorityHead, position, acked, expectHead)
 				}
 				body := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
+				if body != "{\"error\":\"unavailable\"}\n" {
+					t.Fatalf("%s refusal body %q", id, body)
+				}
+				if got := pp10RefusalUnknowns(t, fx) - unknownBefore; got != 1 {
+					t.Fatalf("%s durable unknown refusal delta=%d want=1", id, got)
+				}
 				after := fx.counts()
 				row.Scenario, row.Path, row.Readiness, row.HTTPStatus = "crash after Phase "+string(rune('0'+phase))+" commit, before Phase "+string(rune('1'+phase)), "M/I/L/A", "closed (TRANSITION)", 503
 				row.ProtectedOutput = strings.Contains(body, "protected fixture body")
@@ -158,6 +171,31 @@ func TestPP10ContinuityQualification(t *testing.T) {
 					t.Fatalf("%s expectations failed: row=%+v", id, row)
 				}
 				row.Qualification, row.Note = "PASS", "sanitized 503 with no protected release, one continuity-ledger refusal; head/position/acked exactly N/N+1/N (the revoke's own pre-crash audit row is the only membership delta)"
+				if id == "Q-04" {
+					// Contract Q-04: after the Phase 2 interruption the restart
+					// re-sends and completes Phase 3, then discloses the revoked
+					// grant as an exact sanitized 404 with one durable deny.
+					denyBefore := pp10RowCount(t, fx, `SELECT count(*) FROM synthetic_membership_audit WHERE tenant_id=$1 AND grant_id IS NULL AND action='use' AND outcome='deny'`, fx.http.e.tenant)
+					denied := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 404)
+					if denied != "{\"error\":\"not found\"}\n" {
+						t.Fatalf("Q-04 post-replay refusal is not exact sanitized 404: %q", denied)
+					}
+					if got := pp10RowCount(t, fx, `SELECT count(*) FROM synthetic_membership_audit WHERE tenant_id=$1 AND grant_id IS NULL AND action='use' AND outcome='deny'`, fx.http.e.tenant) - denyBefore; got != 1 {
+						t.Fatalf("Q-04 post-replay deny delta=%d want=1", got)
+					}
+					head2, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var position2, acked2 uint64
+					if err := fx.http.records.QueryRow(fx.http.ctx, `SELECT position,acked_position FROM synthetic_authority_position WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&position2, &acked2); err != nil {
+						t.Fatal(err)
+					}
+					if head2.AuthorityHead != position2 || position2 != acked2 {
+						t.Fatalf("Q-04 post-replay state: head=%d position=%d acked=%d", head2.AuthorityHead, position2, acked2)
+					}
+					row.Note += "; post-replay restart disclosed exact sanitized 404 with one durable deny and head==acked==position"
+				}
 			case "Q-03":
 				// Restart after Q-02: the refused release triggers §7.1.1
 				// replay (Phase 2 -> Phase 3), then serving resumes.
@@ -172,11 +210,21 @@ func TestPP10ContinuityQualification(t *testing.T) {
 					t.Fatal(err)
 				}
 				t.Logf("Q-03 pending rows after crash: %d", pcount)
+				denyBefore := pp10RowCount(t, fx, `SELECT count(*) FROM synthetic_membership_audit WHERE tenant_id=$1 AND grant_id IS NULL AND action='use' AND outcome='deny'`, fx.http.e.tenant)
 				fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503) // refused; triggers resolution
 				denied := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 404)
+				if denied != "{\"error\":\"not found\"}\n" {
+					t.Fatalf("Q-03 revoked-grant refusal is not exact sanitized 404: %q", denied)
+				}
+				if got := pp10RowCount(t, fx, `SELECT count(*) FROM synthetic_membership_audit WHERE tenant_id=$1 AND grant_id IS NULL AND action='use' AND outcome='deny'`, fx.http.e.tenant) - denyBefore; got != 1 {
+					t.Fatalf("Q-03 revoked-grant deny delta=%d want=1", got)
+				}
 				r2 := fx.http.propose(t)
 				g2 := fx.http.grant(t, r2)
 				fresh := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g2.ID), "", 200)
+				if fresh != "{\"title\":\"fixture title\",\"body\":\"protected fixture body\"}\n" {
+					t.Fatalf("Q-03 fresh grant projection is not exact: %q", fresh)
+				}
 				after := fx.counts()
 				head, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
 				if err != nil {
@@ -227,6 +275,9 @@ func TestPP10ContinuityQualification(t *testing.T) {
 					t.Fatalf("fork append: %v", err)
 				}
 				body := fx.http.call(t, "alice", http.MethodGet, membershipReadPath(fx.http.e.p1, g.ID), "", 503)
+				if body != "{\"error\":\"unavailable\"}\n" {
+					t.Fatalf("Q-05 refusal body %q", body)
+				}
 				after := fx.counts()
 				head2, _ := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
 				row.Scenario, row.Path, row.Readiness, row.HTTPStatus = "replay finds a different record at N+1 (fork injected)", "M/I/L/A", "closed (CONFLICT)", 503
@@ -267,6 +318,9 @@ func TestPP10ContinuityQualification(t *testing.T) {
 					t.Fatal("composition accepted a re-provisioned AC (genesis mismatch)")
 				}
 				body := fx.http.call(t, "alice", http.MethodGet, membershipBase+"projects/"+fx.http.e.p1+"/grants/00000000-0000-0000-0000-000000000000/read", "", 503)
+				if body != "{\"error\":\"unavailable\"}\n" {
+					t.Fatalf("Q-10 refusal body %q", body)
+				}
 				after := fx.counts()
 				row.Scenario, row.Path, row.Readiness, row.HTTPStatus = "AC re-provisioned: head lost, genesis mismatch", "M/I/L/A", "closed (UNVERIFIED)", 503
 				row.ProtectedOutput = strings.Contains(body, "protected fixture body")
@@ -1257,4 +1311,13 @@ func pp10RecoveryInterruptions(t *testing.T, fx *pp10ContinuityFixture, before p
 	row.AuditDelta = pp10AuditDelta(after, releaseBefore)
 	row.Qualification, row.Note = "PASS", "protocol-only drain fixture, not engine termination: M/I/L/A each returned sanitized 503 with +1 unknown and zero allow at admission, drain, capture, attestation and S6-without-complete; same-owner retry re-opens all retained projections with exactly +1 allow each; physical D15 evidence is separate"
 	return row
+}
+
+func pp10RowCount(t *testing.T, fx *pp10ContinuityFixture, query string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, query, args...).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
 }

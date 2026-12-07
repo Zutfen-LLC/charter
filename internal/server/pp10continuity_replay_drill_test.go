@@ -150,7 +150,7 @@ func replayIdentityCursor(t *testing.T, fx *pp10ContinuityFixture, svc *recovery
 			t.Fatal("AC progress does not exactly bind the committed receipt and prepare")
 		}
 		joined := append(append([]byte(nil), prepareBytes...), afterBytes...)
-		if progress.ReceiptDigest != authority.Digest(sha256.Sum256(joined)) {
+		if wantReceipt && progress.ReceiptDigest != authority.Digest(sha256.Sum256(joined)) {
 			t.Fatal("AC progress receipt digest differs from exact local receipt")
 		}
 	} else if progress != nil {
@@ -549,7 +549,8 @@ func replayDrillQ25(t *testing.T, r *drillRig) string {
 		}
 	}
 	sameShape := replaySamePositionIntent(t, r, fx, surfaces, "q25")
-	return replayRowNote(t, r, "Q-25", map[string]any{"position_shape": "behind_head_and_same_position_intent", "gap_records": len(cap.Gap), "closed_surfaces": len(surfaces), "allow_counts_before": before, "image_position": cap.ImagePosition, "recovery_id": rid, "generation": generation, "barrier": barrierReceipt, "same_position": sameShape})
+	restored := replayEarlierCursorCases(t, r, "q25", 1)
+	return replayRowNote(t, r, "Q-25", map[string]any{"position_shape": "behind_head_and_same_position_intent", "gap_records": len(cap.Gap), "closed_surfaces": len(surfaces), "allow_counts_before": before, "image_position": cap.ImagePosition, "recovery_id": rid, "generation": generation, "barrier": barrierReceipt, "same_position": sameShape, "earlier_cursor_real_restore": restored})
 }
 
 // This native surrogate creates a behind-head gap without a physical restore:
@@ -696,7 +697,174 @@ func replayDrillQ31(t *testing.T, r *drillRig) string {
 	if len(observations) != len(boundaries) {
 		t.Fatalf("replay boundary population incomplete: observed=%d wanted=%d", len(observations), len(boundaries))
 	}
-	return replayRowNote(t, r, "Q-31", map[string]any{"boundaries": observations, "same_position_intent_and_between_steps_cases": len(observations)})
+	restored := replayEarlierCursorCases(t, r, "q31", 2)
+	return replayRowNote(t, r, "Q-31", map[string]any{"boundaries": observations, "same_position_intent_and_between_steps_cases": len(observations), "earlier_cursor_real_restore": restored})
+}
+
+// replayEarlierCursorCases uses the controller's real pgA data-directory restore.
+// The native runner cannot exercise this topology and does not run these cases.
+func replayEarlierCursorCases(t *testing.T, r *drillRig, row string, repeats int) []map[string]any {
+	t.Helper()
+	if r == nil {
+		return nil
+	}
+	boundaries := []string{recovery.StepBoundaryPrepareAck, recovery.StepBoundaryPGPrecommit, recovery.StepBoundaryPGCommitAck, recovery.StepBoundaryProgressAppend, recovery.StepBoundaryProgressAck}
+	observations := make([]map[string]any, 0, len(boundaries))
+	previousFault := recovery.StepFault
+	defer func() { recovery.StepFault = previousFault }()
+	for n, boundary := range boundaries {
+		t.Run(row+"-real-restore-"+boundary, func(t *testing.T) {
+			fx := pp10SupplementFixture(t, r)
+			ctx := fx.http.ctx
+			surfaces := pp10AllSurfaces(t, fx)
+			target := pp10SurfaceByID(t, surfaces, "L")
+			member := pp10SurfaceByID(t, surfaces, "M")
+			source := replayAppendTransition(t, fx, fmt.Sprintf("%s-restore-source-%d", row, n), "revoke", target.Grant)
+			svc := replayRecovery(t, fx)
+			rid, generation, cap, barrier := replayBarrierStart(t, r, fx, svc, surfaces)
+			if len(cap.Gap) != 1 || cap.Gap[0].Digest != source.Digest || cap.ImagePosition+1 != source.Position {
+				t.Fatal("restore case did not capture the exact one-record earlier cursor")
+			}
+			var pre replayCursorExpectation
+			if err := fx.http.e.st.DB.QueryRow(ctx, `SELECT position,acked_position,acked_digest FROM synthetic_authority_position WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&pre.position, &pre.acked, &pre.ackDigest); err != nil {
+				t.Fatal(err)
+			}
+			if pre.position != cap.ImagePosition || pre.acked != cap.ImagePosition || !equalReplayBytes(pre.ackDigest, cap.ImageDigest[:]) {
+				t.Fatal("pre-step cursor is not the authenticated captured image")
+			}
+			// Snapshot after fixture setup and local/AC recovery fence creation.
+			drillSignal(t, r, "q08-snapshot", "")
+			drillWait(t, r, "q08-snapshot")
+			step := replayStepPlan(t, fx, rid, fmt.Sprintf("%s-restore-step-%d", row, n), member.Grant, 0)
+			originalApply := step.Apply
+			at := time.Now().UTC().Truncate(time.Microsecond)
+			step.Operation = "apply_narrowing"
+			step.Affected = replayJSON(t, map[string]any{"source_position": source.Position, "source_digest": source.Digest, "grant_table": "synthetic_read_grants", "grant_id": target.Grant, "invalidated_membership": member.Grant})
+			step.Rationale = "recorded revoke and uncertain membership narrowing"
+			step.Apply = func(ctx context.Context, tx pgx.Tx) error {
+				if err := originalApply(ctx, tx); err != nil {
+					return err
+				}
+				tag, err := tx.Exec(ctx, `UPDATE synthetic_read_grants SET revoked_at=$3 WHERE tenant_id=$1 AND id=$2 AND revoked_at IS NULL`, fx.http.e.tenant, target.Grant, at)
+				if err != nil {
+					return err
+				}
+				if tag.RowsAffected() != 1 {
+					return fmt.Errorf("revoke changed %d rows", tag.RowsAffected())
+				}
+				tag, err = tx.Exec(ctx, `UPDATE synthetic_authority_position SET position=$3 WHERE tenant_id=$1 AND position=$2`, fx.http.e.tenant, pre.position, source.Position)
+				if err != nil {
+					return err
+				}
+				if tag.RowsAffected() != 1 {
+					return fmt.Errorf("cursor changed %d rows", tag.RowsAffected())
+				}
+				return nil
+			}
+			tx, err := fx.http.e.st.DB.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := step.Apply(ctx, tx); err != nil {
+				_ = tx.Rollback(ctx)
+				t.Fatal(err)
+			}
+			step.AfterDigest, err = records.GoverningDigest(ctx, tx, fx.http.e.tenant)
+			_ = tx.Rollback(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			injected := 0
+			recovery.StepFault = func(point string) bool {
+				if point == boundary {
+					injected++
+					return true
+				}
+				return false
+			}
+			err = svc.Step(ctx, fx.http.e.tenant, rid, cap.FenceID, step)
+			recovery.StepFault = nil
+			if err == nil || injected != 1 {
+				t.Fatalf("fault %s invoked %d times: %v", boundary, injected, err)
+			}
+			committed := boundary == recovery.StepBoundaryPGCommitAck || boundary == recovery.StepBoundaryProgressAppend || boundary == recovery.StepBoundaryProgressAck
+			progressed := boundary == recovery.StepBoundaryProgressAck
+			faultCursor := pre
+			if committed {
+				faultCursor.position = source.Position
+			}
+			replayIdentityCursor(t, fx, svc, rid, generation, cap.FenceID, step, committed, progressed, &faultCursor)
+			chain, err := fx.operator.Chain(ctx, fx.http.e.tenant, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			chainBytes := mustReplayJSON(t, chain)
+			after := pre
+			after.position = source.Position
+			for cycle := 0; cycle < repeats; cycle++ {
+				drillSignal(t, r, "q08-rollback", "")
+				drillWait(t, r, "q08-rollback")
+				chain, err = fx.operator.Chain(ctx, fx.http.e.tenant, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(mustReplayJSON(t, chain)) != string(chainBytes) {
+					t.Fatal("AC chain changed across real pgA restore")
+				}
+				replayIdentityCursor(t, fx, svc, rid, generation, cap.FenceID, step, false, progressed, &pre)
+				live, err := records.GoverningDigest(ctx, fx.http.e.st.DB, fx.http.e.tenant)
+				if err != nil || live != step.BeforeDigest {
+					t.Fatalf("restored governing preimage differs: %v", err)
+				}
+				replayClosedSurfaces(t, fx, surfaces)
+				svc = replayRecovery(t, fx)
+				if err := svc.Step(ctx, fx.http.e.tenant, rid, cap.FenceID, step); err != nil {
+					t.Fatalf("exact retry after real restore %s cycle %d: %v", boundary, cycle+1, err)
+				}
+				replayIdentityCursor(t, fx, svc, rid, generation, cap.FenceID, step, true, true, &after)
+				live, err = records.GoverningDigest(ctx, fx.http.e.st.DB, fx.http.e.tenant)
+				if err != nil || live != step.AfterDigest {
+					t.Fatalf("retry after-state differs: %v", err)
+				}
+				var receipts, invalidations int
+				if err := fx.http.e.st.DB.QueryRow(ctx, `SELECT count(*) FROM synthetic_recovery_steps WHERE tenant_id=$1 AND recovery_id=$2`, fx.http.e.tenant, rid).Scan(&receipts); err != nil {
+					t.Fatal(err)
+				}
+				if err := fx.http.e.st.DB.QueryRow(ctx, `SELECT count(*) FROM synthetic_grant_invalidations WHERE tenant_id=$1 AND recovery_id=$2`, fx.http.e.tenant, rid).Scan(&invalidations); err != nil {
+					t.Fatal(err)
+				}
+				if receipts != 1 || invalidations != 1 {
+					t.Fatalf("retry duplicate/widening receipts=%d invalidations=%d", receipts, invalidations)
+				}
+				newChain, err := fx.operator.Chain(ctx, fx.http.e.tenant, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if progressed && string(mustReplayJSON(t, newChain)) != string(chainBytes) {
+					t.Fatal("exact retry changed already-progressed AC chain")
+				}
+				chainBytes = mustReplayJSON(t, newChain)
+				progressed = true
+				replayClosedSurfaces(t, fx, surfaces)
+			}
+			replayGateClosed(t, fx)
+			if err := svc.Attest(ctx, fx.http.e.tenant, rid, generation); err != nil {
+				t.Fatalf("restore attestation: %v", err)
+			}
+			if err := svc.Complete(ctx, fx.http.e.tenant, rid, generation); err != nil {
+				t.Fatalf("restore completion: %v", err)
+			}
+			pp10ReopenAfterQualification(t, fx, barrier)
+			pp10RequireGateState(t, fx, records.GateOpenCurrent)
+			fx.http.call(t, "alice", http.MethodGet, target.Path, "", http.StatusNotFound)
+			pp10SurfaceRead(t, fx, pp10SurfaceByID(t, surfaces, "A"), http.StatusOK)
+			observations = append(observations, map[string]any{"boundary": boundary, "restore": "real pgA data-directory snapshot/restore", "restore_retry_cycles": repeats, "image_position": pre.position, "replayed_position": source.Position, "recovery_id": rid, "generation": generation, "step_id": step.ID, "prepare_digest": hex.EncodeToString(mustPrepareDigest(t, fx, rid, step.ID)), "receipt": true, "progress": true, "barrier": barrier})
+		})
+	}
+	if len(observations) != len(boundaries) {
+		t.Fatalf("real restore cases incomplete: %d of %d", len(observations), len(boundaries))
+	}
+	return observations
 }
 
 func mustPrepareDigest(t *testing.T, fx *pp10ContinuityFixture, rid, stepID string) []byte {

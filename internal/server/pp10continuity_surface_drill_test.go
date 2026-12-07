@@ -470,7 +470,9 @@ func pp10PreservationSnapshot(t *testing.T, fx *pp10ContinuityFixture) string {
  UNION ALL SELECT jsonb_build_array('fence',to_jsonb(x)) FROM tenant_protection x WHERE tenant_id=$1
  UNION ALL SELECT jsonb_build_array('claims',to_jsonb(x)) FROM hold_version_claims x WHERE tenant_id=$1
  UNION ALL SELECT jsonb_build_array('items',to_jsonb(x)) FROM retention_items x WHERE tenant_id=$1
- UNION ALL SELECT jsonb_build_array('duties',to_jsonb(x)) FROM synthetic_preserve_duties x WHERE tenant_id=$1) rows`
+ UNION ALL SELECT jsonb_build_array('duties',to_jsonb(x)) FROM synthetic_preserve_duties x WHERE tenant_id=$1
+ UNION ALL SELECT jsonb_build_array('custodians',to_jsonb(x)) FROM hold_custodians x WHERE tenant_id=$1
+ UNION ALL SELECT jsonb_build_array('policies',to_jsonb(x)) FROM retention_policies x WHERE tenant_id=$1) rows`
 	if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, q, fx.http.e.tenant).Scan(&snapshot); err != nil {
 		t.Fatal(err)
 	}
