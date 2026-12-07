@@ -875,7 +875,11 @@ func drillDump(t *testing.T, r *drillRig, fx *pp10ContinuityFixture) {
 	payload, _ := json.Marshal(map[string]any{"schema": schema, "roles": roles})
 	drillSignal(t, r, "dump", string(payload))
 	drillWait(t, r, "dump")
-	drillRequireCopyCatalog(t, fx.http.e.st.DB, attachOwnerPool(t, r.copyURL, fx.http.records), schema)
+	// Q-20 (drillRowQ20LineageCopies) replaces this database on its second
+	// dump before row cleanup runs, so its catalog observer must close now.
+	observer := attachOwnerPool(t, r.copyURL, fx.http.records)
+	defer observer.Close()
+	drillRequireCopyCatalog(t, fx.http.e.st.DB, observer, schema)
 }
 
 func attachPool(t *testing.T, copyURL string, base *pgxpool.Pool) *pgxpool.Pool {
