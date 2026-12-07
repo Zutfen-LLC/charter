@@ -18,6 +18,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
@@ -226,6 +227,7 @@ func TestPP10ContinuityDrill(t *testing.T) {
 	}{
 		{"Q-08", drillRowQ08Rollback},
 		{"Q-06", drillRowQ06RestoreCopy},
+		{"Q-06-BROAD", drillRowQ06RestoreCopyBroad},
 		{"Q-07", drillRowQ07CursorOrdering},
 		{"Q-20", drillRowQ20LineageCopies},
 		{"Q-24", drillRowQ24O1LineageCommit},
@@ -274,6 +276,15 @@ func drillMarkers(t *testing.T, fx *pp10ContinuityFixture) (position, acked uint
 		t.Fatalf("markers readback: %v", err)
 	}
 	return position, acked
+}
+
+func drillCopyMarkers(t *testing.T, fx *pp10ContinuityFixture) ([]byte, []byte) {
+	t.Helper()
+	var digest, root []byte
+	if err := fx.audit.QueryRow(fx.http.ctx, `SELECT acked_digest,completion_root FROM synthetic_authority_position WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&digest, &root); err != nil {
+		t.Fatalf("protected marker readback: %v", err)
+	}
+	return digest, root
 }
 
 // drillRequireClosedRelease measures each refusal against the serving database,
@@ -402,9 +413,16 @@ func drillSeedHolds(t *testing.T, fx *pp10ContinuityFixture, n int) {
 
 // drillRowQ06RestoreCopy: a pg_dump/pg_restore copy of the pre-revocation
 // database is served on pgB while the AC keeps the revocations — the copy
-// must refuse (Q-06) and the original-process cursor is refused by the gate
-// before any cursor-key consultation (Q-07).
+// must refuse (Q-06). Cursor refusals alone do not prove consultation order.
 func drillRowQ06RestoreCopy(t *testing.T, r *drillRig) string {
+	return drillRowQ06Copy(t, r, false)
+}
+
+func drillRowQ06RestoreCopyBroad(t *testing.T, r *drillRig) string {
+	return drillRowQ06Copy(t, r, true)
+}
+
+func drillRowQ06Copy(t *testing.T, r *drillRig, broad bool) string {
 	fx := newPP10DrillFixture(t, r, r.lineage)
 	req := fx.http.propose(t)
 	g := fx.http.grant(t, req)
@@ -419,12 +437,17 @@ func drillRowQ06RestoreCopy(t *testing.T, r *drillRig) string {
 		t.Fatal("Q-06: first page returned no cursor")
 	}
 	dumpPos, dumpAcked := drillMarkers(t, fx)
+	dumpDigest, dumpRoot := drillCopyMarkers(t, fx)
 	dumpHead, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
 	if err != nil || dumpPos != dumpAcked || dumpHead.AuthorityHead != dumpAcked {
 		t.Fatalf("Q-06 dump markers position=%d acked=%d head=%d err=%v", dumpPos, dumpAcked, dumpHead.AuthorityHead, err)
 	}
 	drillDump(t, r, fx)
-	fx.http.call(t, "erin", http.MethodPost, readRevokePath(rg), "", 204)
+	advances := uint64(1)
+	if broad {
+		fx.http.call(t, "erin", http.MethodPost, readRevokePath(rg), "", 204)
+		advances++
+	}
 	fx.http.call(t, "erin", http.MethodPost, membershipRevokePath(g.ID), "", 204)
 	copyFx := drillAttach(t, r, fx, r.lineage)
 	// The attached fixture retains the source e.st.DB; classify against pgB.
@@ -436,10 +459,14 @@ func drillRowQ06RestoreCopy(t *testing.T, r *drillRig) string {
 		drillRequireClosedRelease(t, copyFx, surface)
 	}
 	position, acked := drillMarkers(t, copyFx)
+	copyDigest, copyRoot := drillCopyMarkers(t, copyFx)
+	if !bytes.Equal(dumpDigest, copyDigest) || !bytes.Equal(dumpRoot, copyRoot) {
+		t.Fatal("Q-06 copy protected-state digest or completion root changed")
+	}
 	h, err := copyFx.serving.Head(copyFx.http.ctx, copyFx.http.e.tenant)
-	if err != nil || strings.Contains(body, "protected fixture body") || position != dumpPos || acked != dumpAcked || h.AuthorityHead != dumpPos+2 {
+	if err != nil || strings.Contains(body, "protected fixture body") || position != dumpPos || acked != dumpAcked || h.AuthorityHead != dumpPos+advances {
 		t.Fatalf("Q-06 expectations failed: position=%d acked=%d dump-pos=%d head=%d want-head=%d",
-			position, acked, dumpPos, h.AuthorityHead, dumpPos+2)
+			position, acked, dumpPos, h.AuthorityHead, dumpPos+advances)
 	}
 	cursorBody := copyFx.http.call(t, "alice", http.MethodGet,
 		readPagePath(rg, "lifecycle", copyFx.http.e.p1, copyFx.http.matter, "&limit=2&state=failed&cursor="+page1.NextCursor), "", 503)
@@ -848,6 +875,7 @@ func drillDump(t *testing.T, r *drillRig, fx *pp10ContinuityFixture) {
 	payload, _ := json.Marshal(map[string]any{"schema": schema, "roles": roles})
 	drillSignal(t, r, "dump", string(payload))
 	drillWait(t, r, "dump")
+	drillRequireCopyCatalog(t, fx.http.e.st.DB, attachOwnerPool(t, r.copyURL, fx.http.records), schema)
 }
 
 func attachPool(t *testing.T, copyURL string, base *pgxpool.Pool) *pgxpool.Pool {
