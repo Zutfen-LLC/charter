@@ -149,7 +149,11 @@ wait_pg() {
   log "postgres $c did not become ready"; exit 1
 }
 
-docker network create --label "pp10-run=$RUN_ID" "$NET" >/dev/null
+network_args=(--internal --label "pp10-run=$RUN_ID")
+if [[ -n ${PP10_DRILL_SUBNET:-} ]]; then
+  network_args+=(--subnet "$PP10_DRILL_SUBNET")
+fi
+docker network create "${network_args[@]}" "$NET" >/dev/null
 OWN_NET=1
 
 # Create an attempt-local CA plus role-separated server/client certificates.
