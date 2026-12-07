@@ -282,13 +282,23 @@ func replayGateClosed(t *testing.T, fx *pp10ContinuityFixture) {
 }
 
 func replayGapRevokes(t *testing.T, fx *pp10ContinuityFixture, svc *recovery.Service, rid string, generation uint64, cap *recovery.Capture, surfaces []pp10Surface) error {
-	byGrant := make(map[string]pp10Surface, len(surfaces))
+	byGrant := make(map[string]pp10Surface, 2*len(surfaces))
 	for _, surface := range surfaces {
 		identity := surface.Grant
 		if surface.ID == "I" {
-			if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT id::text FROM synthetic_inspection_requests WHERE tenant_id=$1 AND grant_id=$2`, fx.http.e.tenant, surface.Grant).Scan(&identity); err != nil {
+			// The inspection transition records the request row id as its
+			// applied target (plan.grantID is empty; beforeRow/afterRow
+			// resolve synthetic_inspection_requests.id). Map both the
+			// request id and the grant id so a gap revoke can be resolved
+			// from either the transition GrantID or its applied state.
+			var requestID string
+			if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT id::text FROM synthetic_inspection_requests WHERE tenant_id=$1 AND grant_id=$2`, fx.http.e.tenant, surface.Grant).Scan(&requestID); err != nil {
 				return fmt.Errorf("inspection request identity: %w", err)
 			}
+			if _, exists := byGrant[requestID]; exists {
+				return fmt.Errorf("duplicate surface identity")
+			}
+			byGrant[requestID] = surface
 		}
 		if _, exists := byGrant[identity]; exists {
 			return fmt.Errorf("duplicate surface identity")
@@ -315,6 +325,16 @@ func replayGapRevokes(t *testing.T, fx *pp10ContinuityFixture, svc *recovery.Ser
 			return fmt.Errorf("decode source revoke: %w", err)
 		}
 		surface, ok := byGrant[transition.GrantID]
+		if !ok {
+			// Inspection revokes carry the request row identity in the
+			// applied state, not in TransitionPayload.GrantID.
+			var applied struct {
+				GrantID string `json:"grant_id"`
+			}
+			if json.Unmarshal(transition.Applied, &applied) == nil && applied.GrantID != "" {
+				surface, ok = byGrant[applied.GrantID]
+			}
+		}
 		if !ok || transition.Kind != "revoke" {
 			return fmt.Errorf("gap revoke does not map to an exercised surface")
 		}
@@ -323,10 +343,14 @@ func replayGapRevokes(t *testing.T, fx *pp10ContinuityFixture, svc *recovery.Ser
 		}
 		seen[surface.ID] = true
 		table := "synthetic_read_grants"
+		id := transition.GrantID
 		if surface.ID == "M" {
 			table = "synthetic_membership_grants"
 		} else if surface.ID == "I" {
 			table = "synthetic_inspection_requests"
+			if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT id::text FROM synthetic_inspection_requests WHERE tenant_id=$1 AND grant_id=$2`, fx.http.e.tenant, surface.Grant).Scan(&id); err != nil {
+				return fmt.Errorf("inspection request identity: %w", err)
+			}
 		}
 		if transition.GrantTable != table {
 			return fmt.Errorf("gap revoke table mismatch for %s", surface.ID)
@@ -340,7 +364,7 @@ func replayGapRevokes(t *testing.T, fx *pp10ContinuityFixture, svc *recovery.Ser
 		}
 		at := time.Now().UTC()
 		apply := func(ctx context.Context, tx pgx.Tx) error {
-			tag, err := tx.Exec(ctx, `UPDATE `+table+` SET revoked_at=$3 WHERE tenant_id=$1 AND id=$2 AND revoked_at IS NULL`, fx.http.e.tenant, transition.GrantID, at)
+			tag, err := tx.Exec(ctx, `UPDATE `+table+` SET revoked_at=$3 WHERE tenant_id=$1 AND id=$2 AND revoked_at IS NULL`, fx.http.e.tenant, id, at)
 			if err != nil {
 				return err
 			}
@@ -373,7 +397,7 @@ func replayGapRevokes(t *testing.T, fx *pp10ContinuityFixture, svc *recovery.Ser
 		if err != nil {
 			return err
 		}
-		affected, _ := json.Marshal(map[string]any{"source_position": source.Position, "source_digest": source.Digest, "grant_table": table, "grant_id": transition.GrantID})
+		affected, _ := json.Marshal(map[string]any{"source_position": source.Position, "source_digest": source.Digest, "grant_table": table, "grant_id": id})
 		step := recovery.StepPlan{ID: fmt.Sprintf("q25-replay-%02d-%s", index, surface.ID), Index: index, Predecessor: predecessor, Operation: "apply_narrowing", BeforeDigest: before, AfterDigest: after, Affected: affected, Rationale: "recorded revoke exact before/after", Apply: apply}
 		if err := svc.Step(fx.http.ctx, fx.http.e.tenant, rid, cap.FenceID, step); err != nil {
 			return fmt.Errorf("step %s: %w", step.ID, err)
