@@ -487,6 +487,9 @@ func pp10SurfaceRowQ16(t *testing.T, r *drillRig) string {
 				if err := fx.acServer.Close(); err != nil {
 					t.Fatal(err)
 				}
+				if err := fx.ac.Close(); err != nil {
+					t.Fatal(err)
+				}
 				_ = fx.listener.Close()
 			} else {
 				drillSignal(t, r, "partition", "")
