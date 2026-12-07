@@ -252,9 +252,10 @@ func ensurePending(ctx context.Context, ac FenceAC, m *FencePendingMarker) error
 	}
 	if verifyErr == nil && headSlot >= p0.ExpectedSlot {
 		// The exact CAS on P0's expected slot is permanently stale because a
-		// non-exact record occupies it. This is the displacement witness; the
-		// caller may retry the operation with a fresh CAS.
-		return fmt.Errorf("pending record slot displaced (cas_stale: expected slot %d, chain head %d): %w", p0.ExpectedSlot, headSlot, ErrFenceAppendDisplaced)
+		// non-exact record occupies it. Preserve the original AC refusal (a
+		// cas_stale APIError) so callers that retry the exact-CAS loser keep
+		// their contract, and mark the terminal displacement for F04 callers.
+		return fmt.Errorf("pending record slot displaced (cas_stale: expected slot %d, chain head %d): %w: %w", p0.ExpectedSlot, headSlot, err, ErrFenceAppendDisplaced)
 	}
 	return fmt.Errorf("pending record not confirmed: %w: %w", err, ErrFenceAppendUnresolved)
 }
