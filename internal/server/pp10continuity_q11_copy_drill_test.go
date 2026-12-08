@@ -330,7 +330,15 @@ func pp10Q11PhysicalCopy(t *testing.T, r *drillRig) string {
 	witnessSurfaces = append(witnessSurfaces, freshControlSurface)
 	cp := q06q11CaptureCheckpoint(t, r, copyFx, witnessSurfaces)
 	// The single positioned I-surface revocation is appended by the copy —
-	// the only serving image and the only image authorized to append.
+	// the only serving image and the only image authorized to append. The
+	// inspection family binds the request-row id of the revoked grant as
+	// the record's top-level identity (the exact grant id is bound in the
+	// projected after-image), so the expected request identity is read
+	// back from the row's own store before the revoke.
+	var revokeRequestID string
+	if err := copyFx.http.e.st.DB.QueryRow(copyFx.http.ctx, `SELECT id::text FROM synthetic_inspection_requests WHERE tenant_id=$1 AND grant_id=$2`, copyFx.http.e.tenant, inspection.Grant).Scan(&revokeRequestID); err != nil {
+		t.Fatal(err)
+	}
 	copyFx.http.call(t, "erin", http.MethodPost, pp10SurfaceRevokePath(inspection), "", http.StatusNoContent)
 	advanced, err := copyFx.serving.Head(copyFx.http.ctx, copyFx.http.e.tenant)
 	if err != nil || advanced.AuthorityHead != cp.acked+1 || advanced.GenesisDigest != dumpHead.GenesisDigest || advanced.ActiveLineage != successor.Digest() {
@@ -358,7 +366,7 @@ func pp10Q11PhysicalCopy(t *testing.T, r *drillRig) string {
 			GrantID string `json:"grant_id"`
 		}
 		if rec.Kind != authority.KindRevoke || rec.Position != cp.acked+1 || json.Unmarshal(rec.Payload, &transition) != nil || transition.Kind != "revoke" || transition.GrantTable != "synthetic_inspection_requests" ||
-			(transition.GrantID != "" && transition.GrantID != inspection.Grant) || json.Unmarshal(transition.Applied, &applied) != nil || (applied.GrantID != "" && applied.GrantID != inspection.Grant) {
+			transition.GrantID != revokeRequestID || json.Unmarshal(transition.Applied, &applied) != nil || (applied.GrantID != "" && applied.GrantID != inspection.Grant) {
 			t.Fatalf("Q-11 positioned I revocation mismatch at position=%d kind=%s", rec.Position, rec.Kind)
 		}
 	}
