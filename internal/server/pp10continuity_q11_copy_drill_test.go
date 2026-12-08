@@ -533,7 +533,12 @@ func pp10Q11PhysicalCopy(t *testing.T, r *drillRig) string {
 		path, cursor string
 	}{{lifecycle, pagePath, page.NextCursor}, {audit, auditPath, auditPage.NextCursor}} {
 		cursorSurface := item.s
-		cursorSurface.Path = item.path + "&cursor=" + item.cursor
+		// The path stays cursor-less: q07OpenRefusal appends the saved
+		// token itself (its contract), so the request carries the cursor
+		// parameter exactly once and actually reaches the intended
+		// head-binding structural refusal instead of being rejected as a
+		// malformed (duplicated-key) query before the store.
+		cursorSurface.Path = item.path
 		q11RequireDecision(t, copyFx, item.s.AuditTable, item.s.Order, "alice", "read", "deny", "cursor", nil, nil, func() {
 			q07OpenRefusal(t, copyFx, copySight, cursorSurface, item.cursor, "saved-continuation", q07StagePreKey)
 		})
