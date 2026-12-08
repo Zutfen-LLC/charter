@@ -11,7 +11,23 @@ import (
 	"github.com/Zutfen-LLC/charter/internal/store"
 )
 
+// cursorStageDelta is the per-stage difference between two readings of one
+// store instance's CursorProcessingCounts.
+func cursorStageDelta(after, before records.CursorProcessingCounts) records.CursorProcessingCounts {
+	return records.CursorProcessingCounts{
+		ReadEntries:        after.ReadEntries - before.ReadEntries,
+		DecoderEntries:     after.DecoderEntries - before.DecoderEntries,
+		StructuralRefusals: after.StructuralRefusals - before.StructuralRefusals,
+		Opens:              after.Opens - before.Opens,
+		Seals:              after.Seals - before.Seals,
+	}
+}
+
 // This native control measures one handler instance, not a physical restore.
+// It pins every stage counter on that instance: a mint reaches the store and
+// seals, a use reaches the decoder and the key, and a gate-closed request
+// enters the store (request-shape acceptance precedes the gate) but never
+// reaches the cursor decoder — so no structural or key stage can follow.
 func TestPP10CursorConsultationGateOrder(t *testing.T) {
 	fx := newPP10ContinuityFixture(t)
 	f := fx.http
@@ -37,27 +53,37 @@ func TestPP10CursorConsultationGateOrder(t *testing.T) {
 	surface := surfaces[3]
 	pp10RequireGateState(t, fx, records.GateOpenCurrent)
 	base := surface.Path + "&limit=1"
-	o0, s0 := reads.CursorOperationCounts()
-	if o0 != 0 || s0 != 0 {
-		t.Fatal("new store has nonzero cursor counts")
+	c0 := reads.CursorProcessingCounts()
+	if c0 != (records.CursorProcessingCounts{}) {
+		t.Fatalf("new store has nonzero cursor counts: %+v", c0)
 	}
 	positiveAllows := pp10SurfaceAllows(t, fx, surface)
 	first := decodeMembership[records.SyntheticReadPage](t, f.call(t, "alice", http.MethodGet, base, "", 200))
-	o1, s1 := reads.CursorOperationCounts()
-	if first.Count != 1 || first.NextCursor == "" || o1 != o0 || s1 != s0+1 {
-		t.Fatalf("mint counts open=%d seal=%d; page count=%d cursor present=%t", o1-o0, s1-s0, first.Count, first.NextCursor != "")
+	c1 := reads.CursorProcessingCounts()
+	if d := cursorStageDelta(c1, c0); first.Count != 1 || first.NextCursor == "" || d.Opens != 0 || d.Seals != 1 || d.ReadEntries != 1 || d.DecoderEntries != 0 || d.StructuralRefusals != 0 {
+		t.Fatalf("mint stages=%+v; page count=%d cursor present=%t", d, first.Count, first.NextCursor != "")
 	}
 	path := base + "&cursor=" + first.NextCursor
 	second := decodeMembership[records.SyntheticReadPage](t, f.call(t, "alice", http.MethodGet, path, "", 200))
-	o2, s2 := reads.CursorOperationCounts()
-	if second.Count != 1 || second.NextCursor == "" || o2 != o1+1 || s2 != s1+1 {
-		t.Fatalf("use counts open=%d seal=%d; page count=%d cursor present=%t", o2-o1, s2-s1, second.Count, second.NextCursor != "")
+	c2 := reads.CursorProcessingCounts()
+	if d := cursorStageDelta(c2, c1); second.Count != 1 || second.NextCursor == "" || d.Opens != 1 || d.Seals != 1 || d.ReadEntries != 1 || d.DecoderEntries != 1 || d.StructuralRefusals != 0 {
+		t.Fatalf("use stages=%+v; page count=%d cursor present=%t", d, second.Count, second.NextCursor != "")
 	}
 	if o, s := other.CursorOperationCounts(); o != 0 || s != 0 {
 		t.Fatalf("other instance changed: open=%d seal=%d", o, s)
 	}
 	if delta := pp10SurfaceAllows(t, fx, surface) - positiveAllows; delta != 2 {
 		t.Fatalf("positive allow delta=%d want=2", delta)
+	}
+	// Malformed input while the gate is open: the decoder is entered and
+	// refuses structurally before any key use. Together with the mint/use
+	// readings this proves every decoder/structural/key counter is live on
+	// this instance, so the closed reading below (store entered, decoder
+	// never entered) is a measured absence and not an inert counter.
+	f.call(t, "alice", http.MethodGet, base+"&cursor=corrupted", "", 404)
+	cMalformed := reads.CursorProcessingCounts()
+	if d := cursorStageDelta(cMalformed, c2); d.ReadEntries != 1 || d.DecoderEntries != 1 || d.StructuralRefusals != 1 || d.Opens != 0 || d.Seals != 0 {
+		t.Fatalf("malformed open-gate stages=%+v", d)
 	}
 	allow := pp10SurfaceAllows(t, fx, surface)
 	unknown := pp10RefusalUnknowns(t, fx)
@@ -69,11 +95,15 @@ func TestPP10CursorConsultationGateOrder(t *testing.T) {
 	}
 	pp10RequireGateState(t, fx, records.GateClosedUnverified)
 	body := f.call(t, "alice", http.MethodGet, path, "", 503)
-	o3, s3 := reads.CursorOperationCounts()
-	if body != "{\"error\":\"unavailable\"}\n" || o3 != o2 || s3 != s2 || pp10SurfaceAllows(t, fx, surface) != allow || pp10RefusalUnknowns(t, fx) != unknown+1 {
-		t.Fatalf("closed refusal body=%q open delta=%d seal delta=%d allow delta=%d unknown delta=%d", body, o3-o2, s3-s2, pp10SurfaceAllows(t, fx, surface)-allow, pp10RefusalUnknowns(t, fx)-unknown)
+	c3 := reads.CursorProcessingCounts()
+	closed := cursorStageDelta(c3, cMalformed)
+	// Gate first, cursor processing never: the request enters the store, then
+	// the gate inside the tenant-fenced transaction refuses before the
+	// release operation (and therefore the decoder) can run.
+	if want := (records.CursorProcessingCounts{ReadEntries: 1}); body != "{\"error\":\"unavailable\"}\n" || closed != want || pp10SurfaceAllows(t, fx, surface) != allow || pp10RefusalUnknowns(t, fx) != unknown+1 {
+		t.Fatalf("closed refusal body=%q stages=%+v want=%+v allow delta=%d unknown delta=%d", body, closed, want, pp10SurfaceAllows(t, fx, surface)-allow, pp10RefusalUnknowns(t, fx)-unknown)
 	}
-	t.Logf("cursor actual operations mint=(open:%d seal:%d) use=(open:%d seal:%d) closed=(open:%d seal:%d) unknown_delta=1", o1-o0, s1-s0, o2-o1, s2-s1, o3-o2, s3-s2)
+	t.Logf("cursor stages mint=%+v use=%+v malformed_open=%+v closed=%+v unknown_delta=1", cursorStageDelta(c1, c0), cursorStageDelta(c2, c1), cursorStageDelta(cMalformed, c2), closed)
 }
 
 // Native, single-handler D-12 coverage; this is not a physical restore test.
@@ -118,15 +148,15 @@ func TestPP10CursorRefusedBeforeKeyOnCurrentHeadAdvance(t *testing.T) {
 				t.Fatal(err)
 			}
 			allow := pp10SurfaceAllows(t, fx, surface)
-			o0, s0 := reads.CursorOperationCounts()
+			c0 := reads.CursorProcessingCounts()
 			first := decodeMembership[records.SyntheticReadPage](t, call(base, http.StatusOK))
 			if first.Count != 1 || first.NextCursor == "" {
 				t.Fatal("first page did not mint cursor")
 			}
 			second := decodeMembership[records.SyntheticReadPage](t, call(base+"&cursor="+first.NextCursor, http.StatusOK))
-			o1, s1 := reads.CursorOperationCounts()
-			if second.Count != 1 || second.NextCursor == "" || o1-o0 != 1 || s1-s0 != 2 || pp10SurfaceAllows(t, fx, surface)-allow != 2 {
-				t.Fatal("same-head mint/use positive control failed")
+			c1 := reads.CursorProcessingCounts()
+			if d := cursorStageDelta(c1, c0); second.Count != 1 || second.NextCursor == "" || d.Opens != 1 || d.Seals != 2 || d.ReadEntries != 2 || d.DecoderEntries != 1 || d.StructuralRefusals != 0 || pp10SurfaceAllows(t, fx, surface)-allow != 2 {
+				t.Fatalf("same-head mint/use positive control failed: %+v", d)
 			}
 			// Approving a separate grant is a legal positioned authority change;
 			// the selected grant and query remain unchanged.
@@ -141,20 +171,23 @@ func TestPP10CursorRefusedBeforeKeyOnCurrentHeadAdvance(t *testing.T) {
 			pp10RequireGateState(t, fx, records.GateOpenCurrent)
 			allow = pp10SurfaceAllows(t, fx, surface)
 			body := call(base+"&cursor="+first.NextCursor, http.StatusNotFound)
-			o2, s2 := reads.CursorOperationCounts()
-			if body != "{\"error\":\"not found\"}\n" || o2 != o1 || s2 != s1 || pp10SurfaceAllows(t, fx, surface) != allow {
-				t.Fatalf("old-cursor refusal mismatch: body=%q open=%d seal=%d allow=%d", body, o2-o1, s2-s1, pp10SurfaceAllows(t, fx, surface)-allow)
+			c2 := reads.CursorProcessingCounts()
+			// D-12: the gate is open, so the request reaches the store and its
+			// decoder; the old-head commitment is refused structurally and the
+			// key is never consulted.
+			if d := cursorStageDelta(c2, c1); body != "{\"error\":\"not found\"}\n" || d.ReadEntries != 1 || d.DecoderEntries != 1 || d.StructuralRefusals != 1 || d.Opens != 0 || d.Seals != 0 || pp10SurfaceAllows(t, fx, surface) != allow {
+				t.Fatalf("old-cursor refusal mismatch: body=%q stages=%+v allow=%d", body, d, pp10SurfaceAllows(t, fx, surface)-allow)
 			}
 			fresh := decodeMembership[records.SyntheticReadPage](t, call(base, http.StatusOK))
 			if fresh.Count != 1 || fresh.NextCursor == "" {
 				t.Fatal("current head failed to mint fresh cursor")
 			}
 			continued := decodeMembership[records.SyntheticReadPage](t, call(base+"&cursor="+fresh.NextCursor, http.StatusOK))
-			o3, s3 := reads.CursorOperationCounts()
-			if continued.Count != 1 || o3-o2 != 1 || s3-s2 != 2 || pp10SurfaceAllows(t, fx, surface)-allow != 2 {
-				t.Fatal("fresh current-head mint/use failed")
+			c3 := reads.CursorProcessingCounts()
+			if d := cursorStageDelta(c3, c2); continued.Count != 1 || d.Opens != 1 || d.Seals != 2 || d.ReadEntries != 2 || d.DecoderEntries != 1 || d.StructuralRefusals != 0 || pp10SurfaceAllows(t, fx, surface)-allow != 2 {
+				t.Fatalf("fresh current-head mint/use failed: %+v", d)
 			}
-			t.Logf("%s heads advanced position=%d->%d slot=%d->%d; old cursor open=0 seal=0 allow=0; fresh mint/use passed", tc.id, before.AuthorityHead, after.AuthorityHead, before.SlotHead, after.SlotHead)
+			t.Logf("%s heads advanced position=%d->%d slot=%d->%d; old cursor stages=%+v allow=0; fresh mint/use stages=%+v", tc.id, before.AuthorityHead, after.AuthorityHead, before.SlotHead, after.SlotHead, cursorStageDelta(c2, c1), cursorStageDelta(c3, c2))
 		})
 	}
 }

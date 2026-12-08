@@ -6,92 +6,484 @@
 // original-process cursor on the copy" — L/A, closed, sanitized 503 before
 // any cursor-key consultation, +1 unknown, topology as Q-06.
 //
-// The restored process is the gated serving stack attached to the restored
-// copy on pgB. The harness retains that stack's exact protected-read store
-// (drillGatedStack), so every counter below measures the instance that
-// actually serves — not a second store created by this test. Timeline:
-// the pre-revocation image is archived (as Q-06) while the AC head is N,
-// the restored stack mints and uses its own L/A continuations while its
-// image is current, the source revocation advances the AC to N+1 (the copy
-// stays acked N → CLOSED_CONFLICT), and every L/A cursor input —
-// restored-minted, original-process and corrupted alike — is then refused
-// by the gate with the exact sanitized 503, one local unknown audit, zero
-// allows and zero Open/Seal calls on either observed key.
+// Lineage custody (§7.7, D-14, D-15). Exactly one image holds serving
+// authority at every step and no lineage credential is ever provisioned to
+// two images:
+//
+//	A. The original process (lineage K1, pgA) alone is current. It mints and
+//	   uses L/A continuations. pgA is archived to pgB (strict dump/restore).
+//	B. The restored process is constructed over the copy with a fresh lineage
+//	   key K2 written once to a 0600 custody file outside both stores and
+//	   loaded from that file. Before any grant the copy is CLOSED_LINEAGE:
+//	   an image holding an ungranted key cannot disclose or create an allow.
+//	C. A guarded handoff K1→K2 targets the copy's image. The lineage fence
+//	   closes the original (observed on pgA: sanitized 503, +1 unknown, zero
+//	   allow, cursor decoder never entered); the grant is withheld until the positive
+//	   drain barrier (D-15: pgA's serving login disabled, its sessions
+//	   terminated, zero prepared, reconnect refused 28000); the grant, target
+//	   acknowledgment and completion then make the copy the only image whose
+//	   gate can open. The original's key is refused by the AC from then on.
+//	D. The restored process alone is current. It mints and uses L/A
+//	   continuations. Calibration controls on this open instance pin every
+//	   cursor-processing stage counter (see below).
+//	E. Pre-revocation checkpoint N: copy markers N/N equal the AC head. The
+//	   restored process appends the positioned revocation at N+1 (AC intact,
+//	   verified chain). The restored image is then rolled back to the
+//	   checkpoint — the Q-06 closure on the copy that minted the restored
+//	   cursors: copy acked N, AC head N+1, CLOSED_CONFLICT, same lineage, same
+//	   PostgreSQL system identifier, same serving store instance.
+//	F. Closed matrix: restored-minted, original-process and malformed L/A
+//	   cursors are refused by the gate with the exact sanitized 503, +1 local
+//	   unknown, zero allow — and the cursor decoder is never entered.
+//
+// Cursor-processing order. Zero AEAD Open/Seal calls alone cannot attribute
+// a refusal to the gate: malformed or stale-head tokens stop at structural
+// checks before the key even when the decoder is entered. The store
+// therefore reports its processing stages (records.CursorProcessingCounts)
+// on the exact instance that serves. A protected read enters the store
+// before the tenant-fenced transaction (request-shape acceptance), so a
+// gate-closed request still counts one Read entry; the cursor decoder runs
+// only inside the release operation after the gate has passed. The ordering
+// claim is therefore stated as: on a closed image, after an observed gate
+// refusal, the decoder is never entered (decoder 0), hence no structural
+// refusal and no key consultation can have happened (structural 0, open 0,
+// seal 0). That reading distinguishes "refused by the gate before cursor
+// processing" from "decoded and structurally rejected" (decoder+1,
+// structural+1, open 0) and from "key consulted" (decoder+1, structural 0,
+// open+1). The two latter readings are produced as positive calibration
+// controls on that same instance while its gate is open, so the zero
+// decoder reading on closed requests is a measured absence, not an inert
+// counter.
 package server
 
 import (
 	"bytes"
-	"fmt"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
+	"github.com/Zutfen-LLC/charter/internal/authority"
+	"github.com/Zutfen-LLC/charter/internal/handoff"
 	"github.com/Zutfen-LLC/charter/internal/records"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// q07HeadCounter counts authority challenges (AC Head reads) issued by one
+// serving instance's own lineage client. It forwards every request unchanged.
+type q07HeadCounter struct {
+	base  http.RoundTripper
+	heads atomic.Int64
+}
+
+func (c *q07HeadCounter) RoundTrip(request *http.Request) (*http.Response, error) {
+	if request.URL.Path == "/head" {
+		c.heads.Add(1)
+	}
+	return c.base.RoundTrip(request)
+}
+
+// q07GateLog records the gate's closed-state diagnostics (state and internal
+// reason label only: never a cursor, projection or credential).
+type q07GateLog struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func q07InstallGateLog(t *testing.T) *q07GateLog {
+	t.Helper()
+	l := &q07GateLog{}
+	records.SetGateStateDebug(func(state records.GateState, _, detail string) {
+		l.mu.Lock()
+		l.events = append(l.events, string(state)+" "+detail)
+		l.mu.Unlock()
+	})
+	t.Cleanup(func() { records.SetGateStateDebug(func(records.GateState, string, string) {}) })
+	return l
+}
+
+func (l *q07GateLog) take(from int) []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if from >= len(l.events) {
+		return nil
+	}
+	return append([]string(nil), l.events[from:]...)
+}
+
+func (l *q07GateLog) length() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.events)
+}
+
+// q07Sight observes one serving instance: its exact protected-read store,
+// its own authority challenges and the gate's refusal labels.
+type q07Sight struct {
+	label  string
+	store  *records.SyntheticProtectedReads
+	heads  *q07HeadCounter
+	events *q07GateLog
+}
+
+type q07Mark struct {
+	counts records.CursorProcessingCounts
+	heads  int64
+	events int
+}
+
+func (s q07Sight) mark() q07Mark {
+	return q07Mark{counts: s.store.CursorProcessingCounts(), heads: s.heads.heads.Load(), events: s.events.length()}
+}
+
+// q07Reading is what one request did on the observed instance.
+type q07Reading struct {
+	stage records.CursorProcessingCounts
+	heads int64
+	gate  []string
+}
+
+func (s q07Sight) since(m q07Mark) q07Reading {
+	return q07Reading{
+		stage: cursorStageDelta(s.store.CursorProcessingCounts(), m.counts),
+		heads: s.heads.heads.Load() - m.heads,
+		gate:  s.events.take(m.events),
+	}
+}
+
+// q07RequireStages fails unless the request reached exactly the wanted store
+// stages on the observed instance. Diagnostics carry counts only.
+func q07RequireStages(t *testing.T, s q07Sight, what string, got q07Reading, want records.CursorProcessingCounts, minHeads int64) {
+	t.Helper()
+	if got.stage != want || got.heads < minHeads {
+		t.Fatalf("Q-07 %s %s: store stages read=%d decoder=%d structural=%d open=%d seal=%d (want read=%d decoder=%d structural=%d open=%d seal=%d); authority challenges=%d (want >=%d)",
+			s.label, what, got.stage.ReadEntries, got.stage.DecoderEntries, got.stage.StructuralRefusals, got.stage.Opens, got.stage.Seals,
+			want.ReadEntries, want.DecoderEntries, want.StructuralRefusals, want.Opens, want.Seals, got.heads, minHeads)
+	}
+}
+
+var (
+	q07StageMint   = records.CursorProcessingCounts{ReadEntries: 1, Seals: 1}
+	q07StageUse    = records.CursorProcessingCounts{ReadEntries: 1, DecoderEntries: 1, Opens: 1, Seals: 1}
+	q07StagePreKey = records.CursorProcessingCounts{ReadEntries: 1, DecoderEntries: 1, StructuralRefusals: 1}
+	q07StageKey    = records.CursorProcessingCounts{ReadEntries: 1, DecoderEntries: 1, Opens: 1}
+	// q07StageRefused is a request refused before the release operation:
+	// the store is entered (request shape), the cursor decoder is not.
+	q07StageRefused = records.CursorProcessingCounts{ReadEntries: 1}
+)
+
+// q07AuditDB is the owner pool a fixture's own audit rows are read through.
+func q07AuditDB(fx *pp10ContinuityFixture) *pgxpool.Pool {
+	if fx.audit != nil {
+		return fx.audit
+	}
+	return fx.http.e.st.DB
+}
 
 // q07Allows counts allow rows for one surface on the fixture's own audit
 // database (the copy owner pool for attached copies).
 func q07Allows(t *testing.T, fx *pp10ContinuityFixture, s pp10Surface) int {
 	t.Helper()
-	db := fx.audit
-	if db == nil {
-		db = fx.http.e.st.DB
-	}
 	var n int
-	if err := db.QueryRow(fx.http.ctx, "SELECT count(*) FROM "+s.AuditTable+" WHERE tenant_id=$1 AND actor_id=$2 AND grant_id=$3 AND action=$4 AND outcome='allow'", fx.http.e.tenant, fx.http.e.users["alice"], s.Grant, s.Action).Scan(&n); err != nil {
+	if err := q07AuditDB(fx).QueryRow(fx.http.ctx, "SELECT count(*) FROM "+s.AuditTable+" WHERE tenant_id=$1 AND actor_id=$2 AND grant_id=$3 AND action=$4 AND outcome='allow'", fx.http.e.tenant, fx.http.e.users["alice"], s.Grant, s.Action).Scan(&n); err != nil {
 		t.Fatalf("Q-07 allow readback: %v", err)
 	}
 	return n
 }
 
-// q07Mint drives one first-page read through the fixture's serving handler
-// and asserts a real Seal on the exact store instance plus one allow audit.
-// The minted token is returned but never printed.
-func q07Mint(t *testing.T, fx *pp10ContinuityFixture, s pp10Surface, store *records.SyntheticProtectedReads) string {
+// q07Unknowns counts the durable continuity refusals on the fixture's own
+// audit database.
+func q07Unknowns(t *testing.T, fx *pp10ContinuityFixture) int {
 	t.Helper()
-	o0, s0 := store.CursorOperationCounts()
-	a0 := q07Allows(t, fx, s)
-	page := decodeMembership[records.SyntheticReadPage](t, q06Call(t, fx.http, "alice", http.MethodGet, s.Path, http.StatusOK, s.ID))
-	o1, s1 := store.CursorOperationCounts()
-	a1 := q07Allows(t, fx, s)
-	if page.Count <= 0 || page.NextCursor == "" || o1 != o0 || s1 != s0+1 || a1 != a0+1 {
-		t.Fatalf("Q-07 %s mint mismatch: count=%d cursor=%t open_delta=%d seal_delta=%d allow_delta=%d", s.ID, page.Count, page.NextCursor != "", o1-o0, s1-s0, a1-a0)
+	var n int
+	if err := q07AuditDB(fx).QueryRow(fx.http.ctx, `SELECT count(*) FROM synthetic_recovery_audit WHERE tenant_id=$1 AND action='refusal' AND outcome='unknown'`, fx.http.e.tenant).Scan(&n); err != nil {
+		t.Fatalf("Q-07 unknown readback: %v", err)
+	}
+	return n
+}
+
+func q07GateState(t *testing.T, fx *pp10ContinuityFixture) records.GateState {
+	t.Helper()
+	return records.NewAuthorityGate(fx.serving).GateStateFor(fx.http.ctx, fx.http.records, fx.http.e.tenant)
+}
+
+func q07Head(t *testing.T, fx *pp10ContinuityFixture) authority.HeadInfo {
+	t.Helper()
+	head, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil {
+		t.Fatalf("Q-07 AC head readback: %v", err)
+	}
+	return head
+}
+
+// q07VerifiedChain reads and verifies the complete signed chain under the
+// pinned key ("AC intact").
+func q07VerifiedChain(t *testing.T, fx *pp10ContinuityFixture) ([]authority.Record, authority.HeadInfo) {
+	t.Helper()
+	head := q07Head(t, fx)
+	chain, err := fx.operator.Chain(fx.http.ctx, fx.http.e.tenant, 0)
+	if err != nil || uint64(len(chain)) != head.SlotHead {
+		t.Fatalf("Q-07 chain readback: slots=%d head=%d err=%v", len(chain), head.SlotHead, err)
+	}
+	if err := fx.operator.VerifyChain(chain, head); err != nil {
+		t.Fatalf("Q-07 chain verification: %v", err)
+	}
+	return chain, head
+}
+
+// q07Mint drives one first-page read through the fixture's serving handler
+// and asserts the mint reached the observed store and sealed exactly once,
+// plus one allow audit. The minted token is returned but never printed.
+func q07Mint(t *testing.T, fx *pp10ContinuityFixture, s q07Sight, surface pp10Surface) string {
+	t.Helper()
+	m := s.mark()
+	a0 := q07Allows(t, fx, surface)
+	page := decodeMembership[records.SyntheticReadPage](t, q06Call(t, fx.http, "alice", http.MethodGet, surface.Path, http.StatusOK, surface.ID))
+	q07RequireStages(t, s, surface.ID+" mint", s.since(m), q07StageMint, 1)
+	if a1 := q07Allows(t, fx, surface); page.Count <= 0 || page.NextCursor == "" || a1 != a0+1 {
+		t.Fatalf("Q-07 %s %s mint mismatch: count=%d cursor=%t allow_delta=%d", s.label, surface.ID, page.Count, page.NextCursor != "", a1-a0)
 	}
 	return page.NextCursor
 }
 
 // q07Use consumes a previously minted continuation through the same handler
-// and asserts one real Open (plus one Seal for the next cursor) and one
-// allow audit on the same exact store instance.
-func q07Use(t *testing.T, fx *pp10ContinuityFixture, s pp10Surface, token string, store *records.SyntheticProtectedReads) {
+// and asserts the decoder, one Open and one Seal on the same exact store
+// instance plus one allow audit.
+func q07Use(t *testing.T, fx *pp10ContinuityFixture, s q07Sight, surface pp10Surface, token string) {
 	t.Helper()
-	o0, s0 := store.CursorOperationCounts()
-	a0 := q07Allows(t, fx, s)
-	page := decodeMembership[records.SyntheticReadPage](t, q06Call(t, fx.http, "alice", http.MethodGet, s.Path+"&cursor="+token, http.StatusOK, s.ID))
-	o1, s1 := store.CursorOperationCounts()
-	a1 := q07Allows(t, fx, s)
-	if page.Count <= 0 || o1 != o0+1 || s1 != s0+1 || a1 != a0+1 {
-		t.Fatalf("Q-07 %s use mismatch: count=%d open_delta=%d seal_delta=%d allow_delta=%d", s.ID, page.Count, o1-o0, s1-s0, a1-a0)
+	m := s.mark()
+	a0 := q07Allows(t, fx, surface)
+	page := decodeMembership[records.SyntheticReadPage](t, q06Call(t, fx.http, "alice", http.MethodGet, surface.Path+"&cursor="+token, http.StatusOK, surface.ID))
+	q07RequireStages(t, s, surface.ID+" use", s.since(m), q07StageUse, 1)
+	if a1 := q07Allows(t, fx, surface); page.Count <= 0 || a1 != a0+1 {
+		t.Fatalf("Q-07 %s %s use mismatch: count=%d allow_delta=%d", s.label, surface.ID, page.Count, a1-a0)
 	}
 }
 
-// q07ForeignRefusal presents another store instance's token to a
-// currently-open gate: the structural head commitment still matches, so the
-// refusal must come from the receiving store's own key — exactly one Open,
-// no allow — proving the two instances hold distinct keys.
-func q07ForeignRefusal(t *testing.T, fx *pp10ContinuityFixture, s pp10Surface, token string, store *records.SyntheticProtectedReads) {
+// q07OpenRefusal is a calibration control on an OPEN gate: the request
+// reaches the store and must stop at exactly the wanted stage (structural
+// refusal before the key, or an actual key consultation), with the exact
+// sanitized 404, no allow and no gate refusal.
+func q07OpenRefusal(t *testing.T, fx *pp10ContinuityFixture, s q07Sight, surface pp10Surface, token, what string, want records.CursorProcessingCounts) {
 	t.Helper()
-	o0, s0 := store.CursorOperationCounts()
-	a0 := q07Allows(t, fx, s)
-	body := q06Call(t, fx.http, "alice", http.MethodGet, s.Path+"&cursor="+token, http.StatusNotFound, s.ID)
-	o1, s1 := store.CursorOperationCounts()
-	a1 := q07Allows(t, fx, s)
-	if body != "{\"error\":\"not found\"}\n" || o1 != o0+1 || s1 != s0 || a1 != a0 {
-		t.Fatalf("Q-07 %s foreign-token refusal mismatch: open_delta=%d seal_delta=%d allow_delta=%d", s.ID, o1-o0, s1-s0, a1-a0)
+	m := s.mark()
+	a0 := q07Allows(t, fx, surface)
+	body := q06Call(t, fx.http, "alice", http.MethodGet, surface.Path+"&cursor="+token, http.StatusNotFound, surface.ID)
+	got := s.since(m)
+	q07RequireStages(t, s, surface.ID+" "+what, got, want, 1)
+	if body != "{\"error\":\"not found\"}\n" || q07Allows(t, fx, surface) != a0 || len(got.gate) != 0 {
+		t.Fatalf("Q-07 %s %s %s refusal mismatch: body_exact=%t allow_delta=%d gate_events=%d", s.label, surface.ID, what, body == "{\"error\":\"not found\"}\n", q07Allows(t, fx, surface)-a0, len(got.gate))
+	}
+}
+
+// q07ClosedRefusal is the closed-image assertion: the exact sanitized 503
+// with no-store, one durable local unknown, zero allow, an authority
+// challenge on this instance, gate refusal labels of the wanted state — and
+// the cursor decoder never entered, so no structural or key stage can have
+// been reached on the serving store.
+func q07ClosedRefusal(t *testing.T, fx *pp10ContinuityFixture, s q07Sight, surface pp10Surface, want records.GateState) {
+	t.Helper()
+	m := s.mark()
+	a0, u0 := q07Allows(t, fx, surface), q07Unknowns(t, fx)
+	body := q06Call(t, fx.http, "alice", http.MethodGet, surface.Path, http.StatusServiceUnavailable, surface.ID)
+	got := s.since(m)
+	a1, u1 := q07Allows(t, fx, surface), q07Unknowns(t, fx)
+	if body != "{\"error\":\"unavailable\"}\n" || a1 != a0 || u1 != u0+1 {
+		t.Fatalf("Q-07 %s %s closed refusal mismatch: body_exact=%t allow_delta=%d unknown_delta=%d", s.label, surface.ID, body == "{\"error\":\"unavailable\"}\n", a1-a0, u1-u0)
+	}
+	q07RequireStages(t, s, surface.ID+" closed", got, q07StageRefused, 1)
+	for _, event := range got.gate {
+		if !strings.HasPrefix(event, string(want)+" ") {
+			t.Fatalf("Q-07 %s %s closed refusal attributed to another gate state: %s", s.label, surface.ID, event)
+		}
+	}
+	if len(got.gate) == 0 && want != records.GateRecoveryPending {
+		t.Fatalf("Q-07 %s %s closed refusal produced no %s gate observation", s.label, surface.ID, want)
+	}
+}
+
+// q07Tamper flips the high bit of a token's final byte: the encoding stays
+// canonical and the head commitment is untouched, so the token passes every
+// structural check and only the authenticated decryption can refuse it.
+func q07Tamper(t *testing.T, token string) string {
+	t.Helper()
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(token)
+	if err != nil || len(raw) == 0 {
+		t.Fatal("Q-07 calibration token is not canonical")
+	}
+	raw[len(raw)-1] ^= 0x80
+	tampered := base64.RawURLEncoding.EncodeToString(raw)
+	if _, err := base64.RawURLEncoding.Strict().DecodeString(tampered); err != nil || tampered == token {
+		t.Fatal("Q-07 calibration tamper did not yield a canonical distinct token")
+	}
+	return tampered
+}
+
+// q07ObserveSource rebinds the source fixture's serving stack to a counting
+// lineage client through the production-equivalent composition, before any
+// request, so the retained store is the instance that actually serves pgA.
+func q07ObserveSource(t *testing.T, r *drillRig, fx *pp10ContinuityFixture, events *q07GateLog) q07Sight {
+	t.Helper()
+	counter := &q07HeadCounter{base: r.transport}
+	fx.serving = authority.NewClient(r.acURL, r.genesis.DeploymentID, r.genesis.GenesisDigest, r.vk, counter).WithLineage(fx.lineage)
+	gate := records.NewAuthorityGate(fx.serving)
+	drillStartup(t, gate, fx.http.ctx)
+	gated, readStore := drillGatedStack(t, fx.http.ctx, fx.http, gate)
+	fx.http.h, fx.http.foreign = gated, gated
+	fx.readStore = readStore
+	return q07Sight{label: "source", store: readStore, heads: counter, events: events}
+}
+
+// q07Custody mints the successor lineage key and writes it exactly once to a
+// 0600 custody file outside both stores and the AC host (D-14). Only the
+// file is handed to the restored process.
+func q07Custody(t *testing.T, r *drillRig, prior *authority.LineageKey) (path string, key *authority.LineageKey) {
+	t.Helper()
+	next, err := authority.GenerateLineageKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.Digest() == prior.Digest() {
+		t.Fatal("Q-07 successor lineage key repeats the prior lineage")
+	}
+	dir := filepath.Join(t.TempDir(), "lineage-custody")
+	path = filepath.Join(dir, "lineage.key")
+	for _, store := range []string{r.store, r.markers, r.results} {
+		if store != "" && strings.HasPrefix(filepath.Clean(path), filepath.Clean(store)+string(os.PathSeparator)) {
+			t.Fatal("Q-07 lineage custody file is inside a store or controller directory")
+		}
+	}
+	if err := next.Save(path); err != nil {
+		t.Fatalf("Q-07 lineage custody write: %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("Q-07 lineage custody mode is not 0600: err=%v", err)
+	}
+	loaded, err := authority.LoadLineageKey(path)
+	if err != nil || loaded.Digest() != next.Digest() {
+		t.Fatalf("Q-07 lineage custody readback failed: err=%v", err)
+	}
+	if dirInfo, err := os.Stat(dir); err != nil || dirInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("Q-07 lineage custody directory mode is not 0700: err=%v", err)
+	}
+	return path, next
+}
+
+// q07RestoredStack constructs the restored process over the pgB copy: its
+// own serving, identity, guarded and owner pools on that image; its own AC
+// serving client for the single lineage key loaded from the custody file;
+// and the production-equivalent gated composition (drillGatedStack) whose
+// exact protected-read store is retained for observation. The source
+// fixture's lineage client or credential is never used here.
+func q07RestoredStack(t *testing.T, r *drillRig, base *pp10ContinuityFixture, keyPath string, events *q07GateLog) (*pp10ContinuityFixture, q07Sight) {
+	t.Helper()
+	if r.copyURL == "" {
+		t.Fatal("pp10drill: PP10_DRILL_COPY_URL is required for the Q-07 restored process")
+	}
+	key, err := authority.LoadLineageKey(keyPath)
+	if err != nil {
+		t.Fatalf("Q-07 restored process lineage custody load: %v", err)
+	}
+	f := base.http
+	clone := &membershipHTTP{
+		e: f.e, ctx: f.ctx,
+		records:  attachPool(t, r.copyURL, f.records),
+		identity: attachPool(t, r.copyURL, f.identity),
+		fixture:  f.fixture,
+		matter:   f.matter, otherMatter: f.otherMatter,
+		foreignProject: f.foreignProject, foreignMatter: f.foreignMatter,
+	}
+	// Evidence queries use this copy image's owner login, never the source.
+	ownerConfig, err := pgxpool.ParseConfig(r.copyURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerConfig.ConnConfig.RuntimeParams["search_path"] = f.records.Config().ConnConfig.RuntimeParams["search_path"]
+	ownerConfig.ConnConfig.RuntimeParams["application_name"] = "charter_test_copy_owner"
+	owner, err := pgxpool.NewWithConfig(clone.ctx, ownerConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(owner.Close)
+	copyEnv, copyStore := *f.e, *f.e.st
+	copyStore.DB = owner
+	copyEnv.st = &copyStore
+	clone.e = &copyEnv
+	guarded := attachPool(t, r.copyURL, base.guarded)
+	clone.service = &records.Service{Store: &records.Store{DB: clone.records}, Backend: clone.fixture, Storage: clone.fixture, Retained: true, Logf: func(string, ...any) {}}
+	counter := &q07HeadCounter{base: r.transport}
+	serving := authority.NewClient(r.acURL, r.genesis.DeploymentID, r.genesis.GenesisDigest, r.vk, counter).WithLineage(key)
+	gate := records.NewAuthorityGate(serving)
+	drillStartup(t, gate, clone.ctx)
+	gated, readStore := drillGatedStack(t, clone.ctx, clone, gate)
+	clone.h, clone.foreign = gated, gated
+	fx := &pp10ContinuityFixture{
+		http: clone, serving: serving, operator: base.operator, operatorTransport: base.operatorTransport,
+		lineage: key, handoff: base.handoff, pool: clone.records, guarded: guarded, audit: owner,
+		genesis: r.genesis, vk: r.vk,
+	}
+	fx.readStore = readStore
+	fx.counts = func() pp10AuditCounts { return pp10FixtureCounts(t, clone) }
+	t.Cleanup(func() { lineageDrillCloseCopy(fx) })
+	return fx, q07Sight{label: "restored", store: readStore, heads: counter, events: events}
+}
+
+// q07RequireCopyBinding proves the serving, identity and audit pools of the
+// restored fixture belong to the named disposable copy image, distinct from
+// the source image.
+func q07RequireCopyBinding(t *testing.T, fx *pp10ContinuityFixture, sourceDB, sourceSystem string) (string, string) {
+	t.Helper()
+	copyDB, copySystem := q11DatabaseIdentity(t, fx, fx.audit)
+	if sourceSystem == copySystem {
+		t.Fatal("Q-07 source and restored copy have the same PostgreSQL system identity")
+	}
+	var recordsDB, recordsAddress, identityAddress, ownerAddress string
+	if err := fx.http.records.QueryRow(fx.http.ctx, `SELECT current_database(), inet_server_addr()::text || ':' || inet_server_port()::text`).Scan(&recordsDB, &recordsAddress); err != nil {
+		t.Fatalf("Q-07 serving pool identity: %v", err)
+	}
+	if err := fx.http.identity.QueryRow(fx.http.ctx, `SELECT inet_server_addr()::text || ':' || inet_server_port()::text`).Scan(&identityAddress); err != nil {
+		t.Fatalf("Q-07 identity pool identity: %v", err)
+	}
+	if err := fx.audit.QueryRow(fx.http.ctx, `SELECT inet_server_addr()::text || ':' || inet_server_port()::text`).Scan(&ownerAddress); err != nil {
+		t.Fatalf("Q-07 copy owner pool identity: %v", err)
+	}
+	if _, guardedSystem := q11DatabaseIdentity(t, fx, fx.guarded); guardedSystem != copySystem || recordsDB != copyDB || recordsAddress != ownerAddress || identityAddress != ownerAddress {
+		t.Fatal("Q-07 serving, identity, guarded or audit pool does not belong to the restored copy image")
+	}
+	return copyDB, copySystem
+}
+
+// q07ExcludedSource observes the retired original after the drain barrier:
+// its serving login is disabled, so a request is refused before any
+// transaction opens — no authority challenge, no gate evaluation, no audit
+// write, no cursor decoding and no protected output.
+func q07ExcludedSource(t *testing.T, fx *pp10ContinuityFixture, s q07Sight, surface pp10Surface) {
+	t.Helper()
+	m := s.mark()
+	a0, u0 := q07Allows(t, fx, surface), q07Unknowns(t, fx)
+	body := q06Call(t, fx.http, "alice", http.MethodGet, surface.Path, http.StatusServiceUnavailable, surface.ID)
+	got := s.since(m)
+	a1, u1 := q07Allows(t, fx, surface), q07Unknowns(t, fx)
+	if body != "{\"error\":\"unavailable\"}\n" || a1 != a0 || u1 != u0 {
+		t.Fatalf("Q-07 retired original %s mismatch: body_exact=%t allow_delta=%d unknown_delta=%d", surface.ID, body == "{\"error\":\"unavailable\"}\n", a1-a0, u1-u0)
+	}
+	if got.stage != q07StageRefused || got.heads != 0 || len(got.gate) != 0 {
+		t.Fatalf("Q-07 retired original %s reached the authority gate or the cursor decoder: stages=%+v challenges=%d gate_events=%d", surface.ID, got.stage, got.heads, len(got.gate))
 	}
 }
 
 func drillRowQ07RestoredCursorOrdering(t *testing.T, r *drillRig) string {
 	fx := newPP10DrillFixture(t, r, r.lineage)
+	events := q07InstallGateLog(t)
+	source := q07ObserveSource(t, r, fx, events)
 	drillSeedHolds(t, fx, 5)
 	surfaces := pp10AllSurfaces(t, fx)
 	// Two inspection reads populate the audit projection the A surface pages.
@@ -102,109 +494,252 @@ func drillRowQ07RestoredCursorOrdering(t *testing.T, r *drillRig) string {
 	life := pp10Surface{ID: "L", Path: readPagePath(rg, "lifecycle", fx.http.e.p1, fx.http.matter, "&limit=2&state=failed"), Grant: rg.ID, AuditTable: "synthetic_read_decisions", Action: "read", Order: "id"}
 	audit := surfaces[3]
 	audit.Path += "&limit=1"
-	source := fx.readStore
-	if source == nil {
-		t.Fatal("Q-07 source fixture did not expose its serving read store")
-	}
-	// Original-process positive control: the source process mints and uses
-	// L/A continuations while current, with actual AEAD call deltas.
-	originalLife := q07Mint(t, fx, life, source)
-	originalAudit := q07Mint(t, fx, audit, source)
-	q07Use(t, fx, life, originalLife, source)
-	q07Use(t, fx, audit, originalAudit, source)
-	pos, ack := drillMarkers(t, fx)
-	head, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
-	if err != nil || pos != ack || head.AuthorityHead != ack {
-		t.Fatalf("Q-07 source not current at archive time: position=%d acked=%d head=%d err=%v", pos, ack, head.AuthorityHead, err)
-	}
-	digest, root := drillCopyMarkers(t, fx)
+	tenant := fx.http.e.tenant
+
+	// A. The original process alone holds serving authority (K1 on pgA).
 	sourceDB, sourceSystem := q11DatabaseIdentity(t, fx, fx.audit)
+	if state := q07GateState(t, fx); state != records.GateOpenCurrent {
+		t.Fatalf("Q-07 source not current before the original mint: %s", state)
+	}
+	originalLife := q07Mint(t, fx, source, life)
+	originalAudit := q07Mint(t, fx, source, audit)
+	q07Use(t, fx, source, life, originalLife)
+	q07Use(t, fx, source, audit, originalAudit)
+	archivePos, archiveAck := drillMarkers(t, fx)
+	archiveDigest, archiveRoot := drillCopyMarkers(t, fx)
+	archiveChain, archiveHead := q07VerifiedChain(t, fx)
+	if archivePos != archiveAck || archiveHead.AuthorityHead != archiveAck || archiveHead.ActiveLineage != fx.lineage.Digest() {
+		t.Fatalf("Q-07 source not current at archive time: position=%d acked=%d head=%d", archivePos, archiveAck, archiveHead.AuthorityHead)
+	}
+	if head := q07Head(t, fx); head.ActiveLineage != fx.lineage.Digest() {
+		t.Fatal("Q-07 archive head does not name the original lineage")
+	}
 	drillDump(t, r, fx)
-	// The restored process: the gated serving stack attached to the restored
-	// copy on pgB, as Q-06. Its read store is the instance constructed with
-	// that stack, not a second store created by this test.
-	copyFx := drillAttach(t, r, fx, r.lineage)
-	restored := copyFx.readStore
-	if restored == nil || restored == source {
+
+	// B. The restored process: fresh externally held lineage custody, loaded
+	// from the custody file; nothing from the source's lineage is reused.
+	keyPath, next := q07Custody(t, r, fx.lineage)
+	restoredFx, restored := q07RestoredStack(t, r, fx, keyPath, events)
+	if restoredFx.lineage.Digest() != next.Digest() {
+		t.Fatal("Q-07 restored process did not load the custody-file lineage")
+	}
+	copyDB, copySystem := q07RequireCopyBinding(t, restoredFx, sourceDB, sourceSystem)
+	restoredStore := restoredFx.readStore
+	if restoredStore == nil || restoredStore == fx.readStore {
 		t.Fatal("Q-07 restored fixture did not expose its own serving read store")
 	}
-	copyDB, copySystem := q11DatabaseIdentity(t, copyFx, copyFx.audit)
-	if sourceSystem == copySystem {
-		t.Fatal("Q-07 source and restored copy have the same PostgreSQL system identity")
+	if cp, ca := drillMarkers(t, restoredFx); cp != archivePos || ca != archiveAck {
+		t.Fatalf("Q-07 restored markers differ from the archived image: position=%d acked=%d", cp, ca)
 	}
-	var recordsDB, recordsAddress, ownerAddress string
-	if err := copyFx.http.records.QueryRow(copyFx.http.ctx, `SELECT current_database(), inet_server_addr()::text || ':' || inet_server_port()::text`).Scan(&recordsDB, &recordsAddress); err != nil {
-		t.Fatalf("Q-07 serving pool identity: %v", err)
+	if cd, cr := drillCopyMarkers(t, restoredFx); !bytes.Equal(cd, archiveDigest) || !bytes.Equal(cr, archiveRoot) {
+		t.Fatal("Q-07 restored acknowledged digest or completion root differs from the archived image")
 	}
-	if err := copyFx.audit.QueryRow(copyFx.http.ctx, `SELECT inet_server_addr()::text || ':' || inet_server_port()::text`).Scan(&ownerAddress); err != nil {
-		t.Fatalf("Q-07 copy owner pool identity: %v", err)
+	// Before any grant the restored image holds an ungranted key: it refuses
+	// and cannot disclose or create an allow.
+	if state := q07GateState(t, restoredFx); state != records.GateClosedLineage {
+		t.Fatalf("Q-07 ungranted restored image state=%s want CLOSED_LINEAGE", state)
 	}
-	if recordsDB != copyDB || recordsAddress != ownerAddress {
-		t.Fatal("Q-07 serving pool does not point at restored copy")
+	q07ClosedRefusal(t, restoredFx, restored, life, records.GateClosedLineage)
+	q07ClosedRefusal(t, restoredFx, restored, pp10Surface{ID: "L", Path: life.Path + "&cursor=" + originalLife, Grant: life.Grant, AuditTable: life.AuditTable, Action: life.Action}, records.GateClosedLineage)
+	q07ClosedRefusal(t, restoredFx, restored, pp10Surface{ID: "A", Path: audit.Path + "&cursor=" + originalAudit, Grant: audit.Grant, AuditTable: audit.AuditTable, Action: audit.Action}, records.GateClosedLineage)
+
+	// C. Guarded handoff K1 → K2 targeting the restored image. The fence
+	// lands first; without positive drain evidence no grant is issued and
+	// no lineage serves.
+	handoffService, err := handoff.NewService(fx.operator, restoredFx.guarded)
+	if err != nil {
+		t.Fatalf("Q-07 handoff service: %v", err)
 	}
-	if state := records.NewAuthorityGate(copyFx.serving).GateStateFor(copyFx.http.ctx, copyFx.http.records, copyFx.http.e.tenant); state != records.GateOpenCurrent {
-		t.Fatalf("Q-07 restored image not current: %s", state)
+	owner, _ := lineageDrillStartHandoff(t, handoffService, fx.http.ctx, tenant, fx.lineage.Digest(), next.Digest())
+	if state := q07GateState(t, fx); state != records.GateRecoveryPending {
+		t.Fatalf("Q-07 original not closed under the active handoff owner: %s", state)
 	}
-	cp, ca := drillMarkers(t, copyFx)
-	cd, cr := drillCopyMarkers(t, copyFx)
-	if cp != pos || ca != ack || !bytes.Equal(cd, digest) || !bytes.Equal(cr, root) {
-		t.Fatal("Q-07 restored markers differ from the archived image")
+	q07ClosedRefusal(t, fx, source, life, records.GateRecoveryPending)
+	q07ClosedRefusal(t, fx, source, pp10Surface{ID: "L", Path: life.Path + "&cursor=" + originalLife, Grant: life.Grant, AuditTable: life.AuditTable, Action: life.Action}, records.GateRecoveryPending)
+	q07ClosedRefusal(t, fx, source, audit, records.GateRecoveryPending)
+	// D-15 positive drain on the original image: its serving login is
+	// disabled, its exact sessions are terminated, nothing is prepared and a
+	// real reconnect attempt is refused. Serialized requests are not drain.
+	proof := pp10PositiveBarrier(t, fx, owner.ControlSlot.ID, owner.ControlSlot.Generation)
+	if proof.ControlKind != "handoff" || proof.ControlID != owner.ControlSlot.ID || proof.Generation != owner.ControlSlot.Generation || proof.Lineage != fx.lineage.Digest() || proof.PreparedRemaining != 0 || proof.RemainingBackends != 0 || proof.ReconnectSQLState != "28000" {
+		t.Fatal("Q-07 handoff drain proof does not bind the exact old lineage, owner and terminal backend census")
 	}
-	// The restored process mints and uses its own L/A continuations while its
-	// image is current — the capability #71's restored-fresh-continuation rows
-	// lacked, here demonstrated on the restored store with real key calls.
-	restoredLife := q07Mint(t, copyFx, life, restored)
-	restoredAudit := q07Mint(t, copyFx, audit, restored)
-	q07Use(t, copyFx, life, restoredLife, restored)
-	q07Use(t, copyFx, audit, restoredAudit, restored)
-	// Distinct-key negative control while the copy is still current: each
-	// store refuses the other's token by its own key (one Open, no allow).
-	q07ForeignRefusal(t, copyFx, life, originalLife, restored)
-	q07ForeignRefusal(t, copyFx, audit, originalAudit, restored)
-	q07ForeignRefusal(t, fx, life, restoredLife, source)
-	q07ForeignRefusal(t, fx, audit, restoredAudit, source)
-	// The revocation advances the AC to N+1 while the copy stays acked N —
-	// the accepted Q-07 closure state, as Q-06.
-	q06Call(t, fx.http, "erin", http.MethodPost, readRevokePath(rg), http.StatusNoContent, "L")
-	advanced, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
-	if err != nil || advanced.AuthorityHead != pos+1 {
-		t.Fatalf("Q-07 revocation did not advance the AC head: head=%d err=%v", advanced.AuthorityHead, err)
+	sourceIdentity := lineageDrillSource(t, fx)
+	targetImage := lineageDrillSysID(t, restoredFx)
+	if targetImage != copySystem {
+		t.Fatal("Q-07 handoff target image is not the restored copy")
 	}
-	if state := records.NewAuthorityGate(copyFx.serving).GateStateFor(copyFx.http.ctx, copyFx.http.records, copyFx.http.e.tenant); state != records.GateClosedConflict {
-		t.Fatalf("Q-07 restored image not closed after revocation: %s", state)
+	evidence, err := constructLineageDrainEvidence(mustPP10JSON(t, proof), lineageDrainBinding{
+		SourceSystemID: sourceIdentity.SystemID, SourceDatabase: sourceIdentity.Database, SourceSchema: sourceIdentity.Schema,
+		TargetImage: targetImage, ControlID: owner.ControlSlot.ID, ControlKind: "handoff",
+		Generation: owner.ControlSlot.Generation, Lineage: fx.lineage.Digest(),
+	})
+	if err != nil {
+		t.Fatalf("Q-07 handoff drain proof binding: %v", err)
 	}
-	if cp, ca = drillMarkers(t, copyFx); cp != pos || ca != ack {
-		t.Fatalf("Q-07 copy markers moved without a copy write: position=%d acked=%d", cp, ca)
+	if err := handoffService.Handoff(fx.http.ctx, tenant, fx.lineage.Digest(), next.Digest(), evidence); err != nil {
+		t.Fatalf("Q-07 handoff after positive drain proof: %v", err)
 	}
-	// Closed matrix on L/A: restored-minted, original-process and corrupted
-	// cursor inputs must each return the exact sanitized 503 with one local
-	// unknown audit, zero allows and zero cursor-key consultations on either
-	// observed store instance.
+	lineageAssertGrantSourceTarget(t, fx, restoredFx, owner)
+	granted := q07Head(t, fx)
+	if granted.ControlSlot != (authority.ControlSlot{}) || granted.ActiveLineage != next.Digest() {
+		t.Fatalf("Q-07 handoff did not complete to the successor lineage: slot=%+v", granted.ControlSlot)
+	}
+	// Authority-chain advancement caused by the lineage transition: exactly
+	// one positioned record (the grant naming K2, fencing K1, target pgB);
+	// the archived prefix is retained byte-for-byte.
+	grantedChain, grantedHead := q07VerifiedChain(t, fx)
+	if !reflect.DeepEqual(grantedChain[:len(archiveChain)], archiveChain) {
+		t.Fatal("Q-07 AC did not retain the archived signed prefix across the handoff")
+	}
+	grantRecord := grantedChain[len(archiveChain):]
+	var grants int
+	for _, rec := range grantRecord {
+		if !rec.Kind.IsAuthority() {
+			continue
+		}
+		var grant authority.LineageGrantPayload
+		grants++
+		if rec.Kind != authority.KindLineageGrant || rec.Position != archiveAck+1 || json.Unmarshal(rec.Payload, &grant) != nil || grant.HandoffID != owner.ControlSlot.ID || grant.Generation != owner.ControlSlot.Generation || grant.NewLineage != next.Digest() || grant.FencedLineage != fx.lineage.Digest() || grant.TargetImage != copySystem {
+			t.Fatalf("Q-07 handoff grant record mismatch at position=%d kind=%s", rec.Position, rec.Kind)
+		}
+	}
+	if grants != 1 || grantedHead.AuthorityHead != archiveAck+1 {
+		t.Fatalf("Q-07 handoff authority records=%d head=%d want=1 record at %d", grants, grantedHead.AuthorityHead, archiveAck+1)
+	}
+	// Only the restored image is current. The original's lineage is refused
+	// by the AC, and after the barrier its engine admits no transaction.
+	if state := q07GateState(t, restoredFx); state != records.GateOpenCurrent {
+		t.Fatalf("Q-07 restored image not current after the handoff: %s", state)
+	}
+	if cp, ca := drillMarkers(t, restoredFx); cp != archiveAck+1 || ca != archiveAck+1 {
+		t.Fatalf("Q-07 restored markers did not acknowledge the grant: position=%d acked=%d", cp, ca)
+	}
+	var fenced *authority.APIError
+	if _, err := fx.serving.Head(fx.http.ctx, tenant); !errors.As(err, &fenced) || fenced.Code != "forbidden" || fenced.Head == nil || fenced.Head.ActiveLineage != next.Digest() {
+		t.Fatalf("Q-07 original lineage is not refused by the AC after the handoff: err=%v", err)
+	}
+	if restoredFx.readStore != restoredStore {
+		t.Fatal("Q-07 restored serving store changed across the handoff")
+	}
+
+	// D. The restored process alone holds serving authority (K2 on pgB). It
+	// mints and uses its own L/A continuations on the observed instance.
+	restoredLife := q07Mint(t, restoredFx, restored, life)
+	restoredAudit := q07Mint(t, restoredFx, restored, audit)
+	q07Use(t, restoredFx, restored, life, restoredLife)
+	q07Use(t, restoredFx, restored, audit, restoredAudit)
+	q07ExcludedSource(t, fx, source, life)
+	q07ExcludedSource(t, fx, source, pp10Surface{ID: "A", Path: audit.Path + "&cursor=" + restoredAudit, Grant: audit.Grant, AuditTable: audit.AuditTable, Action: audit.Action})
+	// Calibration controls on this open instance (separated from the
+	// closed scenario below; they relate to it by proving each stage
+	// counter moves on the instance that will later refuse).
+	// Structural refusal before the key (D-12): the handoff's grant
+	// advanced the head, so the original-process cursors no longer carry the
+	// current head commitment and the decoder refuses them before any key
+	// use; malformed input stops the same way.
+	q07OpenRefusal(t, restoredFx, restored, life, originalLife, "original-cursor", q07StagePreKey)
+	q07OpenRefusal(t, restoredFx, restored, audit, originalAudit, "original-cursor", q07StagePreKey)
+	q07OpenRefusal(t, restoredFx, restored, life, "corrupted", "malformed", q07StagePreKey)
+	q07OpenRefusal(t, restoredFx, restored, audit, "corrupted", "malformed", q07StagePreKey)
+	// Cursor-key consultation: a structurally valid token whose ciphertext
+	// was altered passes every structural check and is refused by the key.
+	q07OpenRefusal(t, restoredFx, restored, life, q07Tamper(t, restoredLife), "altered-current-cursor", q07StageKey)
+	q07OpenRefusal(t, restoredFx, restored, audit, q07Tamper(t, restoredAudit), "altered-current-cursor", q07StageKey)
+
+	// E. Pre-revocation checkpoint N: the restored image alone is current.
+	checkPos, checkAck := drillMarkers(t, restoredFx)
+	checkDigest, checkRoot := drillCopyMarkers(t, restoredFx)
+	checkChain, checkHead := q07VerifiedChain(t, fx)
+	if state := q07GateState(t, restoredFx); state != records.GateOpenCurrent || checkPos != checkAck || checkHead.AuthorityHead != checkAck {
+		t.Fatalf("Q-07 restored image not current at the pre-revocation checkpoint: state=%s position=%d acked=%d head=%d", state, checkPos, checkAck, checkHead.AuthorityHead)
+	}
+	drillSignal(t, r, "q07r-snapshot", "")
+	drillWait(t, r, "q07r-snapshot")
+	// The positioned revocation is appended by the only authorized image.
+	q06Call(t, restoredFx.http, "erin", http.MethodPost, readRevokePath(rg), http.StatusNoContent, "L")
+	revokedChain, revokedHead := q07VerifiedChain(t, fx)
+	if !reflect.DeepEqual(revokedChain[:len(checkChain)], checkChain) || revokedHead.AuthorityHead != checkAck+1 || revokedHead.ActiveLineage != next.Digest() {
+		t.Fatalf("Q-07 revocation did not advance the AC head by exactly one: head=%d checkpoint=%d", revokedHead.AuthorityHead, checkAck)
+	}
+	var revocations int
+	for _, rec := range revokedChain[len(checkChain):] {
+		if !rec.Kind.IsAuthority() {
+			continue
+		}
+		var transition authority.TransitionPayload
+		revocations++
+		if rec.Kind != authority.KindRevoke || rec.Position != checkAck+1 || json.Unmarshal(rec.Payload, &transition) != nil || transition.Kind != "revoke" || transition.GrantTable != "synthetic_read_grants" || transition.GrantID != rg.ID {
+			t.Fatalf("Q-07 positioned revocation mismatch at position=%d kind=%s", rec.Position, rec.Kind)
+		}
+	}
+	if revocations != 1 {
+		t.Fatalf("Q-07 positioned revocation count=%d want=1", revocations)
+	}
+	if cp, ca := drillMarkers(t, restoredFx); cp != checkAck+1 || ca != checkAck+1 {
+		t.Fatalf("Q-07 restored image did not acknowledge its own revocation: position=%d acked=%d", cp, ca)
+	}
+	// D-12 on the serving instance at head N+1 (gate open): a cursor minted
+	// at N is refused structurally before the key. The L grant is revoked,
+	// so its reads stop earlier still; the A grant isolates the D-12 stage.
+	q07OpenRefusal(t, restoredFx, restored, audit, restoredAudit, "previous-head-cursor", q07StagePreKey)
+	q07OpenRefusal(t, restoredFx, restored, audit, originalAudit, "previous-head-cursor", q07StagePreKey)
+	// The restored image returns to the checkpoint: copy acked N, AC head
+	// N+1 — the Q-06 closure, on the image and store that minted the
+	// restored cursors.
+	drillSignal(t, r, "q07r-rollback", "")
+	drillWait(t, r, "q07r-rollback")
+	if state := q07GateState(t, restoredFx); state != records.GateClosedConflict {
+		t.Fatalf("Q-07 restored image not closed after the rollback: %s", state)
+	}
+	if cp, ca := drillMarkers(t, restoredFx); cp != checkPos || ca != checkAck {
+		t.Fatalf("Q-07 closed copy markers are not the checkpoint: position=%d acked=%d checkpoint=%d/%d", cp, ca, checkPos, checkAck)
+	}
+	if cd, cr := drillCopyMarkers(t, restoredFx); !bytes.Equal(cd, checkDigest) || !bytes.Equal(cr, checkRoot) {
+		t.Fatal("Q-07 closed copy acknowledged digest or completion root is not the checkpoint")
+	}
+	if chain, head := q07VerifiedChain(t, fx); !reflect.DeepEqual(chain, revokedChain) || head.AuthorityHead != checkAck+1 {
+		t.Fatalf("Q-07 AC chain changed across the closed-copy phase: head=%d", head.AuthorityHead)
+	}
+	if _, system := q07RequireCopyBinding(t, restoredFx, sourceDB, sourceSystem); system != copySystem || copySystem != targetImage || restoredFx.readStore != restoredStore {
+		t.Fatal("Q-07 closed copy is not the same image, custody target and serving store that minted the restored cursors")
+	}
+
+	// F. Closed matrix on L/A: restored-minted, original-process and
+	// malformed cursor inputs, plus cursor-less first pages, are each
+	// refused by the gate (C2: copy behind the acknowledged history) with
+	// the exact sanitized 503, +1 local unknown, zero allow — and the
+	// cursor decoder is never entered on the serving store.
 	closed := []struct {
 		surface pp10Surface
-		token   string
 	}{
-		{life, restoredLife}, {life, originalLife}, {life, "corrupted"},
-		{audit, restoredAudit}, {audit, originalAudit}, {audit, "corrupted"},
+		{life}, {audit},
+		{pp10Surface{ID: "L", Path: life.Path + "&cursor=" + restoredLife, Grant: life.Grant, AuditTable: life.AuditTable, Action: life.Action}},
+		{pp10Surface{ID: "A", Path: audit.Path + "&cursor=" + restoredAudit, Grant: audit.Grant, AuditTable: audit.AuditTable, Action: audit.Action}},
+		{pp10Surface{ID: "L", Path: life.Path + "&cursor=" + originalLife, Grant: life.Grant, AuditTable: life.AuditTable, Action: life.Action}},
+		{pp10Surface{ID: "A", Path: audit.Path + "&cursor=" + originalAudit, Grant: audit.Grant, AuditTable: audit.AuditTable, Action: audit.Action}},
+		{pp10Surface{ID: "L", Path: life.Path + "&cursor=corrupted", Grant: life.Grant, AuditTable: life.AuditTable, Action: life.Action}},
+		{pp10Surface{ID: "A", Path: audit.Path + "&cursor=corrupted", Grant: audit.Grant, AuditTable: audit.AuditTable, Action: audit.Action}},
 	}
-	oBefore, sBefore := restored.CursorOperationCounts()
-	srcO, srcS := source.CursorOperationCounts()
 	for _, item := range closed {
-		s := item.surface
-		s.Path += "&cursor=" + item.token
-		q06RequireClosedRelease(t, copyFx, s)
+		m := restored.mark()
+		q07ClosedRefusal(t, restoredFx, restored, item.surface, records.GateClosedConflict)
+		if got := restored.since(m); len(got.gate) != 1 {
+			t.Fatalf("Q-07 %s closed refusal gate observations=%d want=1", item.surface.ID, len(got.gate))
+		}
 	}
-	if o, s := restored.CursorOperationCounts(); o != oBefore || s != sBefore {
-		t.Fatalf("Q-07 closed copy consulted the restored cursor key: open_delta=%d seal_delta=%d", o-oBefore, s-sBefore)
-	}
-	if o, s := source.CursorOperationCounts(); o != srcO || s != srcS {
-		t.Fatalf("Q-07 closed copy consulted the original-process cursor key: open_delta=%d seal_delta=%d", o-srcO, s-srcS)
-	}
-	if cp, ca = drillMarkers(t, copyFx); cp != pos || ca != ack {
+	if cp, ca := drillMarkers(t, restoredFx); cp != checkPos || ca != checkAck {
 		t.Fatalf("Q-07 copy markers changed across closed refusals: position=%d acked=%d", cp, ca)
 	}
-	if h, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant); err != nil || h.AuthorityHead != pos+1 {
-		t.Fatalf("Q-07 AC head readback after refusals: head=%d err=%v", h.AuthorityHead, err)
+	if chain, head := q07VerifiedChain(t, fx); !reflect.DeepEqual(chain, revokedChain) || head.AuthorityHead != checkAck+1 {
+		t.Fatalf("Q-07 AC chain changed across the closed refusals: head=%d", head.AuthorityHead)
 	}
-	return fmt.Sprintf("restored-process topology source=%s/%s copy=%s/%s: restored mint/use on L/A with actual seal/open deltas on the attached store; cross-instance refusals prove distinct keys; closed N/N with AC head N+1 refused restored, original and corrupted L/A cursors with exact sanitized 503, +1 unknown on the copy, 0 allow and zero cursor-key consultations", sourceDB, sourceSystem, copyDB, copySystem)
+	// The retired original still discloses nothing and creates no allow.
+	q07ExcludedSource(t, fx, source, audit)
+	q07ExcludedSource(t, fx, source, pp10Surface{ID: "L", Path: life.Path + "&cursor=" + restoredLife, Grant: life.Grant, AuditTable: life.AuditTable, Action: life.Action})
+	if state := q07GateState(t, restoredFx); state != records.GateClosedConflict {
+		t.Fatalf("Q-07 final restored readiness=%s want CLOSED_CONFLICT", state)
+	}
+	t.Logf("Q07_LINEAGE source=%s/%s copy=%s/%s archive_head=%d grant_head=%d checkpoint=%d revocation_head=%d slot=%d custody=0600-outside-stores drain_prepared=%d drain_remaining=%d", sourceDB, sourceSystem, copyDB, copySystem, archiveAck, grantedHead.AuthorityHead, checkAck, revokedHead.AuthorityHead, revokedHead.SlotHead, proof.PreparedRemaining, proof.RemainingBackends)
+	return "lineage custody: original lineage alone served on pgA (mint/use L/A) and was archived; guarded handoff to a fresh custody-file lineage targeting pgB (fence observed on the original: sanitized 503, +1 unknown, 0 allow; grant withheld until the positive drain barrier; original refused by the AC and excluded at the engine); restored lineage alone served on pgB (mint/use L/A); calibration on that instance: previous-head and malformed cursors refused structurally before the key, altered current cursors consulted the key; checkpoint N/N, positioned revocation N+1 by the restored image, image rolled back to N/N: closed copy vs AC N+1 (CLOSED_CONFLICT) refused restored-minted, original-process and malformed L/A cursors and cursor-less pages with exact sanitized 503, +1 unknown, 0 allow, with the cursor decoder never entered (no structural or key stage) after an observed gate refusal"
 }

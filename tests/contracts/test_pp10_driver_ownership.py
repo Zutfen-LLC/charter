@@ -55,12 +55,14 @@ sleep() { return 0; }
     def test_failed_restore_clear_never_copies_or_acknowledges(self):
         source = SCRIPT.read_text()
         function = source[source.index('handle() {'):source.index('\n# Build the AC binary first')]
-        for marker in ('q07-rollback', 'q08-rollback', 'q10-ac-restore'):
+        # q07r-rollback is the restored-copy (pgB) image rollback used by the
+        # accepted Q-07 row; it must fail closed exactly like the pgA arms.
+        for marker in ('q07-rollback', 'q08-rollback', 'q07r-rollback', 'q10-ac-restore'):
             with self.subTest(marker=marker), tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as temporary:
                 root = Path(temporary)
                 (root / 'markers').mkdir()
                 (root / f'markers/{marker}.request').touch()
-                env = dict(os.environ, W=str(root), PGA='fixture-pg', AC='fixture-ac')
+                env = dict(os.environ, W=str(root), PGA='fixture-pg', PGB='fixture-pg-b', AC='fixture-ac')
                 fixture = '''set -euo pipefail
 log() { :; }
 sleep() { :; }
@@ -77,6 +79,37 @@ docker() {
                 self.assertEqual(result.returncode, 42, result.stderr)
                 self.assertTrue((root / f'markers/{marker}.request').is_file())
                 self.assertFalse((root / f'markers/{marker}.done').exists())
+
+    def test_restored_copy_snapshot_and_rollback_target_pgB_only_for_q07r(self):
+        source = SCRIPT.read_text()
+        function = source[source.index('handle() {'):source.index('\n# Build the AC binary first')]
+        # Every docker invocation of the marker is recorded verbatim: the
+        # accepted Q-07 row snapshots and rolls back the restored-copy image
+        # (pgB) through the same proven arms, and the legacy pgA markers must
+        # never be redirected to it.
+        for marker in ('q07r-snapshot', 'q07r-rollback', 'q07-snapshot', 'q07-rollback', 'q08-rollback'):
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as temporary:
+                root = Path(temporary)
+                for name in ('markers', 'snaps'):
+                    (root / name).mkdir()
+                (root / f'markers/{marker}.request').touch()
+                env = dict(os.environ, W=str(root), PGA='fixture-pg-a', PGB='fixture-pg-b', RUN_ID='fixture')
+                fixture = '''set -euo pipefail
+log() { :; }
+sleep() { :; }
+wait_pg() { docker exec "$1" psql; }
+docker() { printf '%s\n' "$*" >> "$W/calls"; }
+'''
+                subprocess.run(['bash', '-c', fixture + function + '\nhandle "$1"\n', 'marker-test', marker],
+                               env=env, capture_output=True, text=True, check=True)
+                calls = (root / 'calls').read_text().splitlines()
+                want, other = ('fixture-pg-b', 'fixture-pg-a') if marker.startswith('q07r-') else ('fixture-pg-a', 'fixture-pg-b')
+                self.assertTrue(calls, marker)
+                for call in calls:
+                    with self.subTest(marker=marker, call=call):
+                        self.assertIn(want, call)
+                        self.assertNotIn(other, call)
+                self.assertTrue((root / f'markers/{marker}.done').is_file())
 
     def test_failed_archive_restore_does_not_acknowledge(self):
         source = SCRIPT.read_text()

@@ -13,6 +13,10 @@ import (
 
 // These are isolated codec controls with synthetic head values, not a gate or
 // physical recovery qualification. The caller is responsible for gate proof.
+// Alongside the AEAD counts they pin the per-stage counters (decoder entry,
+// structural refusal) that the physical Q-07 row reads on its serving store,
+// so a structural refusal is distinguishable from "never decoded" and from
+// an actual key consultation.
 func TestStructuralCursorControls(t *testing.T) {
 	block, err := aes.NewCipher(make([]byte, 32))
 	if err != nil {
@@ -38,6 +42,7 @@ func TestStructuralCursorControls(t *testing.T) {
 	}
 	for _, tc := range []struct{ projection, last string }{{ProjectionAudit, "10"}, {ProjectionLifecycle, "00112233-4455-6677-8899-aabbccddeeff"}} {
 		t.Run(tc.projection, func(t *testing.T) {
+			base := s.CursorProcessingCounts()
 			token, err := s.nextCursor(oldCtx, tc.projection, tc.last, oldBinding)
 			if err != nil {
 				t.Fatal(err)
@@ -56,6 +61,11 @@ func TestStructuralCursorControls(t *testing.T) {
 			if got != want {
 				t.Fatalf("got %q", got)
 			}
+			stages := s.CursorProcessingCounts()
+			if stages.Seals != base.Seals+1 || stages.Opens != base.Opens+1 || stages.DecoderEntries != base.DecoderEntries+1 || stages.StructuralRefusals != base.StructuralRefusals || stages.ReadEntries != base.ReadEntries {
+				t.Fatalf("stage deltas after mint/use (seal, then decode+open): %+v base=%+v", stages, base)
+			}
+			var stage CursorProcessingCounts
 			before, _ := s.CursorOperationCounts()
 			if _, err := s.readCursor(currentCtx, tc.projection, token, currentBinding); err == nil {
 				t.Fatal("old head accepted")
@@ -64,6 +74,10 @@ func TestStructuralCursorControls(t *testing.T) {
 			if after != before {
 				t.Fatal("old head consulted AEAD")
 			}
+			if stage = s.CursorProcessingCounts(); stage.DecoderEntries != stages.DecoderEntries+1 || stage.StructuralRefusals != stages.StructuralRefusals+1 || stage.Opens != stages.Opens {
+				t.Fatalf("old head was not a counted structural refusal: %+v", stage)
+			}
+			stages = stage
 			raw, err := base64.RawURLEncoding.DecodeString(token)
 			if err != nil {
 				t.Fatal(err)
@@ -78,6 +92,10 @@ func TestStructuralCursorControls(t *testing.T) {
 			if after != before+1 {
 				t.Fatal("same-head ciphertext did not reach AEAD")
 			}
+			if stage = s.CursorProcessingCounts(); stage.DecoderEntries != stages.DecoderEntries+1 || stage.StructuralRefusals != stages.StructuralRefusals || stage.Opens != stages.Opens+1 {
+				t.Fatalf("same-head tamper must pass structure and consult the key: %+v", stage)
+			}
+			stages = stage
 			if _, err := s.readCursor(oldCtx, tc.projection, token, []byte("wrong binding")); err == nil {
 				t.Fatal("wrong authenticated scope accepted")
 			}
@@ -102,6 +120,13 @@ func TestStructuralCursorControls(t *testing.T) {
 			after, _ = s.CursorOperationCounts()
 			if after != before {
 				t.Fatal("malformed or cross-mode token consulted AEAD")
+			}
+			// Decoded since `stages`: the wrong-binding read (key consulted,
+			// refused), the successful ungated read, then the four malformed or
+			// cross-mode inputs — each a counted decoder entry refused before
+			// the key.
+			if stage = s.CursorProcessingCounts(); stage.DecoderEntries != stages.DecoderEntries+6 || stage.StructuralRefusals != stages.StructuralRefusals+4 || stage.Opens != stages.Opens+2 || stage.Seals != stages.Seals+1 {
+				t.Fatalf("stage counters after wrong-binding, ungated and malformed inputs: %+v", stage)
 			}
 		})
 	}

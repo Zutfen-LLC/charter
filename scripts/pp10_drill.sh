@@ -304,27 +304,33 @@ handle() {
       chmod 600 "$W/public/genesis.json"
       log "charter-ac host provisioned with verified mTLS; only public genesis shared"
       ;;
-    q07-snapshot|q08-snapshot)
+    q07-snapshot|q08-snapshot|q07r-snapshot)
+      # q07r-* targets the restored-copy instance (pgB) for the accepted
+      # Q-07 row; every other snapshot/rollback marker targets pgA.
       SNAP=${name%%-*}
-      docker stop "$PGA" >/dev/null
+      PG=$PGA
+      if [[ $name == q07r-* ]]; then PG=$PGB; fi
+      docker stop "$PG" >/dev/null
       rm -rf "$W/snaps/$SNAP"
-      docker cp "$PGA:/var/lib/postgresql/data" "$W/snaps/$SNAP" 2>/dev/null || {
-        docker start "$PGA" >/dev/null; log "snapshot failed"; exit 1; }
-      docker start "$PGA" >/dev/null; wait_pg "$PGA"
-      log "pgA snapshot taken ($SNAP)"
+      docker cp "$PG:/var/lib/postgresql/data" "$W/snaps/$SNAP" 2>/dev/null || {
+        docker start "$PG" >/dev/null; log "snapshot failed"; exit 1; }
+      docker start "$PG" >/dev/null; wait_pg "$PG"
+      log "$PG snapshot taken ($SNAP)"
       ;;
-    q07-rollback|q08-rollback)
+    q07-rollback|q08-rollback|q07r-rollback)
       SNAP=${name%%-*}
-      docker stop "$PGA" >/dev/null
+      PG=$PGA
+      if [[ $name == q07r-* ]]; then PG=$PGB; fi
+      docker stop "$PG" >/dev/null
       # Empty the data directory through a helper container (exec cannot run
       # on a stopped container), then restore the snapshot wholesale so no
       # post-snapshot WAL survives.
-      docker run --rm --network none --volumes-from "$PGA" golang:1.26-bookworm \
+      docker run --rm --network none --volumes-from "$PG" golang:1.26-bookworm \
         sh -ec 'find /var/lib/postgresql/data -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +' >/dev/null
-      docker cp "$W/snaps/$SNAP/." "$PGA:/var/lib/postgresql/data/"
-      docker run --rm --volumes-from "$PGA" -v "$W/snaps/$SNAP":/snap --user 0:0 golang:1.26-bookworm chown -R 999:999 /var/lib/postgresql/data >/dev/null
-      docker start "$PGA" >/dev/null; wait_pg "$PGA"
-      log "pgA rolled back to the pre-revocation data directory ($SNAP)"
+      docker cp "$W/snaps/$SNAP/." "$PG:/var/lib/postgresql/data/"
+      docker run --rm --volumes-from "$PG" -v "$W/snaps/$SNAP":/snap --user 0:0 golang:1.26-bookworm chown -R 999:999 /var/lib/postgresql/data >/dev/null
+      docker start "$PG" >/dev/null; wait_pg "$PG"
+      log "$PG rolled back to the pre-revocation data directory ($SNAP)"
       ;;
     dump)
       python3 - "$W/markers/dump.payload" "$W/snaps/dump.custom" "$PGA" "$PGB" "$RUN_ID" <<'PY'

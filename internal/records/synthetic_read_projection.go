@@ -26,16 +26,46 @@ import (
 const MaxSyntheticReadPage = 50
 
 type SyntheticProtectedReads struct {
-	fixture     *SyntheticMembership
-	cursor      cipher.AEAD
-	cursorOpens atomic.Uint64
-	cursorSeals atomic.Uint64
+	fixture          *SyntheticMembership
+	cursor           cipher.AEAD
+	cursorOpens      atomic.Uint64
+	cursorSeals      atomic.Uint64
+	readEntries      atomic.Uint64
+	cursorEntries    atomic.Uint64
+	cursorStructural atomic.Uint64
 }
 
 // CursorOperationCounts reports actual AEAD calls on this store instance.
 // It neither exposes the cursor key nor changes cursor acceptance.
 func (s *SyntheticProtectedReads) CursorOperationCounts() (opens, seals uint64) {
 	return s.cursorOpens.Load(), s.cursorSeals.Load()
+}
+
+// CursorProcessingCounts reports how far a protected read reached on this
+// exact store instance, in the order the read path executes. ReadEntries
+// counts entries into Read: request-shape validation and HTTP parameter
+// acceptance happen there, before the tenant-fenced transaction and the
+// continuity gate, so a gate-closed request still counts one. DecoderEntries
+// counts entries into the cursor decoder with a token; the decoder runs only
+// inside the release operation after the gate has passed, so it is the
+// cursor-processing stage the gate ordering is stated against.
+// StructuralRefusals counts tokens the decoder rejected before any key use
+// (encoding, head commitment, length); Opens and Seals are the actual AEAD
+// calls. Like CursorOperationCounts it only reads monotonic counters: it
+// neither exposes the cursor key nor changes cursor acceptance.
+type CursorProcessingCounts struct {
+	ReadEntries, DecoderEntries, StructuralRefusals, Opens, Seals uint64
+}
+
+// CursorProcessingCounts returns the per-instance cursor-processing stages.
+func (s *SyntheticProtectedReads) CursorProcessingCounts() CursorProcessingCounts {
+	return CursorProcessingCounts{
+		ReadEntries:        s.readEntries.Load(),
+		DecoderEntries:     s.cursorEntries.Load(),
+		StructuralRefusals: s.cursorStructural.Load(),
+		Opens:              s.cursorOpens.Load(),
+		Seals:              s.cursorSeals.Load(),
+	}
 }
 
 // NewSyntheticProtectedReadStore requires explicit isolated fixture credentials.
@@ -112,20 +142,25 @@ func (s *SyntheticProtectedReads) readCursor(ctx context.Context, projection, to
 	if token == "" {
 		return "", nil
 	}
+	s.cursorEntries.Add(1)
+	structural := func() (string, error) {
+		s.cursorStructural.Add(1)
+		return "", ErrNotFound
+	}
 	sealed, err := base64.RawURLEncoding.Strict().DecodeString(token)
 	if err != nil || base64.RawURLEncoding.EncodeToString(sealed) != token {
-		return "", ErrNotFound
+		return structural()
 	}
 	prefix, err := cursorHeadCommitment(ctx)
 	if err != nil {
-		return "", ErrNotFound
+		return structural()
 	}
 	keyLen := 16
 	if projection == ProjectionAudit {
 		keyLen = 8
 	}
 	if len(sealed) != len(prefix)+keyLen+s.cursor.Overhead() || !bytes.Equal(sealed[:len(prefix)], prefix) {
-		return "", ErrNotFound
+		return structural()
 	}
 	sealed = sealed[len(prefix):]
 	s.cursorOpens.Add(1)
@@ -177,6 +212,7 @@ func readReleaseLive(ctx context.Context, tx pgx.Tx, expiry time.Time) error {
 }
 
 func (s *SyntheticProtectedReads) Read(ctx context.Context, p store.Principal, q SyntheticReadQuery) (SyntheticReadPage, error) {
+	s.readEntries.Add(1)
 	if !membershipIDs(&q.Grant, &q.Project, &q.Matter) || !q.valid() {
 		return SyntheticReadPage{}, ErrNotFound
 	}
