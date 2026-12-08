@@ -111,26 +111,20 @@ docker() { printf '%s\n' "$*" >> "$W/calls"; }
                         self.assertNotIn(other, call)
                 self.assertTrue((root / f'markers/{marker}.done').is_file())
 
-    def test_q07l_dump_dumps_restored_copy_image_into_fresh_logical_database(self):
-        # The Q-07 supported logical-restore arm dumps the restored-copy image
-        # itself (pgB:charter_copy) at the checkpoint and restores into a
-        # fresh charter_q07l database on that same pgB image; the legacy dump
-        # arm must remain pinned to pgA:charter -> pgB:charter_copy.
+    def test_dump_restores_source_archive_into_copy_database(self):
+        # The legacy dump arm stays pinned to pgA:charter -> pgB:charter_copy
+        # (the Q-06 restore into a separate database, never overwriting the
+        # source image).
         source = SCRIPT.read_text()
         function = source[source.index('handle() {'):source.index('\n# Build the AC binary first')]
-        expectations = {
-            'dump': ('fixture-pg-a', 'fixture-pg-b', 'charter ', 'charter_copy', 'snaps/dump.custom', 'out/restore.log'),
-            'q07l-dump': ('fixture-pg-b', 'fixture-pg-a', 'charter_copy', 'charter_q07l', 'snaps/q07l.custom', 'out/q07l-restore.log'),
-        }
-        for marker, (dump_host, other_host, dump_db, target_db, archive, restore_log) in expectations.items():
-            with self.subTest(marker=marker), tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as temporary:
-                root = Path(temporary)
-                for name in ('markers', 'snaps', 'out'):
-                    (root / name).mkdir()
-                (root / f'markers/{marker}.request').touch()
-                (root / f'markers/{marker}.payload').write_text('{"schema":"fixture","roles":[]}')
-                fake = root / 'docker'
-                fake.write_text('''#!/usr/bin/env python3
+        with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as temporary:
+            root = Path(temporary)
+            for name in ('markers', 'snaps', 'out'):
+                (root / name).mkdir()
+            (root / 'markers/dump.request').touch()
+            (root / 'markers/dump.payload').write_text('{"schema":"fixture","roles":[]}')
+            fake = root / 'docker'
+            fake.write_text('''#!/usr/bin/env python3
 import os, pathlib, sys
 root = pathlib.Path(os.environ['W'])
 args = sys.argv[1:]
@@ -139,26 +133,117 @@ if '-Atq' in args:
     sys.stdin.read()
     print('owned')
 ''')
-                fake.chmod(0o700)
-                env = dict(os.environ, W=str(root), PGA='fixture-pg-a', PGB='fixture-pg-b', RUN_ID='fixture',
-                           PATH=f"{root}:{os.environ['PATH']}")
-                subprocess.run(['bash', '-c', 'set -euo pipefail\nlog() { :; }\n' + function + '\nhandle "$1"\n', 'marker-test', marker],
-                               env=env, capture_output=True, text=True, check=True)
-                calls = (root / 'calls').read_text().splitlines()
-                dump = [call for call in calls if 'pg_dump' in call]
-                restored = [call for call in calls if 'pg_restore' in call]
-                self.assertEqual(len(dump), 1, calls)
-                self.assertEqual(len(restored), 1, calls)
-                self.assertIn(dump_host, dump[0])
-                self.assertNotIn(other_host, dump[0])
-                self.assertIn(dump_db, dump[0])
-                self.assertTrue(any(f'CREATE DATABASE {target_db} OWNER charter' in call for call in calls), calls)
-                self.assertTrue(any(f'DROP DATABASE IF EXISTS {target_db}' in call for call in calls), calls)
-                self.assertIn(f'-d {target_db}', restored[0])
-                self.assertTrue((root / archive).is_file(), marker)
-                self.assertTrue((root / restore_log).is_file(), marker)
-                self.assertTrue((root / f'markers/{marker}.done').is_file(), marker)
-                self.assertFalse((root / f'markers/{marker}.request').exists(), marker)
+            fake.chmod(0o700)
+            env = dict(os.environ, W=str(root), PGA='fixture-pg-a', PGB='fixture-pg-b', RUN_ID='fixture',
+                       PATH=f"{root}:{os.environ['PATH']}")
+            subprocess.run(['bash', '-c', 'set -euo pipefail\nlog() { :; }\n' + function + '\nhandle "$1"\n', 'marker-test', 'dump'],
+                           env=env, capture_output=True, text=True, check=True)
+            calls = (root / 'calls').read_text().splitlines()
+            dump = [call for call in calls if 'pg_dump' in call]
+            restored = [call for call in calls if 'pg_restore' in call]
+            self.assertEqual(len(dump), 1, calls)
+            self.assertEqual(len(restored), 1, calls)
+            self.assertIn('fixture-pg-a', dump[0])
+            self.assertNotIn('fixture-pg-b', dump[0])
+            self.assertIn('charter ', dump[0])
+            self.assertTrue(any('CREATE DATABASE charter_copy OWNER charter' in call for call in calls), calls)
+            self.assertTrue(any('DROP DATABASE IF EXISTS charter_copy' in call for call in calls), calls)
+            self.assertIn('-d charter_copy', restored[0])
+            self.assertTrue((root / 'snaps/dump.custom').is_file())
+            self.assertTrue((root / 'out/restore.log').is_file())
+            self.assertTrue((root / 'markers/dump.done').is_file())
+            self.assertFalse((root / 'markers/dump.request').exists())
+
+    def test_q07l_dump_captures_restored_copy_archive_without_restoring(self):
+        # The Q-07 supported logical-restore capture arm dumps the
+        # restored-copy image itself (pgB:charter_copy) at the checkpoint
+        # and restores nothing: no second tenant database is ever created
+        # on the pgB image, so the granted lineage stays bound to exactly
+        # one database. The replacement of that same bound database is the
+        # separate q07l-replace arm.
+        source = SCRIPT.read_text()
+        function = source[source.index('handle() {'):source.index('\n# Build the AC binary first')]
+        with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as temporary:
+            root = Path(temporary)
+            for name in ('markers', 'snaps', 'out'):
+                (root / name).mkdir()
+            (root / 'markers/q07l-dump.request').touch()
+            (root / 'markers/q07l-dump.payload').write_text('{"schema":"fixture","roles":[]}')
+            fake = root / 'docker'
+            fake.write_text('''#!/usr/bin/env python3
+import os, pathlib, sys
+root = pathlib.Path(os.environ['W'])
+args = sys.argv[1:]
+with (root / 'calls').open('a') as out: out.write(' '.join(args) + '\\n')
+if '-Atq' in args:
+    sys.stdin.read()
+    print('owned')
+''')
+            fake.chmod(0o700)
+            env = dict(os.environ, W=str(root), PGA='fixture-pg-a', PGB='fixture-pg-b', RUN_ID='fixture',
+                       PATH=f"{root}:{os.environ['PATH']}")
+            subprocess.run(['bash', '-c', 'set -euo pipefail\nlog() { :; }\n' + function + '\nhandle "$1"\n', 'marker-test', 'q07l-dump'],
+                           env=env, capture_output=True, text=True, check=True)
+            calls = (root / 'calls').read_text().splitlines()
+            dump = [call for call in calls if 'pg_dump' in call]
+            self.assertEqual(len(dump), 1, calls)
+            self.assertIn('fixture-pg-b', dump[0])
+            self.assertNotIn('fixture-pg-a', dump[0])
+            self.assertIn('charter_copy', dump[0])
+            self.assertEqual([call for call in calls if 'pg_restore' in call], [], calls)
+            self.assertFalse(any('DROP DATABASE' in call or 'CREATE DATABASE' in call for call in calls), calls)
+            self.assertFalse(any('charter_q07l' in call for call in calls), calls)
+            self.assertTrue((root / 'snaps/q07l.custom').is_file())
+            self.assertFalse((root / 'out/q07l-restore.log').exists())
+            self.assertTrue((root / 'markers/q07l-dump.done').is_file())
+            self.assertFalse((root / 'markers/q07l-dump.request').exists())
+
+    def test_q07l_replace_replaces_the_bound_copy_database_in_place(self):
+        # The Q-07 supported logical-replacement arm replaces the already
+        # bound serving database (pgB:charter_copy) from its own captured
+        # checkpoint archive: a plain drop (no force option, so it fails
+        # closed on any residual session or prepared transaction), a
+        # recreate with the same name and owner on the same pgB image, and
+        # a pg_restore with errors fatal. It never touches pgA and never
+        # creates a second tenant database.
+        source = SCRIPT.read_text()
+        function = source[source.index('handle() {'):source.index('\n# Build the AC binary first')]
+        with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as temporary:
+            root = Path(temporary)
+            for name in ('markers', 'snaps', 'out'):
+                (root / name).mkdir()
+            (root / 'markers/q07l-replace.request').touch()
+            (root / 'snaps/q07l.custom').write_bytes(b'fixture-archive')
+            fake = root / 'docker'
+            fake.write_text('''#!/usr/bin/env python3
+import os, pathlib, sys
+root = pathlib.Path(os.environ['W'])
+args = sys.argv[1:]
+with (root / 'calls').open('a') as out: out.write(' '.join(args) + '\\n')
+''')
+            fake.chmod(0o700)
+            env = dict(os.environ, W=str(root), PGA='fixture-pg-a', PGB='fixture-pg-b', RUN_ID='fixture',
+                       PATH=f"{root}:{os.environ['PATH']}")
+            subprocess.run(['bash', '-c', 'set -euo pipefail\nlog() { :; }\n' + function + '\nhandle "$1"\n', 'marker-test', 'q07l-replace'],
+                           env=env, capture_output=True, text=True, check=True)
+            calls = (root / 'calls').read_text().splitlines()
+            drops = [call for call in calls if 'DROP DATABASE' in call]
+            creates = [call for call in calls if 'CREATE DATABASE' in call]
+            restores = [call for call in calls if 'pg_restore' in call]
+            self.assertEqual(len(drops), 1, calls)
+            self.assertEqual(len(creates), 1, calls)
+            self.assertEqual(len(restores), 1, calls)
+            self.assertIn('DROP DATABASE charter_copy', drops[0])
+            self.assertNotIn('IF EXISTS', drops[0])
+            self.assertNotIn('FORCE', drops[0])
+            self.assertIn('CREATE DATABASE charter_copy OWNER charter', creates[0])
+            self.assertIn('-d charter_copy', restores[0])
+            for call in calls:
+                self.assertNotIn('fixture-pg-a', call)
+                self.assertNotIn('charter_q07l', call)
+            self.assertTrue((root / 'out/q07l-restore.log').is_file())
+            self.assertTrue((root / 'markers/q07l-replace.done').is_file())
+            self.assertFalse((root / 'markers/q07l-replace.request').exists())
 
     def test_failed_archive_restore_does_not_acknowledge(self):
         source = SCRIPT.read_text()
@@ -190,6 +275,38 @@ exit 0
             self.assertEqual(result.returncode, 42, result.stderr)
             self.assertTrue((root / 'markers/dump.request').exists())
             self.assertFalse((root / 'markers/dump.done').exists())
+
+    def test_failed_q07l_replacement_does_not_acknowledge(self):
+        # A failed logical replacement (here: pg_restore refusing) must never
+        # write the marker's done acknowledgement, exactly like the legacy
+        # restore arm: the fixture's drillWait would fail loudly.
+        source = SCRIPT.read_text()
+        function = source[source.index('handle() {'):source.index('\n# Build the AC binary first')]
+        with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as temporary:
+            root = Path(temporary)
+            for name in ('markers', 'snaps', 'out'):
+                (root / name).mkdir()
+            (root / 'markers/q07l-replace.request').touch()
+            (root / 'snaps/q07l.custom').write_bytes(b'not-an-archive')
+            fake = root / 'docker'
+            fake.write_text('''#!/bin/sh
+printf '%s\\n' "$*" >> "$W/actions"
+case "$*" in
+    *pg_restore*) exit 42 ;;
+esac
+exit 0
+''')
+            fake.chmod(0o700)
+            env = dict(os.environ, W=str(root), PGA='fixture-pg-a', PGB='fixture-pg-b', RUN_ID='fixture')
+            env['PATH'] = f"{root}:{env['PATH']}"
+            result = subprocess.run(['bash', '-c', 'set -euo pipefail\nlog() { :; }\n' + function + '\nhandle q07l-replace\n'],
+                                    env=env, capture_output=True, text=True)
+            actions = (root / 'actions').read_text()
+            self.assertIn('pg_restore', actions)
+            self.assertIn('DROP DATABASE charter_copy', actions)
+            self.assertEqual(result.returncode, 42, result.stderr)
+            self.assertTrue((root / 'markers/q07l-replace.request').exists())
+            self.assertFalse((root / 'markers/q07l-replace.done').exists())
 
     def test_archive_refuses_simulated_group_parent_before_copy(self):
         # Offline actual-handler control: the fake catalog models a benign

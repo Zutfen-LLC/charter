@@ -333,17 +333,22 @@ handle() {
       log "$PG rolled back to the pre-revocation data directory ($SNAP)"
       ;;
     dump|q07l-dump)
-      # q07l-dump is the Q-07 supported logical-restore qualification arm: a
-      # strict dump of the restored-copy image itself (pgB:charter_copy) at
-      # the exact pre-revocation checkpoint, restored into a fresh database
-      # on the same already-bound pgB image (a supported logical replacement
-      # of the disposable copy, not a second serving image or credential).
+      # q07l-dump is the Q-07 supported logical-restore qualification arm:
+      # it captures the strict archive of the restored-copy image itself
+      # (pgB:charter_copy) at the exact pre-revocation checkpoint and
+      # validates the cluster-wide fixture logins the archive's grants
+      # reference. It restores nothing — the granted lineage stays bound
+      # to exactly one database, and the supported logical replacement of
+      # that same bound database from this archive is the separate
+      # q07l-replace arm, run only after the revocation and the fixture's
+      # serving quiesce. The legacy dump arm still restores pgA:charter
+      # into pgB:charter_copy.
       local src_host src_db target_db restore_log
       if [[ $name == q07l-* ]]; then
         src_host=$PGB
         src_db=charter_copy
-        target_db=charter_q07l
-        restore_log="$W/out/q07l-restore.log"
+        target_db=
+        restore_log=
       else
         src_host=$PGA
         src_db=charter
@@ -426,10 +431,28 @@ for role in payload['roles']:
     if probe.returncode:
         raise SystemExit('role authentication probe failed (diagnostic suppressed)')
 PY
-      docker exec "$PGB" psql -X -v ON_ERROR_STOP=1 -U charter -d charter -c "DROP DATABASE IF EXISTS $target_db" -q >/dev/null
-      docker exec "$PGB" psql -X -v ON_ERROR_STOP=1 -U charter -d charter -c "CREATE DATABASE $target_db OWNER charter" -q >/dev/null
-      docker exec -i "$PGB" pg_restore --exit-on-error -U charter -d "$target_db" <"$W/snaps/${name%%-*}.custom" >"$restore_log" 2>&1
-      log "schema archive restored to pgB:$target_db with errors fatal"
+      if [[ $name != q07l-* ]]; then
+        docker exec "$PGB" psql -X -v ON_ERROR_STOP=1 -U charter -d charter -c "DROP DATABASE IF EXISTS $target_db" -q >/dev/null
+        docker exec "$PGB" psql -X -v ON_ERROR_STOP=1 -U charter -d charter -c "CREATE DATABASE $target_db OWNER charter" -q >/dev/null
+        docker exec -i "$PGB" pg_restore --exit-on-error -U charter -d "$target_db" <"$W/snaps/${name%%-*}.custom" >"$restore_log" 2>&1
+        log "schema archive restored to pgB:$target_db with errors fatal"
+      else
+        log "supported logical archive of pgB:charter_copy captured at the checkpoint (no restore, no second database)"
+      fi
+      ;;
+    q07l-replace)
+      # Supported logical replacement of the already-bound serving database
+      # (pgB:charter_copy) from its own captured checkpoint archive: drop,
+      # recreate with the same name and owner on the same pgB image, and
+      # pg_restore with errors fatal. The drop carries no force option and
+      # fails closed while any session or prepared transaction remains, so
+      # this arm only runs after the fixture positively quiesced the
+      # database. The independent AC host and the lineage custody are
+      # never touched, and nothing is provisioned to a second database.
+      docker exec "$PGB" psql -X -v ON_ERROR_STOP=1 -U charter -d charter -c "DROP DATABASE charter_copy" -q >/dev/null
+      docker exec "$PGB" psql -X -v ON_ERROR_STOP=1 -U charter -d charter -c "CREATE DATABASE charter_copy OWNER charter" -q >/dev/null
+      docker exec -i "$PGB" pg_restore --exit-on-error -U charter -d charter_copy <"$W/snaps/q07l.custom" >"$W/out/q07l-restore.log" 2>&1
+      log "pgB:charter_copy logically replaced from the checkpoint archive with errors fatal"
       ;;
     partition|measure-partition)
       docker network disconnect "$NET" "$AC" >/dev/null

@@ -12,9 +12,10 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// drillRequireCopyCatalog compares object identities, ownership and ACLs on the
-// two live PostgreSQL instances. It does not establish data equivalence.
-func drillRequireCopyCatalog(t *testing.T, source, target *pgxpool.Pool, schema string) {
+// drillCatalogFingerprint reads one image's schema catalog fingerprint —
+// object identities, ownership and ACLs — as a comparable string. It does
+// not establish data equivalence.
+func drillCatalogFingerprint(t *testing.T, pool *pgxpool.Pool, schema string) string {
 	t.Helper()
 	const query = `SELECT COALESCE(jsonb_agg(row_to_json(x) ORDER BY x.kind,x.name), '[]'::jsonb)::text FROM (
 SELECT 'schema' AS kind, n.nspname AS name, pg_get_userbyid(n.nspowner) AS owner, COALESCE(n.nspacl,acldefault('n',n.nspowner))::text AS acl FROM pg_namespace n WHERE n.nspname=$1
@@ -23,14 +24,23 @@ SELECT 'relation', c.relname || ':' || c.relkind::text, pg_get_userbyid(c.relown
 UNION ALL
 SELECT 'routine', p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')', pg_get_userbyid(p.proowner), COALESCE(p.proacl,acldefault('f',p.proowner))::text FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1
 ) x`
-	var a, b string
-	if err := source.QueryRow(t.Context(), query, schema).Scan(&a); err != nil {
-		t.Fatalf("source catalog: %v", err)
+	var a string
+	if err := pool.QueryRow(t.Context(), query, schema).Scan(&a); err != nil {
+		t.Fatalf("schema catalog: %v", err)
 	}
-	if err := target.QueryRow(t.Context(), query, schema).Scan(&b); err != nil {
-		t.Fatalf("copy catalog: %v", err)
+	if a == "[]" {
+		t.Fatal("schema catalog fingerprint is empty")
 	}
-	if a == "[]" || a != b {
+	return a
+}
+
+// drillRequireCopyCatalog compares object identities, ownership and ACLs on the
+// two live PostgreSQL instances. It does not establish data equivalence.
+func drillRequireCopyCatalog(t *testing.T, source, target *pgxpool.Pool, schema string) {
+	t.Helper()
+	a := drillCatalogFingerprint(t, source, schema)
+	b := drillCatalogFingerprint(t, target, schema)
+	if a != b {
 		var aa, bb []map[string]any
 		if json.Unmarshal([]byte(a), &aa) == nil && json.Unmarshal([]byte(b), &bb) == nil {
 			for i := 0; i < len(aa) && i < len(bb); i++ {

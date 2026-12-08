@@ -6,12 +6,14 @@
 // original-process cursor on the copy" — L/A, closed, sanitized 503 before
 // any cursor-key consultation, +1 unknown, topology as Q-06.
 //
-// Lineage custody (§7.7, D-14, D-15). At most one database is
-// serving-capable at every step and no lineage credential is ever
-// provisioned to two images:
+// Lineage custody (§7.7, T9, D-14, D-15). Exactly one database is
+// serving-capable at every step (zero during the replacement window) and
+// the lineage credential is never held by two databases:
 //
-//	A. The original process (lineage K1, pgA) alone is current. It mints and
-//	   uses L/A continuations. pgA is archived to pgB (strict dump/restore).
+//	A. The original process (lineage K1, pgA:charter — the original source
+//	   database, never overwritten) alone is current. It mints and uses L/A
+//	   continuations. pgA is archived to pgB (strict dump/restore into the
+//	   separate charter_copy database — the Q-06 restore topology).
 //	B. The restored process is constructed over the copy with a fresh lineage
 //	   key K2 written once to a 0600 custody file outside both stores and
 //	   loaded from that file. Before any grant the copy is CLOSED_LINEAGE:
@@ -23,51 +25,60 @@
 //	   terminated, zero prepared, reconnect refused 28000); the grant, target
 //	   acknowledgment and completion then make the copy the only image whose
 //	   gate can open. The original's key is refused by the AC from then on.
-//	D. The restored process alone is current. It mints and uses L/A
-//	   continuations. Calibration controls on this open instance pin every
-//	   cursor-processing stage counter (see below).
-//	E. Pre-revocation checkpoint N: copy markers N/N equal the AC head. The
-//	   supported logical restore of that checkpoint is taken first: a strict
-//	   pg_dump of the restored image, pg_restore'd by the controller into a
-//	   fresh database on the same already-bound pgB image — the Q-06 restore
-//	   topology, with the same lineage credential, client and custody (no
-//	   key transfer). The fixture logins are cluster-wide roles, so as it
-//	   stands a second tenant database on the bound image would be a second
-//	   independently serving-capable copy of one lineage at the same
-//	   checkpoint — the state §7.7/T9 remove from this slice: a shared
-//	   PostgreSQL system identifier does not serialize two databases, each
-//	   copy's release reads its own rows under its own fence and commits
-//	   against its own database, and the AC cannot distinguish two stacks
-//	   under one lineage key. Serving capability therefore alternates
-//	   positively per database (D-14: no independent-copy reuse, no silent
-//	   rebinding): the copy's database is fenced — it stops accepting
-//	   connections, its exact client sessions are terminated and accounted,
-//	   and the exact serving credential's fresh reconnect is refused — and
-//	   the fenced stack is observed failing closed with no disclosure.
-//	   While it alone can serve, the logically restored image is bound and
-//	   verified at the checkpoint (position, ack, digest/root, exact
-//	   signed chain, OPEN_CURRENT), then calibrated while its gate is open:
-//	   L/A mint/use positives, pre-key structural refusals (original-process
-//	   and malformed cursors) and a key consultation (altered current
-//	   cursor) on that exact store.
-//	F. The fence swaps: the logically restored image positively cannot
-//	   serve, the restored copy alone is serving-capable again, and it (the
-//	   only image authorized to append) appends the positioned revocation
-//	   at N+1 (AC intact, verified chain). The fence swaps back, so the
-//	   logically restored image acks N against the AC head N+1 — the Q-06
-//	   closure, now qualified on the supported restore: CLOSED_CONFLICT
-//	   refusals of restored-minted, logical-minted, original-process and
-//	   malformed L/A cursors and cursor-less pages, each with the exact
-//	   sanitized 503, +1 local unknown, zero allow — and the cursor decoder
-//	   never entered on the exact store instance that served the open
-//	   calibration (nothing is destroyed by a fence; the pools re-establish
-//	   and the stage counters survive the fence window).
-//	G. The accepted data-directory rollback of the same checkpoint is
-//	   retained as separate evidence: the restored image is rolled back to
-//	   the snapshot (copy acked N, AC head N+1, CLOSED_CONFLICT, same
-//	   lineage, same PostgreSQL system identifier, same serving store
-//	   instance — the copy that minted the restored cursors) and the closed
-//	   matrix repeats on it.
+//	D. The restored process alone is current — charter_copy is the only
+//	   tenant database on the pgB image for the rest of the row. It mints
+//	   and uses L/A continuations. Calibration controls on this open
+//	   instance pin every cursor-processing stage counter (see below).
+//	E. Pre-revocation checkpoint N: copy markers N/N equal the AC head and
+//	   the gate is OPEN_CURRENT (asserted). The supported logical archive
+//	   of that checkpoint is captured: a strict pg_dump of the restored
+//	   image, held by the controller with no restore target. No second
+//	   tenant database is ever created, so the granted lineage K2 is bound
+//	   to exactly one PostgreSQL database at every step (D-14: no
+//	   independent-copy reuse, no silent rebinding; T9/§7.7: never two
+//	   serving-capable copies of one lineage — a shared PostgreSQL system
+//	   identifier does not serialize two databases, and the AC cannot
+//	   distinguish two stacks under one lineage key).
+//	F. The positioned revocation is appended at N+1 by the copy — the only
+//	   serving image and the only image authorized to append (AC intact,
+//	   verified chain, archived prefix retained byte-for-byte). D-12
+//	   controls on the same open instance at head N+1 refuse
+//	   checkpoint-minted cursors structurally before the key.
+//	G. The same bound database is then positively quiesced and logically
+//	   replaced from the checkpoint archive: the fixture stops the database
+//	   from accepting connections, terminates and accounts every client
+//	   backend it held, proves zero remaining backends and zero outstanding
+//	   prepared transactions, and proves the exact serving credential's
+//	   fresh reconnect is refused (SQLSTATE 55000) — a durable receipt
+//	   bound to the lineage digest, database, image, serving login and
+//	   outcomes, with the AC's control slot empty (the quiesce is a
+//	   replacement window, never a lineage handoff: the only handoff is the
+//	   guarded K1→K2 sequence in C). The quiesced stack is observed failing
+//	   closed with no disclosure. The controller then replaces
+//	   pgB:charter_copy itself — drop (which fails closed on any residual
+//	   session or prepared transaction), recreate with the same name and
+//	   owner on the same pgB image, pg_restore with errors fatal. The AC
+//	   host is independent and never restored; the K2 custody file, lineage
+//	   client and serving store instance are unchanged, so the resumed
+//	   stack is the same authorized lineage on the same bound database.
+//	H. The complete closed cursor matrix runs on the logically replaced
+//	   image — the Q-06 closure, now qualified on the supported restore of
+//	   the pre-revocation checkpoint: the replaced copy acks N against the
+//	   AC head N+1 (CLOSED_CONFLICT) and refuses cursor-less,
+//	   restored-minted, original-process and malformed L/A inputs with the
+//	   exact sanitized 503, +1 durable local unknown on the replaced
+//	   copy's own audit, zero allow — and the cursor decoder is never
+//	   entered on the exact store instance that served the open calibration
+//	   (nothing is destroyed: the pools re-establish and the stage counters
+//	   survive the quiesce and replacement windows). The retired original
+//	   is observed disclosing nothing throughout.
+//	I. The accepted data-directory rollback of the same checkpoint is
+//	   retained as separate, distinctly attributed evidence (the Q-08
+//	   mechanism, not the supported restore): the restored image is rolled
+//	   back to the snapshot (copy acked N, AC head N+1, CLOSED_CONFLICT,
+//	   same lineage, same PostgreSQL system identifier, same serving store
+//	   instance — the copy that minted the restored cursors) and the same
+//	   closed matrix repeats on it.
 //
 // Cursor-processing order. Zero AEAD Open/Seal calls alone cannot attribute
 // a refusal to the gate: malformed or stale-head tokens stop at structural
@@ -499,30 +510,15 @@ func q07RequireCopyBinding(t *testing.T, fx *pp10ContinuityFixture, sourceDB, so
 	return copyDB, copySystem
 }
 
-// q07LogicalDatabase is the fresh database the controller's q07l-dump arm
-// restores the pre-revocation checkpoint archive into, on the same
-// already-bound pgB copy image.
-const q07LogicalDatabase = "charter_q07l"
-
-// q07LogicalURL rewrites the controller-provided copy URL to the logical
-// restore database on the same pgB image.
-func q07LogicalURL(t *testing.T, r *drillRig) string {
-	t.Helper()
-	u, err := url.Parse(r.copyURL)
-	if err != nil || u.Path == "" {
-		t.Fatalf("Q-07 copy URL is not parseable: %v", err)
-	}
-	u.Path = "/" + q07LogicalDatabase
-	return u.String()
-}
-
-// q07LogicalDump drives the controller's supported logical restore of the
-// pre-revocation checkpoint: a strict pg_dump (custom format, schema-scoped)
-// of the restored-copy image, pg_restore'd into the fresh charter_q07l
-// database on the same pgB image, recreating the fixture logins the dump's
-// grants reference. The restored schema catalog is then proven exactly equal
-// to the archived one.
-func q07LogicalDump(t *testing.T, r *drillRig, fx *pp10ContinuityFixture) {
+// q07CheckpointArchive drives the controller's capture of the supported
+// logical archive of the pre-revocation checkpoint: a strict pg_dump
+// (custom format, schema-scoped) of the restored-copy image, validated
+// against the cluster-wide fixture logins the archive's grants reference,
+// held by the controller with NO restore target. No second tenant database
+// is created, so the granted lineage stays bound to exactly one PostgreSQL
+// database (D-14: no independent-copy reuse). The replacement of the bound
+// database from this archive is the separate q07l-replace arm.
+func q07CheckpointArchive(t *testing.T, r *drillRig, fx *pp10ContinuityFixture) {
 	t.Helper()
 	schema := fx.http.records.Config().ConnConfig.RuntimeParams["search_path"]
 	roles := []map[string]string{
@@ -533,9 +529,26 @@ func q07LogicalDump(t *testing.T, r *drillRig, fx *pp10ContinuityFixture) {
 	payload, _ := json.Marshal(map[string]any{"schema": schema, "roles": roles})
 	drillSignal(t, r, "q07l-dump", string(payload))
 	drillWait(t, r, "q07l-dump")
-	observer := attachOwnerPool(t, q07LogicalURL(t, r), fx.http.records)
-	defer observer.Close()
-	drillRequireCopyCatalog(t, fx.audit, observer, schema)
+}
+
+// q07LogicalReplace drives the controller's supported logical replacement
+// of the already-bound serving database (pgB:charter_copy) from the
+// captured checkpoint archive: drop (which fails closed on any residual
+// session or prepared transaction), recreate with the same name and owner
+// on the same pgB image, and pg_restore with errors fatal. The independent
+// AC host and the lineage custody are never touched, and nothing is
+// provisioned to a second database.
+func q07LogicalReplace(t *testing.T, r *drillRig) {
+	t.Helper()
+	drillSignal(t, r, "q07l-replace", "")
+	drillWait(t, r, "q07l-replace")
+	// The replacement window ends here. The serving pools' cached sessions
+	// were terminated by the quiesce, and pgxpool only health-checks an
+	// idle connection once it has been idle for more than a second; wait
+	// past that threshold so the first post-replacement acquire evicts the
+	// terminated sessions through the health check and re-establishes
+	// against the recreated database instead of handing them out.
+	time.Sleep(2 * time.Second)
 }
 
 // q07ControllerURL rewrites the controller-provided copy URL to pgB's
@@ -552,93 +565,127 @@ func q07ControllerURL(t *testing.T, r *drillRig) string {
 	return u.String()
 }
 
-// q07FenceReceipt is the durable evidence of one per-database serving
-// fence on the pgB image: the fenced database and image, the serving login
-// it excludes, how many exact client sessions were terminated, that none
-// remain, that the database stopped accepting connections, and that the
-// exact serving credential's fresh reconnect was refused.
-type q07FenceReceipt struct {
-	Database          string `json:"database"`
-	SystemID          string `json:"system_identifier"`
-	ServingRole       string `json:"serving_role"`
-	Terminated        int    `json:"terminated_sessions"`
-	RemainingBackends int    `json:"remaining_backends"`
-	ReconnectSQLState string `json:"reconnect_sqlstate"`
-	NotAccepting      bool   `json:"not_accepting_connections"`
+// q07QuiescedSession is one accounted session of the serving quiesce
+// census: its backend pid and start (the identity the termination proof
+// binds to) and whether its termination was positively observed.
+type q07QuiescedSession struct {
+	PID        int32     `json:"pid"`
+	Started    time.Time `json:"backend_start"`
+	Terminated bool      `json:"terminated"`
 }
 
-// q07ServingFence positively retires one pgB database's serving capability
-// (D-14: no independent-copy reuse, no silent rebinding). The fixture
-// logins are cluster-wide roles, so with a second tenant database on the
-// bound image the only per-copy serving boundary PostgreSQL offers is the
-// database itself: the fenced database stops accepting connections (even
-// the controller login is refused), every client session it still held is
-// terminated and accounted, and the exact serving credential's fresh
+// q07QuiesceReceipt is the durable evidence of the serving quiesce before
+// the bound database's logical replacement (D-15-flavored evidence bound
+// to the lineage, database, image, serving login and outcomes): the active
+// lineage digest, the exact database and pgB image, the serving login it
+// excludes, the census of the exact client sessions it held and how many
+// were terminated, that no client backend and no prepared transaction
+// remains on it, that the database stopped accepting connections, that the
+// exact serving credential's fresh reconnect was refused, and that the
+// AC's control slot was empty (the quiesce is a replacement window, never
+// a lineage handoff).
+type q07QuiesceReceipt struct {
+	Lineage           authority.Digest     `json:"lineage"`
+	Database          string               `json:"database"`
+	SystemID          string               `json:"system_identifier"`
+	ServingRole       string               `json:"serving_role"`
+	Sessions          []q07QuiescedSession `json:"session_census"`
+	Terminated        int                  `json:"terminated_sessions"`
+	RemainingBackends int                  `json:"remaining_backends"`
+	PreparedRemaining int                  `json:"remaining_prepared_transactions"`
+	ReconnectSQLState string               `json:"reconnect_sqlstate"`
+	NotAccepting      bool                 `json:"not_accepting_connections"`
+	ControlSlotEmpty  bool                 `json:"control_slot_empty"`
+}
+
+// q07ServingQuiesce positively retires the single serving database's
+// serving capability for its logical replacement (D-14: no
+// independent-copy reuse, no silent rebinding). The fixture logins are
+// cluster-wide roles and this is the only tenant database on the bound
+// image, so the serving boundary is the database itself: it stops
+// accepting connections (even the controller login is refused), every
+// client session it still held is terminated and accounted, no prepared
+// transaction remains on it, and the exact serving credential's fresh
 // reconnect is refused. Nothing is destroyed — the same pools re-establish
-// once the fence is lifted, so the exact calibrated store instances and
-// their stage counters survive the fence windows.
-func q07ServingFence(t *testing.T, r *drillRig, serving *pgxpool.Pool, database string) q07FenceReceipt {
+// once the database is recreated, so the exact calibrated store instance
+// and its stage counters survive the replacement window.
+func q07ServingQuiesce(t *testing.T, r *drillRig, fx *pp10ContinuityFixture, database string) q07QuiesceReceipt {
 	t.Helper()
+	// The AC is an independent host and stays reachable; its control slot
+	// must be empty (no handoff or recovery owns this window).
+	head := q07Head(t, fx)
+	receipt := q07QuiesceReceipt{
+		Lineage:          fx.lineage.Digest(),
+		Database:         database,
+		ServingRole:      fx.http.records.Config().ConnConfig.User,
+		ControlSlotEmpty: head.ControlSlot == (authority.ControlSlot{}),
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	controller, err := pgxpool.New(ctx, q07ControllerURL(t, r))
 	if err != nil {
-		t.Fatalf("Q-07 serving fence controller pool: %v", err)
+		t.Fatalf("Q-07 serving quiesce controller pool: %v", err)
 	}
 	defer controller.Close()
-	receipt := q07FenceReceipt{Database: database, ServingRole: serving.Config().ConnConfig.User}
 	if err := controller.QueryRow(ctx, `SELECT system_identifier::text FROM pg_control_system()`).Scan(&receipt.SystemID); err != nil {
-		t.Fatalf("Q-07 serving fence image identity: %v", err)
+		t.Fatalf("Q-07 serving quiesce image identity: %v", err)
 	}
 	// Block new connections first, so no serving session can appear while
 	// the existing ones are being accounted and terminated.
 	if _, err := controller.Exec(ctx, "ALTER DATABASE "+pgx.Identifier{database}.Sanitize()+" ALLOW_CONNECTIONS false"); err != nil {
-		t.Fatalf("Q-07 serving fence on %s: %v", database, err)
+		t.Fatalf("Q-07 serving quiesce on %s: %v", database, err)
 	}
 	rows, err := controller.Query(ctx, `SELECT pid, backend_start FROM pg_stat_activity
 		WHERE datname=$1 AND backend_type='client backend' ORDER BY pid`, database)
 	if err != nil {
-		t.Fatalf("Q-07 serving fence census: %v", err)
+		t.Fatalf("Q-07 serving quiesce census: %v", err)
 	}
-	type fencedSession struct {
+	type quiescedSession struct {
 		pid     int32
 		started time.Time
 	}
-	var sessions []fencedSession
+	var sessions []quiescedSession
 	for rows.Next() {
-		var s fencedSession
+		var s quiescedSession
 		if err := rows.Scan(&s.pid, &s.started); err != nil {
 			rows.Close()
-			t.Fatalf("Q-07 serving fence census: %v", err)
+			t.Fatalf("Q-07 serving quiesce census: %v", err)
 		}
 		sessions = append(sessions, s)
 	}
 	if err := rows.Err(); err != nil {
-		t.Fatalf("Q-07 serving fence census: %v", err)
+		t.Fatalf("Q-07 serving quiesce census: %v", err)
 	}
 	rows.Close()
 	for _, s := range sessions {
 		var terminated bool
 		if err := controller.QueryRow(ctx, `SELECT pg_terminate_backend(pid,5000) FROM pg_stat_activity
 			WHERE pid=$1 AND backend_start=$2`, s.pid, s.started).Scan(&terminated); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			t.Fatalf("Q-07 serving fence termination: %v", err)
+			t.Fatalf("Q-07 serving quiesce termination: %v", err)
 		}
 		if !terminated {
 			var still bool
 			if err := controller.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1 AND backend_start=$2)`, s.pid, s.started).Scan(&still); err != nil || still {
-				t.Fatalf("Q-07 serving fence session termination unproven: err=%v", err)
+				t.Fatalf("Q-07 serving quiesce session termination unproven: err=%v", err)
 			}
 		}
+		receipt.Sessions = append(receipt.Sessions, q07QuiescedSession{PID: s.pid, Started: s.started, Terminated: terminated})
 	}
 	if err := controller.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
 		WHERE datname=$1 AND backend_type='client backend'`, database).Scan(&receipt.RemainingBackends); err != nil {
-		t.Fatalf("Q-07 serving fence census: %v", err)
+		t.Fatalf("Q-07 serving quiesce census: %v", err)
+	}
+	// D-15 transaction accounting: a prepared transaction would survive
+	// session termination and block the replacement drop, so it must be
+	// positively absent, not assumed.
+	if err := controller.QueryRow(ctx, `SELECT count(*) FROM pg_prepared_xacts WHERE database=$1`, database).Scan(&receipt.PreparedRemaining); err != nil {
+		t.Fatalf("Q-07 serving quiesce prepared-transaction census: %v", err)
 	}
 	if err := controller.QueryRow(ctx, `SELECT NOT datallowconn FROM pg_database WHERE datname=$1`, database).Scan(&receipt.NotAccepting); err != nil {
-		t.Fatalf("Q-07 serving fence catalog readback: %v", err)
+		t.Fatalf("Q-07 serving quiesce catalog readback: %v", err)
 	}
-	// The exact serving credential's fresh reconnect is refused by the fence.
-	probe := serving.Config().ConnConfig.Copy()
+	// The exact serving credential's fresh reconnect is refused by the quiesce.
+	probe := fx.http.records.Config().ConnConfig.Copy()
 	probe.ConnectTimeout = 2 * time.Second
 	conn, err := pgx.ConnectConfig(ctx, probe)
 	if conn != nil {
@@ -646,152 +693,120 @@ func q07ServingFence(t *testing.T, r *drillRig, serving *pgxpool.Pool, database 
 	}
 	var refused *pgconn.PgError
 	if !errors.As(err, &refused) || refused.Code != "55000" {
-		t.Fatalf("Q-07 serving fence on %s did not refuse the serving credential's reconnect: err=%v", database, err)
+		t.Fatalf("Q-07 serving quiesce on %s did not refuse the serving credential's reconnect: err=%v", database, err)
 	}
 	receipt.ReconnectSQLState = refused.Code
 	receipt.Terminated = len(sessions)
-	t.Logf("Q07_SERVING_FENCE %s", mustPP10JSON(t, receipt))
+	t.Logf("Q07_SERVING_QUIESCE %s", mustPP10JSON(t, receipt))
 	return receipt
 }
 
-// q07ServingUnfence lifts one pgB database's serving fence for the next
-// lifecycle stage and proves the catalog state that restored its
-// connectivity.
-func q07ServingUnfence(t *testing.T, r *drillRig, database string) {
+// q07RequireQuiesce binds the quiesce receipt to the exact lineage,
+// database, pgB image and serving login and proves the terminal
+// accounting: no client backend and no prepared transaction remains on
+// the quiesced database, it is not accepting connections, the exact
+// serving credential cannot reconnect to it, and the AC's control slot
+// was empty. The controller's replacement drop carries no force option and
+// fails closed on any residual session or prepared transaction, so this
+// receipt is the positive proof that the replacement cannot destroy
+// unaccounted work.
+func q07RequireQuiesce(t *testing.T, receipt q07QuiesceReceipt, lineage authority.Digest, database, system string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	controller, err := pgxpool.New(ctx, q07ControllerURL(t, r))
-	if err != nil {
-		t.Fatalf("Q-07 serving unfence controller pool: %v", err)
+	if receipt.Lineage != lineage || receipt.Database != database || receipt.SystemID != system || receipt.ServingRole == "" {
+		t.Fatalf("Q-07 serving quiesce does not bind the exact lineage, database, image and serving login: lineage=%s db=%s image=%s role=%s", receipt.Lineage, receipt.Database, receipt.SystemID, receipt.ServingRole)
 	}
-	defer controller.Close()
-	if _, err := controller.Exec(ctx, "ALTER DATABASE "+pgx.Identifier{database}.Sanitize()+" ALLOW_CONNECTIONS true"); err != nil {
-		t.Fatalf("Q-07 serving unfence on %s: %v", database, err)
-	}
-	var accepting bool
-	if err := controller.QueryRow(ctx, `SELECT datallowconn FROM pg_database WHERE datname=$1`, database).Scan(&accepting); err != nil || !accepting {
-		t.Fatalf("Q-07 serving unfence on %s did not restore connectivity: err=%v accepting=%t", database, err, accepting)
+	if receipt.RemainingBackends != 0 || receipt.PreparedRemaining != 0 || receipt.ReconnectSQLState != "55000" || !receipt.NotAccepting || !receipt.ControlSlotEmpty {
+		t.Fatalf("Q-07 serving quiesce on %s is not a terminal accounting: remaining=%d prepared=%d reconnect=%s not_accepting=%t control_slot_empty=%t",
+			receipt.Database, receipt.RemainingBackends, receipt.PreparedRemaining, receipt.ReconnectSQLState, receipt.NotAccepting, receipt.ControlSlotEmpty)
 	}
 }
 
-// q07RequireFence binds a serving-fence receipt to the exact database and
-// pgB image and proves the terminal exclusion: no client backend remains
-// on the fenced database, it is not accepting connections, and the exact
-// serving credential cannot reconnect to it.
-func q07RequireFence(t *testing.T, receipt q07FenceReceipt, database, system string) {
-	t.Helper()
-	if receipt.Database != database || receipt.SystemID != system || receipt.ServingRole == "" {
-		t.Fatalf("Q-07 serving fence does not bind the exact database, image and serving login: db=%s image=%s role=%s", receipt.Database, receipt.SystemID, receipt.ServingRole)
-	}
-	if receipt.RemainingBackends != 0 || receipt.ReconnectSQLState != "55000" || !receipt.NotAccepting {
-		t.Fatalf("Q-07 serving fence on %s is not a terminal exclusion: remaining=%d reconnect=%s not_accepting=%t", receipt.Database, receipt.RemainingBackends, receipt.ReconnectSQLState, receipt.NotAccepting)
-	}
-}
-
-// q07FencedRefusal proves a positively fenced serving stack can neither
-// disclose protected rows nor commit anything: the request fails closed at
-// the engine boundary with the exact sanitized 503, the store is never
-// entered, the lineage client is never challenged and no gate state is
-// ever evaluated.
-func q07FencedRefusal(t *testing.T, fx *pp10ContinuityFixture, s q07Sight, surface pp10Surface) {
+// q07QuiescedRefusal proves a positively quiesced serving stack can
+// neither disclose protected rows nor commit anything: the request fails
+// closed at the engine boundary with the exact sanitized 503, the store is
+// never entered, the lineage client is never challenged and no gate state
+// is ever evaluated (the replacement window's engine refusal, kept
+// distinct from the gate-produced CLOSED_CONFLICT refusals of the closed
+// matrix that follows it).
+func q07QuiescedRefusal(t *testing.T, fx *pp10ContinuityFixture, s q07Sight, surface pp10Surface) {
 	t.Helper()
 	m := s.mark()
 	body := q06Call(t, fx.http, "alice", http.MethodGet, surface.Path, http.StatusServiceUnavailable, surface.ID)
 	got := s.since(m)
 	if body != "{\"error\":\"unavailable\"}\n" {
-		t.Fatalf("Q-07 %s %s fenced refusal body mismatch: %q", s.label, surface.ID, body)
+		t.Fatalf("Q-07 %s %s quiesced refusal body mismatch: %q", s.label, surface.ID, body)
 	}
 	if got.stage != (records.CursorProcessingCounts{}) || got.heads != 0 || len(got.gate) != 0 {
-		t.Fatalf("Q-07 %s %s fenced refusal reached the store, the authority client or the gate: read=%d decoder=%d challenges=%d gate_events=%d",
+		t.Fatalf("Q-07 %s %s quiesced refusal reached the store, the authority client or the gate: read=%d decoder=%d challenges=%d gate_events=%d",
 			s.label, surface.ID, got.stage.ReadEntries, got.stage.DecoderEntries, got.heads, len(got.gate))
 	}
 }
 
-// q07LogicalStack constructs the serving stack over the supported logical
-// restore: its own serving, identity, guarded and owner pools on the fresh
-// charter_q07l database of the already-bound pgB copy image; the SAME
-// lineage client instance as the restored process (no second custody load,
-// no nonce restart, no credential transfer to another image); and the
-// production-equivalent gated composition (drillGatedStack) whose exact
-// protected-read store is retained for observation. The restored fixture's
-// lineage client or credential is never re-created here.
-func q07LogicalStack(t *testing.T, r *drillRig, base *pp10ContinuityFixture, restored q07Sight, events *q07GateLog) (*pp10ContinuityFixture, q07Sight) {
+// q07RequireReplacement proves the designated serving stack resumed on the
+// same bound database after its logical replacement: the exact serving
+// credential's fresh connection succeeds (the quiesce's refused probe,
+// inverted) and lands on the same database name and pgB image, and the
+// replaced database's schema catalog is exactly the checkpoint archive's
+// catalog, so the closed matrix below runs on the supported restore of the
+// checkpoint, not on some other or partially replaced image.
+func q07RequireReplacement(t *testing.T, fx *pp10ContinuityFixture, copyDB, copySystem, archivedCatalog string) {
 	t.Helper()
-	if r.copyURL == "" {
-		t.Fatal("pp10drill: PP10_DRILL_COPY_URL is required for the Q-07 logical restore")
-	}
-	logicalURL := q07LogicalURL(t, r)
-	f := base.http
-	clone := &membershipHTTP{
-		e: f.e, ctx: f.ctx,
-		records:  attachPool(t, logicalURL, f.records),
-		identity: attachPool(t, logicalURL, f.identity),
-		fixture:  f.fixture,
-		matter:   f.matter, otherMatter: f.otherMatter,
-		foreignProject: f.foreignProject, foreignMatter: f.foreignMatter,
-	}
-	// Evidence queries use this logical image's owner login, never another.
-	ownerConfig, err := pgxpool.ParseConfig(logicalURL)
+	ctx, cancel := context.WithTimeout(fx.http.ctx, 10*time.Second)
+	defer cancel()
+	probe := fx.http.records.Config().ConnConfig.Copy()
+	probe.ConnectTimeout = 5 * time.Second
+	conn, err := pgx.ConnectConfig(ctx, probe)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Q-07 serving credential did not resume on the replaced database: %v", err)
 	}
-	ownerConfig.ConnConfig.RuntimeParams["search_path"] = f.records.Config().ConnConfig.RuntimeParams["search_path"]
-	ownerConfig.ConnConfig.RuntimeParams["application_name"] = "charter_test_q07l_owner"
-	owner, err := pgxpool.NewWithConfig(clone.ctx, ownerConfig)
-	if err != nil {
-		t.Fatal(err)
+	defer conn.Close(context.Background())
+	var db, system string
+	if err := conn.QueryRow(ctx, `SELECT current_database(), system_identifier::text FROM pg_control_system()`).Scan(&db, &system); err != nil {
+		t.Fatalf("Q-07 replaced database identity: %v", err)
 	}
-	t.Cleanup(owner.Close)
-	logicalEnv, logicalStore := *f.e, *f.e.st
-	logicalStore.DB = owner
-	logicalEnv.st = &logicalStore
-	clone.e = &logicalEnv
-	guarded := attachPool(t, logicalURL, base.guarded)
-	clone.service = &records.Service{Store: &records.Store{DB: clone.records}, Backend: clone.fixture, Storage: clone.fixture, Retained: true, Logf: func(string, ...any) {}}
-	gate := records.NewAuthorityGate(base.serving)
-	drillStartup(t, gate, clone.ctx)
-	gated, readStore := drillGatedStack(t, clone.ctx, clone, gate)
-	clone.h, clone.foreign = gated, gated
-	fx := &pp10ContinuityFixture{
-		http: clone, serving: base.serving, operator: base.operator, operatorTransport: base.operatorTransport,
-		lineage: base.lineage, handoff: base.handoff, pool: clone.records, guarded: guarded, audit: owner,
-		genesis: r.genesis, vk: r.vk,
+	if db != copyDB || system != copySystem {
+		t.Fatalf("Q-07 logical replacement changed the bound database: db=%s image=%s want db=%s image=%s", db, system, copyDB, copySystem)
 	}
-	fx.readStore = readStore
-	fx.counts = func() pp10AuditCounts { return pp10FixtureCounts(t, clone) }
-	t.Cleanup(func() { lineageDrillCloseCopy(fx) })
-	return fx, q07Sight{label: "logical", store: readStore, heads: restored.heads, events: events}
+	schema := fx.http.records.Config().ConnConfig.RuntimeParams["search_path"]
+	if got := drillCatalogFingerprint(t, fx.audit, schema); got != archivedCatalog {
+		t.Fatal("Q-07 logically replaced schema catalog differs from the checkpoint archive catalog")
+	}
 }
 
-// q07RequireLogicalBinding proves the serving, identity, guarded and audit
-// pools of the logical-restore fixture belong to one fresh database on the
-// already-bound copy image (the grant's target image), distinct from the
-// source image and from the archived copy database, so the store observed
-// below is the logically restored image itself.
-func q07RequireLogicalBinding(t *testing.T, fx *pp10ContinuityFixture, sourceDB, sourceSystem, copyDB, copySystem, targetImage string) (string, string) {
+// q07RequireSingleTenantDatabase proves the pgB image carries exactly one
+// tenant database — the bound charter_copy — so no second tenant database
+// ever exists to receive the fixture logins' grants or the lineage
+// credential (T9/§7.7: never two serving-capable copies of one lineage;
+// D-14: no independent-copy reuse).
+func q07RequireSingleTenantDatabase(t *testing.T, r *drillRig, copyDB string) {
 	t.Helper()
-	logicalDB, logicalSystem := q11DatabaseIdentity(t, fx, fx.audit)
-	if sourceSystem == logicalSystem || logicalSystem != copySystem || logicalSystem != targetImage {
-		t.Fatal("Q-07 logical restore is not a fresh database on the bound copy image the grant targets")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	controller, err := pgxpool.New(ctx, q07ControllerURL(t, r))
+	if err != nil {
+		t.Fatalf("Q-07 pgB database census pool: %v", err)
 	}
-	if logicalDB != q07LogicalDatabase || logicalDB == copyDB || logicalDB == sourceDB {
-		t.Fatal("Q-07 logical restore did not create a fresh copy database distinct from the source and archived copy")
+	defer controller.Close()
+	rows, err := controller.Query(ctx, `SELECT datname FROM pg_database WHERE NOT datistemplate ORDER BY datname`)
+	if err != nil {
+		t.Fatalf("Q-07 pgB database census: %v", err)
 	}
-	var recordsDB, recordsAddress, identityAddress, ownerAddress string
-	if err := fx.http.records.QueryRow(fx.http.ctx, `SELECT current_database(), inet_server_addr()::text || ':' || inet_server_port()::text`).Scan(&recordsDB, &recordsAddress); err != nil {
-		t.Fatalf("Q-07 logical serving pool identity: %v", err)
+	var dbs []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			t.Fatalf("Q-07 pgB database census: %v", err)
+		}
+		dbs = append(dbs, name)
 	}
-	if err := fx.http.identity.QueryRow(fx.http.ctx, `SELECT inet_server_addr()::text || ':' || inet_server_port()::text`).Scan(&identityAddress); err != nil {
-		t.Fatalf("Q-07 logical identity pool identity: %v", err)
+	if err := rows.Err(); err != nil {
+		t.Fatalf("Q-07 pgB database census: %v", err)
 	}
-	if err := fx.audit.QueryRow(fx.http.ctx, `SELECT inet_server_addr()::text || ':' || inet_server_port()::text`).Scan(&ownerAddress); err != nil {
-		t.Fatalf("Q-07 logical owner pool identity: %v", err)
+	rows.Close()
+	if want := []string{"charter", copyDB, "postgres"}; !reflect.DeepEqual(dbs, want) {
+		t.Fatalf("Q-07 pgB image carries more than the single bound tenant database: %v want %v", dbs, want)
 	}
-	if _, guardedSystem := q11DatabaseIdentity(t, fx, fx.guarded); guardedSystem != logicalSystem || recordsDB != logicalDB || recordsAddress != ownerAddress || identityAddress != ownerAddress {
-		t.Fatal("Q-07 serving, identity, guarded or audit pool does not belong to the logically restored database")
-	}
-	return logicalDB, logicalSystem
 }
 
 // q07ExcludedSource observes the retired original after the drain barrier:
@@ -989,69 +1004,23 @@ func drillRowQ07RestoredCursorOrdering(t *testing.T, r *drillRig) string {
 	}
 	drillSignal(t, r, "q07r-snapshot", "")
 	drillWait(t, r, "q07r-snapshot")
-	// Supported logical restore of the same checkpoint (the Q-06 topology
-	// Q-07's clauses must qualify on): a strict pg_dump of the restored
-	// image's pre-revocation state, pg_restore'd into a fresh database on
-	// the same already-bound pgB image. The lineage credential, its client
-	// and the custody file are unchanged — nothing is provisioned to a
-	// second image, and pgB remains the only image whose gate can open.
-	q07LogicalDump(t, r, restoredFx)
-	// The fixture logins are cluster-wide roles: left alone, the fresh
-	// logical database and the bound copy would be two independently
-	// serving-capable copies of one lineage at the same checkpoint — the
-	// state §7.7/T9 remove from this slice (a shared PostgreSQL system
-	// identifier does not serialize two databases: each copy's release
-	// reads its own rows under its own fence and commits against its own
-	// database, and the AC cannot distinguish two stacks holding one
-	// lineage key). Serving capability therefore alternates positively per
-	// database: while the logically restored image is bound, calibrated and
-	// current, the copy's database is fenced and the fenced stack is
-	// observed failing closed.
-	copyFence := q07ServingFence(t, r, restoredFx.http.records, copyDB)
-	q07RequireFence(t, copyFence, copyDB, copySystem)
-	q07FencedRefusal(t, restoredFx, restored, life)
-	logicalFx, logical := q07LogicalStack(t, r, restoredFx, restored, events)
-	logicalDB, logicalSystem := q07RequireLogicalBinding(t, logicalFx, sourceDB, sourceSystem, copyDB, copySystem, targetImage)
-	if logicalFx.readStore == nil || logicalFx.readStore == restoredStore || logicalFx.readStore == fx.readStore {
-		t.Fatal("Q-07 logical fixture did not expose its own serving read store")
-	}
-	logicalStore := logicalFx.readStore
-	if cp, ca := drillMarkers(t, logicalFx); cp != checkPos || ca != checkAck {
-		t.Fatalf("Q-07 logical restore markers differ from the checkpoint: position=%d acked=%d checkpoint=%d/%d", cp, ca, checkPos, checkAck)
-	}
-	if cd, cr := drillCopyMarkers(t, logicalFx); !bytes.Equal(cd, checkDigest) || !bytes.Equal(cr, checkRoot) {
-		t.Fatal("Q-07 logical restore acknowledged digest or completion root differs from the checkpoint")
-	}
-	if chain, head := q07VerifiedChain(t, logicalFx); !reflect.DeepEqual(chain, checkChain) || !reflect.DeepEqual(head, checkHead) {
-		t.Fatal("Q-07 logical restore did not observe the exact checkpoint signed chain and head")
-	}
-	if state := q07GateState(t, logicalFx); state != records.GateOpenCurrent {
-		t.Fatalf("Q-07 logically restored image state=%s want OPEN_CURRENT at the checkpoint", state)
-	}
-	// Calibration on the open logical instance — the exact store whose
-	// closed refusals are asserted below: L/A mint/use positives, pre-key
-	// structural refusals (original-process and malformed cursors, D-12),
-	// and one key consultation (altered current cursor), so every stage
-	// counter moves on that instance before it is closed.
-	logicalLife := q07Mint(t, logicalFx, logical, life)
-	logicalAudit := q07Mint(t, logicalFx, logical, audit)
-	q07Use(t, logicalFx, logical, life, logicalLife)
-	q07Use(t, logicalFx, logical, audit, logicalAudit)
-	q07OpenRefusal(t, logicalFx, logical, life, originalLife, "original-cursor", q07StagePreKey)
-	q07OpenRefusal(t, logicalFx, logical, audit, originalAudit, "original-cursor", q07StagePreKey)
-	q07OpenRefusal(t, logicalFx, logical, life, "corrupted", "malformed", q07StagePreKey)
-	q07OpenRefusal(t, logicalFx, logical, audit, "corrupted", "malformed", q07StagePreKey)
-	q07OpenRefusal(t, logicalFx, logical, life, q07Tamper(t, logicalLife), "altered-current-cursor", q07StageKey)
-	q07OpenRefusal(t, logicalFx, logical, audit, q07Tamper(t, logicalAudit), "altered-current-cursor", q07StageKey)
-	// Before the revocation the fence swaps: the logically restored image
-	// positively cannot serve, the restored copy is returned its serving
-	// capability, and the fenced logical stack is observed failing closed —
-	// so the positioned revocation is appended by the one image that can
-	// serve, the only image authorized to append.
-	logicalFence := q07ServingFence(t, r, logicalFx.http.records, logicalDB)
-	q07RequireFence(t, logicalFence, logicalDB, logicalSystem)
-	q07ServingUnfence(t, r, copyDB)
-	q07FencedRefusal(t, logicalFx, logical, life)
+	// Supported logical archive of the same checkpoint (the Q-06 restore
+	// topology Q-07's clauses must qualify on): a strict pg_dump of the
+	// restored image's pre-revocation state, held by the controller with
+	// no restore target. The lineage credential, its client and the
+	// custody file are unchanged — nothing is provisioned to a second
+	// database, and charter_copy remains the only tenant database on the
+	// pgB image, so the granted lineage is bound to exactly one
+	// PostgreSQL database (D-14: no independent-copy reuse, no silent
+	// rebinding; T9/§7.7: never two serving-capable copies of one lineage
+	// — a shared PostgreSQL system identifier does not serialize two
+	// databases, and the AC cannot distinguish two stacks holding one
+	// lineage key).
+	q07CheckpointArchive(t, r, restoredFx)
+	// The archived schema catalog, read from the exact serving database at
+	// the checkpoint: the replaced database below must reproduce it.
+	archivedCatalog := drillCatalogFingerprint(t, restoredFx.audit, restoredFx.http.records.Config().ConnConfig.RuntimeParams["search_path"])
+	q07RequireSingleTenantDatabase(t, r, copyDB)
 	// The positioned revocation is appended by the only authorized image.
 	q06Call(t, restoredFx.http, "erin", http.MethodPost, readRevokePath(rg), http.StatusNoContent, "L")
 	revokedChain, revokedHead := q07VerifiedChain(t, fx)
@@ -1080,80 +1049,102 @@ func drillRowQ07RestoredCursorOrdering(t *testing.T, r *drillRig) string {
 	// so its reads stop earlier still; the A grant isolates the D-12 stage.
 	q07OpenRefusal(t, restoredFx, restored, audit, restoredAudit, "previous-head-cursor", q07StagePreKey)
 	q07OpenRefusal(t, restoredFx, restored, audit, originalAudit, "previous-head-cursor", q07StagePreKey)
-	// The fence swaps back: the logical image's connectivity is restored
-	// for the closed matrix. Nothing was destroyed, so its pools
-	// re-establish and the exact store instance calibrated above — with its
-	// stage counters — is the instance that now refuses. The copy remains
-	// the one serving-capable side (open at N+1, idle — the accepted Q-06
-	// one-open/one-closed shape); every closed-matrix request is served by
-	// the logically restored image, whose gate is closed.
-	q07ServingUnfence(t, r, logicalDB)
-	if logicalFx.readStore != logicalStore {
-		t.Fatal("Q-07 closed matrix is not served by the exact calibrated logical store instance")
+	// G. The same bound database is positively quiesced before its logical
+	// replacement (D-15-flavored accounting bound to the lineage digest,
+	// database, pgB image, serving login and outcomes; the AC's control
+	// slot is empty — the quiesce is a replacement window, never a lineage
+	// handoff, and the only handoff in this row is the guarded K1→K2
+	// sequence above). The quiesced stack is observed failing closed with
+	// no disclosure, no authority challenge and no gate evaluation, and the
+	// controller's replacement drop carries no force option — it fails
+	// closed on any residual session or prepared transaction, so the
+	// receipt's zero counts are what make the replacement safe.
+	quiesce := q07ServingQuiesce(t, r, restoredFx, copyDB)
+	q07RequireQuiesce(t, quiesce, next.Digest(), copyDB, copySystem)
+	q07QuiescedRefusal(t, restoredFx, restored, life)
+	// The replacement happens with the AC affirmatively at N+1 under the
+	// active successor lineage K2 (the independent AC host is never
+	// restored, so the replaced image is stale from birth): the controller
+	// drops, recreates and pg_restores the SAME bound database from the
+	// checkpoint archive. The K2 custody file, lineage client and serving
+	// store instance are untouched; no credential, key or grant is ever
+	// provisioned to a second database or image.
+	if head := q07Head(t, fx); head.AuthorityHead != checkAck+1 || head.ActiveLineage != next.Digest() || head.ControlSlot != (authority.ControlSlot{}) {
+		t.Fatalf("Q-07 AC not at the revocation head under the successor lineage at replacement time: head=%d lineage=%s", head.AuthorityHead, head.ActiveLineage)
 	}
-	// F. Closed matrix on the logically restored image — the supported
+	q07LogicalReplace(t, r)
+	// The designated serving stack resumes on the same bound database
+	// without any grant or credential transfer: the exact serving
+	// credential reconnects (the quiesce's refused probe, inverted) to the
+	// same database name on the same pgB image, the replaced schema
+	// catalog is exactly the checkpoint archive's catalog, and the exact
+	// calibrated store instance — with its stage counters — survived the
+	// quiesce and replacement windows (nothing is destroyed: the pools
+	// re-establish, the store object never changed).
+	q07RequireReplacement(t, restoredFx, copyDB, copySystem, archivedCatalog)
+	q07RequireSingleTenantDatabase(t, r, copyDB)
+	if restoredFx.readStore != restoredStore {
+		t.Fatal("Q-07 closed matrix is not served by the exact calibrated serving store instance")
+	}
+	// H. Closed matrix on the logically replaced image — the supported
 	// restore the Q-07 clauses qualify on: copy acked N, AC head N+1
-	// (CLOSED_CONFLICT, C2). Restored-minted, logical-minted,
-	// original-process and malformed L/A cursor inputs, plus cursor-less
-	// first pages, are refused by the gate with the exact sanitized 503
-	// (no-store), +1 durable local unknown on the logical copy, zero allow
-	// — and the cursor decoder is never entered on the store that serves
-	// that image.
-	if state := q07GateState(t, logicalFx); state != records.GateClosedConflict {
-		t.Fatalf("Q-07 logically restored image state=%s want CLOSED_CONFLICT after the revocation", state)
+	// (CLOSED_CONFLICT, C2). Restored-minted, original-process and
+	// malformed L/A cursor inputs, plus cursor-less first pages, are
+	// refused by the gate with the exact sanitized 503 (no-store), +1
+	// durable local unknown on the replaced copy, zero allow — and the
+	// cursor decoder is never entered on the exact store instance that
+	// served the open calibration and survived the replacement window.
+	if state := q07GateState(t, restoredFx); state != records.GateClosedConflict {
+		t.Fatalf("Q-07 logically replaced image state=%s want CLOSED_CONFLICT after the replacement", state)
 	}
-	if cp, ca := drillMarkers(t, logicalFx); cp != checkPos || ca != checkAck {
-		t.Fatalf("Q-07 logically restored markers are not the checkpoint: position=%d acked=%d checkpoint=%d/%d", cp, ca, checkPos, checkAck)
+	if cp, ca := drillMarkers(t, restoredFx); cp != checkPos || ca != checkAck {
+		t.Fatalf("Q-07 logically replaced markers are not the checkpoint: position=%d acked=%d checkpoint=%d/%d", cp, ca, checkPos, checkAck)
 	}
-	if cd, cr := drillCopyMarkers(t, logicalFx); !bytes.Equal(cd, checkDigest) || !bytes.Equal(cr, checkRoot) {
-		t.Fatal("Q-07 logically restored acknowledged digest or completion root is not the checkpoint")
+	if cd, cr := drillCopyMarkers(t, restoredFx); !bytes.Equal(cd, checkDigest) || !bytes.Equal(cr, checkRoot) {
+		t.Fatal("Q-07 logically replaced acknowledged digest or completion root is not the checkpoint")
 	}
-	if chain, head := q07VerifiedChain(t, logicalFx); !reflect.DeepEqual(chain, revokedChain) || head.AuthorityHead != checkAck+1 {
-		t.Fatalf("Q-07 AC chain changed across the logical closed-copy phase: head=%d", head.AuthorityHead)
+	if chain, head := q07VerifiedChain(t, fx); !reflect.DeepEqual(chain, revokedChain) || head.AuthorityHead != checkAck+1 {
+		t.Fatalf("Q-07 AC chain changed across the logical replacement phase: head=%d", head.AuthorityHead)
 	}
-	logicalClosed := []struct {
+	logicallyClosed := []struct {
 		surface pp10Surface
 	}{
 		{life}, {audit},
 		{pp10Surface{ID: "L", Path: life.Path + "&cursor=" + restoredLife, Grant: life.Grant, AuditTable: life.AuditTable, Action: life.Action}},
 		{pp10Surface{ID: "A", Path: audit.Path + "&cursor=" + restoredAudit, Grant: audit.Grant, AuditTable: audit.AuditTable, Action: audit.Action}},
-		{pp10Surface{ID: "L", Path: life.Path + "&cursor=" + logicalLife, Grant: life.Grant, AuditTable: life.AuditTable, Action: life.Action}},
-		{pp10Surface{ID: "A", Path: audit.Path + "&cursor=" + logicalAudit, Grant: audit.Grant, AuditTable: audit.AuditTable, Action: audit.Action}},
 		{pp10Surface{ID: "L", Path: life.Path + "&cursor=" + originalLife, Grant: life.Grant, AuditTable: life.AuditTable, Action: life.Action}},
 		{pp10Surface{ID: "A", Path: audit.Path + "&cursor=" + originalAudit, Grant: audit.Grant, AuditTable: audit.AuditTable, Action: audit.Action}},
 		{pp10Surface{ID: "L", Path: life.Path + "&cursor=corrupted", Grant: life.Grant, AuditTable: life.AuditTable, Action: life.Action}},
 		{pp10Surface{ID: "A", Path: audit.Path + "&cursor=corrupted", Grant: audit.Grant, AuditTable: audit.AuditTable, Action: audit.Action}},
 	}
-	for _, item := range logicalClosed {
-		m := logical.mark()
-		q07ClosedRefusal(t, logicalFx, logical, item.surface, records.GateClosedConflict)
-		if got := logical.since(m); len(got.gate) != 1 {
-			t.Fatalf("Q-07 %s logical closed refusal gate observations=%d want=1", item.surface.ID, len(got.gate))
+	for _, item := range logicallyClosed {
+		m := restored.mark()
+		q07ClosedRefusal(t, restoredFx, restored, item.surface, records.GateClosedConflict)
+		if got := restored.since(m); len(got.gate) != 1 {
+			t.Fatalf("Q-07 %s logically replaced closed refusal gate observations=%d want=1", item.surface.ID, len(got.gate))
 		}
 	}
-	if cp, ca := drillMarkers(t, logicalFx); cp != checkPos || ca != checkAck {
-		t.Fatalf("Q-07 logical copy markers changed across closed refusals: position=%d acked=%d", cp, ca)
+	if cp, ca := drillMarkers(t, restoredFx); cp != checkPos || ca != checkAck {
+		t.Fatalf("Q-07 logically replaced copy markers changed across closed refusals: position=%d acked=%d", cp, ca)
 	}
-	if chain, head := q07VerifiedChain(t, logicalFx); !reflect.DeepEqual(chain, revokedChain) || head.AuthorityHead != checkAck+1 {
-		t.Fatalf("Q-07 AC chain changed across the logical closed refusals: head=%d", head.AuthorityHead)
+	if chain, head := q07VerifiedChain(t, fx); !reflect.DeepEqual(chain, revokedChain) || head.AuthorityHead != checkAck+1 {
+		t.Fatalf("Q-07 AC chain changed across the logically replaced closed refusals: head=%d", head.AuthorityHead)
 	}
 	// The retired original still discloses nothing and creates no allow
-	// while the logically restored copy refuses.
+	// while the logically replaced copy refuses.
 	q07ExcludedSource(t, fx, source, audit)
-	q07ExcludedSource(t, fx, source, pp10Surface{ID: "L", Path: life.Path + "&cursor=" + logicalLife, Grant: life.Grant, AuditTable: life.AuditTable, Action: life.Action})
-	if state := q07GateState(t, logicalFx); state != records.GateClosedConflict {
-		t.Fatalf("Q-07 final logically restored readiness=%s want CLOSED_CONFLICT", state)
+	q07ExcludedSource(t, fx, source, pp10Surface{ID: "L", Path: life.Path + "&cursor=" + restoredLife, Grant: life.Grant, AuditTable: life.AuditTable, Action: life.Action})
+	if state := q07GateState(t, restoredFx); state != records.GateClosedConflict {
+		t.Fatalf("Q-07 final logically replaced readiness=%s want CLOSED_CONFLICT", state)
 	}
-	// Release the logical copy before the retained physical rollback
-	// replaces the pgB data directory with the checkpoint snapshot (which
-	// contains no charter_q07l database and predates every serving fence:
-	// the rolled-back copy's catalog accepts connections again, so the
-	// restored stack's surviving pools re-establish on it).
-	lineageDrillCloseCopy(logicalFx)
-	// G. The accepted data-directory rollback of the same checkpoint, kept
-	// as separate retained evidence: the restored image returns to the
-	// checkpoint — copy acked N, AC head N+1 — the Q-06 closure, on the
-	// image and store that minted the restored cursors.
+	// I. The accepted data-directory rollback of the same checkpoint, kept
+	// as separate, distinctly attributed evidence (the Q-08 rollback
+	// mechanism, never presented as the supported logical restore): the
+	// restored image returns to the checkpoint — copy acked N, AC head N+1
+	// — on the image and store that minted the restored cursors. The
+	// snapshot predates the serving quiesce, so the rolled-back copy's
+	// catalog accepts connections again and the surviving pools
+	// re-establish on it.
 	drillSignal(t, r, "q07r-rollback", "")
 	drillWait(t, r, "q07r-rollback")
 	if state := q07GateState(t, restoredFx); state != records.GateClosedConflict {
@@ -1172,11 +1163,13 @@ func drillRowQ07RestoredCursorOrdering(t *testing.T, r *drillRig) string {
 		t.Fatal("Q-07 closed copy is not the same image, custody target and serving store that minted the restored cursors")
 	}
 
-	// Closed matrix on the rolled-back image (retained): restored-minted,
-	// original-process and malformed cursor inputs, plus cursor-less first
-	// pages, are each refused by the gate (C2: copy behind the acknowledged
-	// history) with the exact sanitized 503, +1 local unknown, zero allow —
-	// and the cursor decoder is never entered on the serving store.
+	// Closed matrix on the rolled-back image (retained Q-08-mechanism
+	// evidence, distinct from the Q-06-mechanism matrix above):
+	// restored-minted, original-process and malformed cursor inputs, plus
+	// cursor-less first pages, are each refused by the gate (C2: copy
+	// behind the acknowledged history) with the exact sanitized 503, +1
+	// local unknown, zero allow — and the cursor decoder is never entered
+	// on the serving store.
 	closed := []struct {
 		surface pp10Surface
 	}{
@@ -1207,8 +1200,8 @@ func drillRowQ07RestoredCursorOrdering(t *testing.T, r *drillRig) string {
 	if state := q07GateState(t, restoredFx); state != records.GateClosedConflict {
 		t.Fatalf("Q-07 final restored readiness=%s want CLOSED_CONFLICT", state)
 	}
-	t.Logf("Q07_LINEAGE source=%s/%s copy=%s/%s logical=%s/%s archive_head=%d grant_head=%d checkpoint=%d revocation_head=%d slot=%d custody=0600-outside-stores drain_prepared=%d drain_remaining=%d serving_fences=copy(terminated=%d,remaining=%d,reconnect=%s)+logical(terminated=%d,remaining=%d,reconnect=%s)",
-		sourceDB, sourceSystem, copyDB, copySystem, logicalDB, logicalSystem, archiveAck, grantedHead.AuthorityHead, checkAck, revokedHead.AuthorityHead, revokedHead.SlotHead, proof.PreparedRemaining, proof.RemainingBackends,
-		copyFence.Terminated, copyFence.RemainingBackends, copyFence.ReconnectSQLState, logicalFence.Terminated, logicalFence.RemainingBackends, logicalFence.ReconnectSQLState)
-	return "lineage custody: original lineage alone served on pgA (mint/use L/A) and was archived; guarded handoff to a fresh custody-file lineage targeting pgB (fence observed on the original: sanitized 503, +1 unknown, 0 allow; grant withheld until the positive drain barrier; original refused by the AC and excluded at the engine); restored lineage alone served on pgB (mint/use L/A); calibration on that instance: previous-head and malformed cursors refused structurally before the key, altered current cursors consulted the key; checkpoint N/N with the supported logical restore of the checkpoint (strict pg_dump/pg_restore into a fresh database on the same bound pgB image, same lineage client and custody) and positively alternating per-database serving capability: the copy's database fenced (no connections accepted, exact sessions terminated, serving-credential reconnect refused 55000; the fenced copy failed closed with no disclosure, no challenge, no gate evaluation) while the logically restored image was bound, verified open at N (exact markers, digest/root, signed chain) and calibrated on that exact store (mint/use L/A, pre-key and key-consultation controls); the fence swapped so the copy alone was serving-capable for the positioned revocation N+1, then swapped back for the closed matrix — at most one serving-capable database at every step (D-14: no independent-copy credential reuse, no silent lineage rebinding); closed matrix on the logically restored copy (acked N vs AC N+1, CLOSED_CONFLICT) refused restored-minted, logical-minted, original-process and malformed L/A cursors and cursor-less pages with exact sanitized 503, +1 unknown, 0 allow, cursor decoder never entered (no structural or key stage) after an observed gate refusal on the same calibrated store instance; the accepted data-directory rollback of the same checkpoint was then retained as separate evidence (same image, custody target and serving store that minted the restored cursors, rolled back to N/N) with the same closed matrix and the same decoder-never-entered reading"
+	t.Logf("Q07_LINEAGE source=%s/%s copy=%s/%s archive_head=%d grant_head=%d checkpoint=%d revocation_head=%d slot=%d custody=0600-outside-stores drain_prepared=%d drain_remaining=%d quiesce(lineage=%s,terminated=%d,remaining=%d,prepared=%d,reconnect=%s,control_slot_empty=%t) replacement=same_database_same_image checkpoint_catalog=preserved single_tenant_database=preserved",
+		sourceDB, sourceSystem, copyDB, copySystem, archiveAck, grantedHead.AuthorityHead, checkAck, revokedHead.AuthorityHead, revokedHead.SlotHead, proof.PreparedRemaining, proof.RemainingBackends,
+		quiesce.Lineage, quiesce.Terminated, quiesce.RemainingBackends, quiesce.PreparedRemaining, quiesce.ReconnectSQLState, quiesce.ControlSlotEmpty)
+	return "lineage custody: the original lineage alone served on pgA (mint/use L/A) and was archived to the separate charter_copy database (Q-06 topology; the original source database was never overwritten); guarded handoff to a fresh custody-file lineage targeting pgB (fence observed on the original: sanitized 503, +1 unknown, 0 allow; grant withheld until the positive drain barrier; original refused by the AC and excluded at the engine); the restored lineage alone served on the single bound pgB database (mint/use L/A; calibration on that exact instance: original-process and malformed cursors refused structurally before the key, altered current cursors consulted the key); the supported logical archive of the pre-revocation checkpoint N was captured while the copy was current at N (strict pg_dump, no restore target, and the pgB image proven to carry exactly one tenant database); the positioned revocation N+1 was appended by the copy while it alone was serving-capable, with previous-head D-12 controls on the same open instance; the same bound database was then positively quiesced (durable receipt binding the K2 lineage digest, database, pgB image and serving login: connections refused, exact sessions terminated and accounted, zero remaining backends, zero prepared transactions, serving-credential reconnect refused 55000, AC control slot empty; the quiesced stack observed failing closed with no disclosure, no challenge, no gate evaluation) and logically replaced from the checkpoint archive itself (controller drop without force — fails closed on residual sessions or prepared transactions — recreate with the same name and owner on the same pgB image, pg_restore with errors fatal; the independent AC host was never restored; the custody file, lineage client and serving store instance were untouched); the resumed stack was proven on the same database name and pgB image with the checkpoint's exact schema catalog, markers N/N, checkpoint digest/root and the revoked signed chain at head N+1 under the active lineage K2, and the exact calibrated store instance with its surviving stage counters; the complete closed cursor matrix on the logically replaced image (Q-06 mechanism: acked N vs AC N+1, CLOSED_CONFLICT) refused cursor-less, restored-minted, original-process and malformed L/A inputs with exact sanitized 503, +1 durable unknown on the replaced copy's own audit, 0 allow, exactly one CLOSED_CONFLICT gate observation per request, cursor decoder never entered (no structural or key stage) after the observed gate refusal, markers and signed chain unchanged across the matrix, and the retired original disclosing nothing throughout; the accepted data-directory rollback of the same checkpoint was then retained as separate, distinctly attributed evidence (Q-08 mechanism: same image, custody target and serving store that minted the restored cursors, rolled back to N/N) with the same closed matrix and the same decoder-never-entered reading"
 }
