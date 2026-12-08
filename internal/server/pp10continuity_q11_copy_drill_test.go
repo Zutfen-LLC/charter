@@ -337,11 +337,18 @@ func pp10Q11PhysicalCopy(t *testing.T, r *drillRig) string {
 		t.Fatalf("Q-11 advanced AC identity or position mismatch: err=%v", err)
 	}
 	revokedChain, revokedHead := q07VerifiedChain(t, source)
-	if len(revokedChain) < len(custody.grantChain) || !reflect.DeepEqual(revokedChain[:len(custody.grantChain)], custody.grantChain) {
+	// The full checkpoint prefix is retained exactly: the grant chain plus
+	// the row's own fresh-membership control approve at the checkpoint
+	// position. Basing the comparison on the checkpoint chain keeps the
+	// fresh-M approval out of the revocation gap — the only records
+	// examined as revocation candidates are those the copy appended after
+	// the pre-revocation checkpoint, which subsumes the grant-chain
+	// prefix check.
+	if len(revokedChain) < len(cp.chain) || !reflect.DeepEqual(revokedChain[:len(cp.chain)], cp.chain) {
 		t.Fatal("Q-11 AC did not retain the captured signed prefix across the revocation")
 	}
 	revokes := 0
-	for _, rec := range revokedChain[len(custody.grantChain):] {
+	for _, rec := range revokedChain[len(cp.chain):] {
 		if !rec.Kind.IsAuthority() {
 			continue
 		}
