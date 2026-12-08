@@ -106,6 +106,10 @@ type pp10ContinuityFixture struct {
 	genesis           authority.Genesis
 	vk                ed25519.PublicKey
 	counts            func() pp10AuditCounts
+	// readStore is set only by the drill harness (drillGatedStack) to the
+	// exact protected-read store instance its handler serves, so drill rows
+	// observe the store that actually executes instead of a second instance.
+	readStore *records.SyntheticProtectedReads
 }
 
 type pp10AuditCounts struct {

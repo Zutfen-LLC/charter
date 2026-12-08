@@ -41,6 +41,7 @@ import (
 	"github.com/Zutfen-LLC/charter/internal/handoff"
 	"github.com/Zutfen-LLC/charter/internal/records"
 	"github.com/Zutfen-LLC/charter/internal/recovery"
+	"github.com/Zutfen-LLC/charter/internal/store"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -195,6 +196,32 @@ func drillStartup(t *testing.T, gate *records.AuthorityGate, ctx context.Context
 	t.Fatalf("authority gate startup: %v", err)
 }
 
+// drillGatedStack composes the same gated serving stack as
+// NewSyntheticProtectedReadsGated (same composition checks, same mux) while
+// additionally returning the exact protected-read store instance the handler
+// owns. Q-07 observes that instance so its cursor counters measure the store
+// that actually serves the fixture; no key material is exposed and acceptance
+// behavior is unchanged.
+func drillGatedStack(t *testing.T, ctx context.Context, f *membershipHTTP, gate *records.AuthorityGate) (http.Handler, *records.SyntheticProtectedReads) {
+	t.Helper()
+	if gate == nil {
+		t.Fatal("drill gated stack requires an authority gate")
+	}
+	inspection, err := records.NewGatedSyntheticInspectionStore(ctx, f.service, f.fixture.readback, gate)
+	if err != nil {
+		t.Fatalf("gated composition: %v", err)
+	}
+	reads, err := records.NewSyntheticProtectedReadStore(ctx, inspection, f.identity)
+	if err != nil {
+		t.Fatalf("gated composition: %v", err)
+	}
+	if err := records.CheckSyntheticPolicySeed(ctx, f.service.Store.DB); err != nil {
+		t.Fatalf("gated composition policy seed: %v", err)
+	}
+	a := &Auth{Verifier: f.e.auth.Verifier, Store: &store.Store{DB: f.identity}, Logf: func(string, ...any) {}}
+	return syntheticInspectionMux(a, f.service, inspection, true, reads), reads
+}
+
 func newPP10DrillFixture(t *testing.T, r *drillRig, lineage *authority.LineageKey) *pp10ContinuityFixture {
 	t.Helper()
 	f := newReadsHTTP(t)
@@ -211,12 +238,10 @@ func newPP10DrillFixture(t *testing.T, r *drillRig, lineage *authority.LineageKe
 	}
 	gate := records.NewAuthorityGate(serving)
 	drillStartup(t, gate, f.ctx)
-	gated, err := NewSyntheticProtectedReadsGated(f.ctx, f.e.auth.Verifier, f.identity, f.service, f.fixture.readback, gate)
-	if err != nil {
-		t.Fatalf("gated composition: %v", err)
-	}
-	f.h = gated
+	gated, readStore := drillGatedStack(t, f.ctx, f, gate)
+	f.h, f.foreign = gated, gated
 	ff := &pp10ContinuityFixture{http: f, serving: serving, operator: operator, operatorTransport: operatorTransport, lineage: lineage, handoff: handoffService, pool: f.records, guarded: guarded, audit: f.e.st.DB, genesis: r.genesis, vk: r.vk}
+	ff.readStore = readStore
 	ff.counts = func() pp10AuditCounts { return pp10FixtureCounts(t, f) }
 	return ff
 }
@@ -230,7 +255,8 @@ func TestPP10ContinuityDrill(t *testing.T) {
 		{"Q-08", drillRowQ08Rollback},
 		{"Q-06", drillRowQ06RestoreCopy},
 		{"Q-06-BROAD", drillRowQ06RestoreCopyBroad},
-		{"Q-07", drillRowQ07CursorOrdering},
+		{"Q-07", drillRowQ07RestoredCursorOrdering},
+		{"Q-07-ROLLBACK", drillRowQ07RollbackCursorOrdering},
 		{"Q-20", drillRowQ20LineageCopies},
 		{"Q-24", drillRowQ24O1LineageCommit},
 		{"Q-29", drillRowQ29SharedControlCAS},
@@ -769,7 +795,12 @@ func drillRowQ06Copy(t *testing.T, r *drillRig, broad bool) string {
 	return "restored copy refused: sanitized 503 (copy markers at dump head vs AC head beyond); original-process and corrupted cursors refused; cursor-key ordering not instrumented"
 }
 
-func drillRowQ07CursorOrdering(t *testing.T, r *drillRig) string {
+// drillRowQ07RollbackCursorOrdering (Q-07-ROLLBACK) is the supplementary
+// data-directory rollback control: a valid pre-rollback L/A cursor and a
+// corrupted cursor both return identical sanitized refusals. It does not
+// instrument the consultation order or a restored-process mint; the accepted
+// Q-07 row (drillRowQ07RestoredCursorOrdering) does.
+func drillRowQ07RollbackCursorOrdering(t *testing.T, r *drillRig) string {
 	fx := newPP10DrillFixture(t, r, r.lineage)
 	drillSeedHolds(t, fx, 5)
 	surfaces := pp10AllSurfaces(t, fx)
@@ -1230,13 +1261,10 @@ func drillAttach(t *testing.T, r *drillRig, base *pp10ContinuityFixture, lineage
 	// client with a restarted nonce counter would be refused).
 	gate := records.NewAuthorityGate(base.serving)
 	drillStartup(t, gate, clone.ctx)
-	gated, err := NewSyntheticProtectedReadsGated(clone.ctx, clone.e.auth.Verifier, clone.identity, clone.service, clone.fixture.readback, gate)
-	if err != nil {
-		t.Fatalf("attach gated composition: %v", err)
-	}
-	clone.h = gated
-	clone.foreign = gated
+	gated, readStore := drillGatedStack(t, clone.ctx, clone, gate)
+	clone.h, clone.foreign = gated, gated
 	ff := &pp10ContinuityFixture{http: clone, serving: base.serving, operator: base.operator, lineage: lineage, handoff: base.handoff, pool: clone.records, guarded: base.guarded, audit: attachOwnerPool(t, r.copyURL, f.records), genesis: r.genesis, vk: r.vk}
+	ff.readStore = readStore
 	ff.counts = func() pp10AuditCounts { return pp10FixtureCounts(t, clone) }
 	return ff
 }
