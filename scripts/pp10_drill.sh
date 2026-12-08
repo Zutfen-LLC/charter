@@ -332,12 +332,28 @@ handle() {
       docker start "$PG" >/dev/null; wait_pg "$PG"
       log "$PG rolled back to the pre-revocation data directory ($SNAP)"
       ;;
-    dump)
-      python3 - "$W/markers/dump.payload" "$W/snaps/dump.custom" "$PGA" "$PGB" "$RUN_ID" <<'PY'
+    dump|q07l-dump)
+      # q07l-dump is the Q-07 supported logical-restore qualification arm: a
+      # strict dump of the restored-copy image itself (pgB:charter_copy) at
+      # the exact pre-revocation checkpoint, restored into a fresh database
+      # on the same already-bound pgB image (a supported logical replacement
+      # of the disposable copy, not a second serving image or credential).
+      local src_host src_db target_db restore_log
+      if [[ $name == q07l-* ]]; then
+        src_host=$PGB
+        src_db=charter_copy
+        target_db=charter_q07l
+        restore_log="$W/out/q07l-restore.log"
+      else
+        src_host=$PGA
+        src_db=charter
+        target_db=charter_copy
+        restore_log="$W/out/restore.log"
+      fi
+      python3 - "$W/markers/$name.payload" "$W/snaps/${name%%-*}.custom" "$src_host" "$src_db" "$PGB" "$RUN_ID" <<'PY'
 import json, re, subprocess, sys
 payload = json.load(open(sys.argv[1]))
-out = sys.argv[2]
-pga, pgb, run_id = sys.argv[3:6]
+out, src_host, src_db, pgb, run_id = sys.argv[2:7]
 if not re.fullmatch(r'[a-zA-Z0-9-]+', run_id):
     raise SystemExit('invalid drill identity')
 role_owner = f'pp10 archive fixture: {run_id}'
@@ -346,7 +362,7 @@ schema = payload['schema']
 if not re.fullmatch(r'[a-z_][a-z0-9_]*', schema):
     raise SystemExit('invalid fixture schema')
 with open(out, 'wb') as fh:
-    subprocess.run(['docker', 'exec', pga, 'pg_dump', '-U', 'charter', '-Fc', '-n', schema, 'charter'], stdout=fh, check=True)
+    subprocess.run(['docker', 'exec', src_host, 'pg_dump', '-U', 'charter', '-Fc', '-n', schema, src_db], stdout=fh, check=True)
 # Only named, non-login fixture roles can be referenced by migration ACLs.
 groups = ('charter_evidence_app', 'charter_workspace_app', 'charter_budget_app')
 for group in groups:
@@ -410,10 +426,10 @@ for role in payload['roles']:
     if probe.returncode:
         raise SystemExit('role authentication probe failed (diagnostic suppressed)')
 PY
-      docker exec "$PGB" psql -X -v ON_ERROR_STOP=1 -U charter -d charter -c 'DROP DATABASE IF EXISTS charter_copy' -q >/dev/null
-      docker exec "$PGB" psql -X -v ON_ERROR_STOP=1 -U charter -d charter -c 'CREATE DATABASE charter_copy OWNER charter' -q >/dev/null
-      docker exec -i "$PGB" pg_restore --exit-on-error -U charter -d charter_copy <"$W/snaps/dump.custom" >"$W/out/restore.log" 2>&1
-      log "schema archive restored to pgB:charter_copy with errors fatal"
+      docker exec "$PGB" psql -X -v ON_ERROR_STOP=1 -U charter -d charter -c "DROP DATABASE IF EXISTS $target_db" -q >/dev/null
+      docker exec "$PGB" psql -X -v ON_ERROR_STOP=1 -U charter -d charter -c "CREATE DATABASE $target_db OWNER charter" -q >/dev/null
+      docker exec -i "$PGB" pg_restore --exit-on-error -U charter -d "$target_db" <"$W/snaps/${name%%-*}.custom" >"$restore_log" 2>&1
+      log "schema archive restored to pgB:$target_db with errors fatal"
       ;;
     partition|measure-partition)
       docker network disconnect "$NET" "$AC" >/dev/null

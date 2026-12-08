@@ -111,6 +111,55 @@ docker() { printf '%s\n' "$*" >> "$W/calls"; }
                         self.assertNotIn(other, call)
                 self.assertTrue((root / f'markers/{marker}.done').is_file())
 
+    def test_q07l_dump_dumps_restored_copy_image_into_fresh_logical_database(self):
+        # The Q-07 supported logical-restore arm dumps the restored-copy image
+        # itself (pgB:charter_copy) at the checkpoint and restores into a
+        # fresh charter_q07l database on that same pgB image; the legacy dump
+        # arm must remain pinned to pgA:charter -> pgB:charter_copy.
+        source = SCRIPT.read_text()
+        function = source[source.index('handle() {'):source.index('\n# Build the AC binary first')]
+        expectations = {
+            'dump': ('fixture-pg-a', 'fixture-pg-b', 'charter ', 'charter_copy', 'snaps/dump.custom', 'out/restore.log'),
+            'q07l-dump': ('fixture-pg-b', 'fixture-pg-a', 'charter_copy', 'charter_q07l', 'snaps/q07l.custom', 'out/q07l-restore.log'),
+        }
+        for marker, (dump_host, other_host, dump_db, target_db, archive, restore_log) in expectations.items():
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as temporary:
+                root = Path(temporary)
+                for name in ('markers', 'snaps', 'out'):
+                    (root / name).mkdir()
+                (root / f'markers/{marker}.request').touch()
+                (root / f'markers/{marker}.payload').write_text('{"schema":"fixture","roles":[]}')
+                fake = root / 'docker'
+                fake.write_text('''#!/usr/bin/env python3
+import os, pathlib, sys
+root = pathlib.Path(os.environ['W'])
+args = sys.argv[1:]
+with (root / 'calls').open('a') as out: out.write(' '.join(args) + '\\n')
+if '-Atq' in args:
+    sys.stdin.read()
+    print('owned')
+''')
+                fake.chmod(0o700)
+                env = dict(os.environ, W=str(root), PGA='fixture-pg-a', PGB='fixture-pg-b', RUN_ID='fixture',
+                           PATH=f"{root}:{os.environ['PATH']}")
+                subprocess.run(['bash', '-c', 'set -euo pipefail\nlog() { :; }\n' + function + '\nhandle "$1"\n', 'marker-test', marker],
+                               env=env, capture_output=True, text=True, check=True)
+                calls = (root / 'calls').read_text().splitlines()
+                dump = [call for call in calls if 'pg_dump' in call]
+                restored = [call for call in calls if 'pg_restore' in call]
+                self.assertEqual(len(dump), 1, calls)
+                self.assertEqual(len(restored), 1, calls)
+                self.assertIn(dump_host, dump[0])
+                self.assertNotIn(other_host, dump[0])
+                self.assertIn(dump_db, dump[0])
+                self.assertTrue(any(f'CREATE DATABASE {target_db} OWNER charter' in call for call in calls), calls)
+                self.assertTrue(any(f'DROP DATABASE IF EXISTS {target_db}' in call for call in calls), calls)
+                self.assertIn(f'-d {target_db}', restored[0])
+                self.assertTrue((root / archive).is_file(), marker)
+                self.assertTrue((root / restore_log).is_file(), marker)
+                self.assertTrue((root / f'markers/{marker}.done').is_file(), marker)
+                self.assertFalse((root / f'markers/{marker}.request').exists(), marker)
+
     def test_failed_archive_restore_does_not_acknowledge(self):
         source = SCRIPT.read_text()
         function = source[source.index('handle() {'):source.index('\n# Build the AC binary first')]
