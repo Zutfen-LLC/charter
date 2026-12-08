@@ -61,6 +61,23 @@ func q11RequireDecision(t *testing.T, fx *pp10ContinuityFixture, table, order, a
 		scope += " AND " + reasonColumn + "=$5"
 		args = append(args, reason)
 	}
+	// The D-13 trigger stamps each allow row with the acknowledged
+	// authority tuple at the moment the row is written. A transition
+	// (approve) writes its decision row inside Phase 1 — before its own
+	// authority append and before the Phase-3 acknowledgment — so the
+	// stamped tuple is the pre-transition one; a non-appending operation
+	// (use/read/request) leaves the acknowledged tuple unchanged. Capturing
+	// the expected tuple before the operation is correct for both and
+	// keeps the check's strength: the row must bind exactly the tuple that
+	// was acknowledged when the decision was made.
+	var wantHead authority.HeadInfo
+	if outcome == "allow" {
+		h, err := fx.serving.Head(fx.http.ctx, tenant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantHead = h
+	}
 	before := pp10Count(t, fx, scope, args...)
 	operation()
 	if after := pp10Count(t, fx, scope, args...); after != before+1 {
@@ -84,12 +101,8 @@ func q11RequireDecision(t *testing.T, fx *pp10ContinuityFixture, table, order, a
 		t.Fatalf("Q-11 %s %s decision subject binding: reason=%s request=%s grant=%s (want %s/%s/%s)", table, action, gotReason, gotRequest, gotGrant, reason, wantRequest, wantGrant)
 	}
 	if outcome == "allow" {
-		head, err := fx.serving.Head(fx.http.ctx, tenant)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if gotPosition == nil || *gotPosition != int64(head.AuthorityHead) || !bytes.Equal(gotDigest, head.AuthorityHeadDigest[:]) {
-			t.Fatalf("Q-11 %s %s allow does not bind the exact acknowledged authority tuple: position=%v digest_match=%t", table, action, gotPosition, bytes.Equal(gotDigest, head.AuthorityHeadDigest[:]))
+		if gotPosition == nil || *gotPosition != int64(wantHead.AuthorityHead) || !bytes.Equal(gotDigest, wantHead.AuthorityHeadDigest[:]) {
+			t.Fatalf("Q-11 %s %s allow does not bind the exact acknowledged authority tuple: position=%v digest_match=%t", table, action, gotPosition, bytes.Equal(gotDigest, wantHead.AuthorityHeadDigest[:]))
 		}
 	}
 }
