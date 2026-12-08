@@ -729,6 +729,29 @@ func drillRowQ06Copy(t *testing.T, r *drillRig, broad bool) string {
 	// the exact state the replacement must reproduce.
 	cp := q06q11CaptureCheckpoint(t, r, copyFx, witnessSurfaces)
 	checkAck := cp.acked
+	// The checkpoint's completion-root null shape (NULL vs empty bytes),
+	// read back on the sole serving image at the pre-revocation
+	// checkpoint: the baseline the post-window marker check compares the
+	// copy against. The dump-time baseline of the original row is wrong
+	// here — the exclusive handoff grant advances the copy past the dump
+	// markers, so the checkpoint state and the dump state necessarily
+	// differ.
+	var cpRootNull bool
+	if err := copyFx.audit.QueryRow(copyFx.http.ctx, `SELECT completion_root IS NULL FROM synthetic_authority_position WHERE tenant_id=$1`, copyFx.http.e.tenant).Scan(&cpRootNull); err != nil {
+		t.Fatal(err)
+	}
+	// The checkpoint baseline must stay distinct from the dump-time
+	// baseline: the handoff grant advanced the sole serving image past the
+	// dump markers before the checkpoint was captured (and the
+	// acknowledged digest therefore covers a different authority record),
+	// so rebinding the post-window check to the checkpoint cannot
+	// degenerate to the dump-time comparison it corrects. The completion
+	// root is intentionally not part of this guard: it only changes on
+	// recovery completion, so it is legitimately equal at both baselines.
+	if cp.position <= dumpPos || cp.acked <= dumpAcked || bytes.Equal(cp.digest, dumpDigest) {
+		t.Fatalf("Q-06 pre-revocation checkpoint collapsed onto the dump-time baseline: dump=%d/%d checkpoint=%d/%d",
+			dumpPos, dumpAcked, cp.position, cp.acked)
+	}
 	// The positioned revocation(s) are appended by the copy — the only
 	// serving image and the only image authorized to append.
 	advances := uint64(1)
@@ -809,7 +832,12 @@ func drillRowQ06Copy(t *testing.T, r *drillRig, broad bool) string {
 	if err := copyFx.audit.QueryRow(copyFx.http.ctx, `SELECT completion_root IS NULL FROM synthetic_authority_position WHERE tenant_id=$1`, copyFx.http.e.tenant).Scan(&copyRootNull); err != nil {
 		t.Fatal(err)
 	}
-	if dumpRootNull != copyRootNull || !bytes.Equal(dumpDigest, copyDigest) || !bytes.Equal(dumpRoot, copyRoot) {
+	// The corrected post-window baseline is the pre-revocation checkpoint
+	// (q06q11ReplaceFromCheckpoint already proved the replaced image
+	// equals the checkpoint markers/digest/root): the refusal window must
+	// not have moved the copy's acknowledged digest, completion root or
+	// root-null shape from the checkpoint's.
+	if cpRootNull != copyRootNull || !bytes.Equal(cp.digest, copyDigest) || !bytes.Equal(cp.root, copyRoot) {
 		t.Fatal("Q-06 copy acknowledged digest or completion root shape/bytes changed")
 	}
 	h, err := copyFx.serving.Head(copyFx.http.ctx, copyFx.http.e.tenant)
