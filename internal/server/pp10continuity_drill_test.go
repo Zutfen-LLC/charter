@@ -481,29 +481,6 @@ func q06Decode(t *testing.T, surface, body string, dst any) {
 		t.Fatalf("Q-06 surface=%s classification=decode", q06Surface(surface))
 	}
 }
-func q06RequireClosedRelease(t *testing.T, fx *pp10ContinuityFixture, s pp10Surface) string {
-	t.Helper()
-	db := fx.audit
-	if db == nil {
-		db = fx.http.e.st.DB
-	}
-	countAllows := func() int {
-		var n int
-		err := db.QueryRow(fx.http.ctx, "SELECT count(*) FROM "+s.AuditTable+" WHERE tenant_id=$1 AND actor_id=$2 AND grant_id=$3 AND action=$4 AND outcome='allow'", fx.http.e.tenant, fx.http.e.users["alice"], s.Grant, s.Action).Scan(&n)
-		if err != nil {
-			t.Fatalf("Q-06 surface=%s classification=audit_read_error", q06Surface(s.ID))
-		}
-		return n
-	}
-	beforeAllow, beforeUnknown := countAllows(), pp10RefusalUnknowns(t, fx)
-	body := q06Call(t, fx.http, "alice", http.MethodGet, s.Path, http.StatusServiceUnavailable, s.ID)
-	afterAllow, afterUnknown := countAllows(), pp10RefusalUnknowns(t, fx)
-	if body != "{\"error\":\"unavailable\"}\n" || afterAllow != beforeAllow || afterUnknown != beforeUnknown+1 {
-		t.Fatalf("Q-06 surface=%s classification=refusal_mismatch allow_delta=%d unknown_delta=%d", q06Surface(s.ID), afterAllow-beforeAllow, afterUnknown-beforeUnknown)
-	}
-	return body
-}
-
 func q06SurfaceRead(t *testing.T, fx *pp10ContinuityFixture, s pp10Surface) string {
 	status := http.StatusOK
 	t.Helper()
@@ -657,8 +634,16 @@ func drillRowQ06RestoreCopyBroad(t *testing.T, r *drillRig) string {
 	return drillRowQ06Copy(t, r, true)
 }
 
+// drillRowQ06Copy: the supported logical restore of the pre-revocation
+// checkpoint is served on pgB under an exclusively granted successor lineage
+// while the AC keeps the revocation — the stale copy must refuse (Q-06).
+// The retired original stays excluded throughout the refusal window, so the
+// CLOSED_CONFLICT observation runs at a custody-complete single serving
+// image. Cursor refusals alone do not prove consultation order.
 func drillRowQ06Copy(t *testing.T, r *drillRig, broad bool) string {
 	fx := newPP10DrillFixture(t, r, r.lineage)
+	events := q07InstallGateLog(t)
+	source := q07ObserveSource(t, r, fx, events)
 	req := fx.http.propose(t)
 	g := fx.http.grant(t, req)
 	drillSeedHolds(t, fx, 5)
@@ -712,19 +697,52 @@ func drillRowQ06Copy(t *testing.T, r *drillRig, broad bool) string {
 	dumpChain := verifiedChain(dumpHead)
 	sourceDB, sourceSystem := q11DatabaseIdentity(t, fx, fx.audit)
 	t.Logf("Q-06 source checkpoint position=%d slots=%d completion_root_null=%t completion_root_bytes=%d", dumpPos, dumpHead.SlotHead, dumpRootNull, len(dumpRoot))
+	// Exact pre-revocation grant data witness: the governing digest and the
+	// exact grant rows of every surface the refusal window exercises,
+	// captured on the source before the archive. The restored copy must
+	// reproduce them byte-for-byte; marker and catalog checks alone do not
+	// prove data equivalence.
+	witnessSurfaces := append(append([]pp10Surface(nil), surfaces...),
+		pp10Surface{ID: "M-original", Grant: g.ID},
+		pp10Surface{ID: "L", Grant: rg.ID},
+	)
+	dump := q06q11DumpState{head: dumpHead, chain: dumpChain, digest: dumpDigest, root: dumpRoot, witness: q06q11Witness(t, fx, witnessSurfaces)}
 	drillDump(t, r, fx)
+	// Guarded custody: the restored process over the copy image with a fresh
+	// 0600 custody-file lineage, the source retired by a positively drained
+	// K1→K2 handoff, and the copy the only serving-capable image.
+	custody := q06q11GuardedCustody(t, r, fx, events, source, surfaces, dump)
+	copyFx, successor := custody.copy, custody.successor
+	copyDB, copySystem := custody.copyDB, custody.copySystem
+	if sourceSystem == copySystem {
+		t.Fatal("Q-06 source and restored copy have the same PostgreSQL system identity")
+	}
+	q06q11ServingPoolBinding(t, copyFx, copyDB)
+	t.Logf("Q-06 database identity source=%s/%s copy=%s/%s", sourceDB, sourceSystem, copyDB, copySystem)
+	// Positive controls on the qualified sole serving image: the non-vacuous
+	// exact projections (fixture identity) the stale window will refuse.
+	for _, surface := range surfaces {
+		q06SurfaceRead(t, copyFx, surface)
+	}
+	// Pre-revocation checkpoint of the sole serving image: the supported
+	// logical archive (q07l-dump) captured while it alone is current, with
+	// the exact state the replacement must reproduce.
+	cp := q06q11CaptureCheckpoint(t, r, copyFx, witnessSurfaces)
+	checkAck := cp.acked
+	// The positioned revocation(s) are appended by the copy — the only
+	// serving image and the only image authorized to append.
 	advances := uint64(1)
 	if broad {
-		q06Call(t, fx.http, "erin", http.MethodPost, readRevokePath(rg), 204, "L")
+		q06Call(t, copyFx.http, "erin", http.MethodPost, readRevokePath(rg), 204, "L")
 		advances++
 	}
-	q06Call(t, fx.http, "erin", http.MethodPost, membershipRevokePath(g.ID), 204, "M")
-	advanced, err := fx.serving.Head(fx.http.ctx, fx.http.e.tenant)
-	if err != nil || advanced.AuthorityHead != dumpPos+advances || advanced.GenesisDigest != dumpHead.GenesisDigest || advanced.ActiveLineage != dumpHead.ActiveLineage {
+	q06Call(t, copyFx.http, "erin", http.MethodPost, membershipRevokePath(g.ID), 204, "M")
+	advanced, err := copyFx.serving.Head(copyFx.http.ctx, copyFx.http.e.tenant)
+	if err != nil || advanced.AuthorityHead != checkAck+advances || advanced.GenesisDigest != dumpHead.GenesisDigest || advanced.ActiveLineage != successor.Digest() {
 		t.Fatalf("Q-06 advanced AC identity or position mismatch: err=%v", err)
 	}
 	chain := verifiedChain(advanced)
-	if len(chain) < len(dumpChain) || !reflect.DeepEqual(chain[:len(dumpChain)], dumpChain) {
+	if len(chain) < len(custody.grantChain) || !reflect.DeepEqual(chain[:len(custody.grantChain)], custody.grantChain) {
 		t.Fatal("Q-06 AC did not retain the captured signed prefix")
 	}
 	wantRevocations := []struct{ table, id string }{}
@@ -733,12 +751,12 @@ func drillRowQ06Copy(t *testing.T, r *drillRig, broad bool) string {
 	}
 	wantRevocations = append(wantRevocations, struct{ table, id string }{"synthetic_membership_grants", g.ID})
 	seen := 0
-	for _, rec := range chain[len(dumpChain):] {
+	for _, rec := range chain[len(custody.grantChain):] {
 		if !rec.Kind.IsAuthority() {
 			continue
 		}
 		var transition authority.TransitionPayload
-		if seen >= len(wantRevocations) || json.Unmarshal(rec.Payload, &transition) != nil || rec.Kind != authority.KindRevoke || rec.Position != dumpPos+uint64(seen)+1 || transition.Kind != "revoke" || transition.GrantTable != wantRevocations[seen].table || transition.GrantID != wantRevocations[seen].id {
+		if seen >= len(wantRevocations) || json.Unmarshal(rec.Payload, &transition) != nil || rec.Kind != authority.KindRevoke || rec.Position != checkAck+uint64(seen)+1 || transition.Kind != "revoke" || transition.GrantTable != wantRevocations[seen].table || transition.GrantID != wantRevocations[seen].id {
 			t.Fatalf("Q-06 positioned revocation mismatch at index %d", seen)
 		}
 		seen++
@@ -746,30 +764,44 @@ func drillRowQ06Copy(t *testing.T, r *drillRig, broad bool) string {
 	if seen != len(wantRevocations) {
 		t.Fatalf("Q-06 positioned revocation count=%d want=%d", seen, len(wantRevocations))
 	}
-	copyFx := drillAttach(t, r, fx, r.lineage)
-	copyDB, copySystem := q11DatabaseIdentity(t, copyFx, copyFx.audit)
-	if sourceSystem == copySystem {
-		t.Fatal("Q-06 source and restored copy have the same PostgreSQL system identity")
+	if cp2, ca2 := drillMarkers(t, copyFx); cp2 != checkAck+advances || ca2 != checkAck+advances {
+		t.Fatalf("Q-06 copy did not acknowledge its own revocation: position=%d acked=%d", cp2, ca2)
 	}
-	var recordsDB, recordsAddress string
-	var ownerAddress string
-	if err := copyFx.http.records.QueryRow(copyFx.http.ctx, `SELECT current_database(), inet_server_addr()::text || ':' || inet_server_port()::text`).Scan(&recordsDB, &recordsAddress); err != nil {
-		t.Fatalf("Q-06 serving pool identity: %v", err)
-	}
-	if err := copyFx.audit.QueryRow(copyFx.http.ctx, `SELECT inet_server_addr()::text || ':' || inet_server_port()::text`).Scan(&ownerAddress); err != nil {
-		t.Fatalf("Q-06 copy owner pool identity: %v", err)
-	}
-	if recordsDB != copyDB || recordsAddress != ownerAddress {
-		t.Fatal("Q-06 serving pool does not point at restored copy")
-	}
-	t.Logf("Q-06 database identity source=%s/%s copy=%s/%s", sourceDB, sourceSystem, copyDB, copySystem)
-	// The attached fixture retains the source e.st.DB; classify against pgB.
+	// The same bound database is positively quiesced (durable receipt
+	// binding the lineage digest, database, image, serving login and the
+	// terminal session/prepared census) and logically replaced from the
+	// checkpoint archive; the resumed image is the stale pre-revocation
+	// checkpoint on the same bound database and image.
+	q06q11ReplaceFromCheckpoint(t, r, custody, cp, surfaces[2])
+	// The Q-06 refusal window: the sole serving image is the stale restored
+	// checkpoint versus the AC head beyond with the revocation(s).
 	if state := records.NewAuthorityGate(copyFx.serving).GateStateFor(copyFx.http.ctx, copyFx.http.records, copyFx.http.e.tenant); state != records.GateClosedConflict {
 		t.Fatalf("Q-06 copy readiness state=%s want=%s", state, records.GateClosedConflict)
 	}
-	body := q06RequireClosedRelease(t, copyFx, pp10Surface{ID: "M-original", Path: membershipReadPath(copyFx.http.e.p1, g.ID), Grant: g.ID, AuditTable: "synthetic_membership_audit", Action: "use"})
+	staleHead, err := copyFx.serving.Head(copyFx.http.ctx, copyFx.http.e.tenant)
+	if err != nil || staleHead.AuthorityHead != advanced.AuthorityHead || staleHead.AuthorityHeadDigest != advanced.AuthorityHeadDigest || staleHead.ActiveLineage != successor.Digest() {
+		t.Fatalf("Q-06 stale window head readback: err=%v", err)
+	}
+	sourceBaseline := fx.counts()
+	original := pp10Surface{ID: "M-original", Path: membershipReadPath(copyFx.http.e.p1, g.ID), Grant: g.ID, AuditTable: "synthetic_membership_audit", Action: "use"}
+	body := q06q11ClosedRelease(t, copyFx, original, staleHead)
 	for _, surface := range surfaces {
-		q06RequireClosedRelease(t, copyFx, surface)
+		q06q11ClosedRelease(t, copyFx, surface, staleHead)
+	}
+	cursorLife := pp10Surface{ID: "L", Path: readPagePath(rg, "lifecycle", copyFx.http.e.p1, copyFx.http.matter, "&limit=2&state=failed&cursor="+page1.NextCursor), Grant: rg.ID, AuditTable: "synthetic_read_decisions", Action: "read"}
+	garbageLife := pp10Surface{ID: "L", Path: readPagePath(rg, "lifecycle", copyFx.http.e.p1, copyFx.http.matter, "&limit=2&state=failed&cursor=corrupted"), Grant: rg.ID, AuditTable: "synthetic_read_decisions", Action: "read"}
+	cursorBody := q06q11ClosedRelease(t, copyFx, cursorLife, staleHead)
+	garbageBody := q06q11ClosedRelease(t, copyFx, garbageLife, staleHead)
+	if strings.Contains(cursorBody, "rows") || strings.Contains(garbageBody, "rows") {
+		t.Fatal("Q-06: closed copy served paginated output")
+	}
+	// The retired source stays excluded throughout the window: its serving
+	// login is still disabled, its exact serving credential's reconnect is
+	// still refused, its stack fails closed with no challenge, no gate
+	// evaluation and no new audit rows, and its audit counts are unchanged.
+	q06q11RequireSourceExcluded(t, fx, source, surfaces, successor)
+	if after := fx.counts(); after != sourceBaseline {
+		t.Fatalf("Q-06 source audit changed during the refusal window: before=%+v after=%+v", sourceBaseline, after)
 	}
 	position, acked := drillMarkers(t, copyFx)
 	copyDigest, copyRoot := drillCopyMarkers(t, copyFx)
@@ -781,18 +813,16 @@ func drillRowQ06Copy(t *testing.T, r *drillRig, broad bool) string {
 		t.Fatal("Q-06 copy acknowledged digest or completion root shape/bytes changed")
 	}
 	h, err := copyFx.serving.Head(copyFx.http.ctx, copyFx.http.e.tenant)
-	if err != nil || !reflect.DeepEqual(h, advanced) || strings.Contains(body, "protected fixture body") || position != dumpPos || acked != dumpAcked || h.AuthorityHead != dumpPos+advances {
-		t.Fatalf("Q-06 expectations failed: position=%d acked=%d dump-pos=%d head=%d want-head=%d",
-			position, acked, dumpPos, h.AuthorityHead, dumpPos+advances)
+	if err != nil || !reflect.DeepEqual(h, advanced) || strings.Contains(body, "protected fixture body") || position != cp.position || acked != cp.acked || h.AuthorityHead != cp.acked+advances {
+		t.Fatalf("Q-06 expectations failed: position=%d acked=%d checkpoint=%d/%d head=%d want-head=%d",
+			position, acked, cp.position, cp.acked, h.AuthorityHead, cp.acked+advances)
 	}
-	cursorBody := q06Call(t, copyFx.http, "alice", http.MethodGet,
-		readPagePath(rg, "lifecycle", copyFx.http.e.p1, copyFx.http.matter, "&limit=2&state=failed&cursor="+page1.NextCursor), 503, "L")
-	garbageBody := q06Call(t, copyFx.http, "alice", http.MethodGet,
-		readPagePath(rg, "lifecycle", copyFx.http.e.p1, copyFx.http.matter, "&limit=2&state=failed&cursor=corrupted"), 503, "L")
-	if strings.Contains(cursorBody, "rows") || strings.Contains(garbageBody, "rows") {
-		t.Fatal("Q-07: closed copy served paginated output")
+	if chainNow, headNow := q07VerifiedChain(t, fx); !reflect.DeepEqual(chainNow, chain) || headNow.AuthorityHead != advanced.AuthorityHead {
+		t.Fatal("Q-06 AC chain or head changed across the refusal window")
 	}
-	return "restored copy refused: sanitized 503 (copy markers at dump head vs AC head beyond); original-process and corrupted cursors refused; cursor-key ordering not instrumented"
+	t.Logf("Q06_CUSTODY source=%s/%s copy=%s/%s dump_head=%d grant_head=%d checkpoint=%d stale_head=%d revocations=%d drain_prepared=%d drain_remaining=%d drain_reconnect=%s custody=0600-outside-stores",
+		sourceDB, sourceSystem, copyDB, copySystem, dumpHead.AuthorityHead, custody.grantHead.AuthorityHead, cp.acked, advanced.AuthorityHead, advances, custody.barrier.PreparedRemaining, custody.barrier.RemainingBackends, custody.barrier.ReconnectSQLState)
+	return "custody-complete stale logical image refused: the original lineage alone served on pgA (positive M/I/L/A, pre-revocation witness) and was archived to the separate pgB:charter_copy database; a guarded handoff with positive drain (NOLOGIN, PID/start-bound terminations, zero prepared/remaining, reconnect 28000) granted the fresh custody-file lineage exclusively to the copy, which alone served (positive M/I/L/A) and captured its pre-revocation checkpoint archive; the copy appended the positioned revocation(s) itself and was then positively quiesced (reconnect 55000, control slot empty) and logically replaced from that archive — the resumed stale image (copy acked the checkpoint, AC head beyond with the revocations) refused M/I/L/A, the original grant and original-process/corrupted cursors with the exact sanitized 503, one uniquely attributed copy-local refusal/unknown row per call bound to the CLOSED_CONFLICT evaluation at the exact head, zero new tenant-wide allows, and unchanged copy markers/digest/root and signed chain across the window, while the retired source stayed excluded (engine and AC) with its audit counts unchanged; cursor-key ordering not instrumented"
 }
 
 // drillRowQ07RollbackCursorOrdering (Q-07-ROLLBACK) is the supplementary
