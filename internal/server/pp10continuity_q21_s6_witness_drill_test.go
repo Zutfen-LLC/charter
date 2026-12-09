@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/Zutfen-LLC/charter/internal/authority"
+	"github.com/Zutfen-LLC/charter/internal/records"
 	"github.com/Zutfen-LLC/charter/internal/recovery"
 )
 
@@ -30,10 +31,17 @@ func drillQ21S6Witness(t *testing.T, rig *drillRig) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cap := pp10CompleteEmptyRecovery(t, fx, svc, rid, gen)
+	var barrier pp10BarrierReceipt
+	cap := pp10CompleteEmptyRecovery(t, fx, svc, rid, gen, &barrier)
 	if err := svc.Attest(ctx, tenant, rid, gen); err != nil {
 		t.Fatal(err)
 	}
+	// Fixture bootstrap can already have a handoff completion audit. Freeze
+	// the pre-S6 total, and still require the unique receipt's exact audit.
+	auditTotal := func() int {
+		return pp10RowCount(t, fx, `SELECT count(*) FROM synthetic_recovery_audit WHERE tenant_id=$1 AND action='completion'`, tenant)
+	}
+	auditBeforeS6 := auditTotal()
 	seamCalls := 0
 	recovery.CompleteFault = func() bool { seamCalls++; return true }
 	defer func() { recovery.CompleteFault = nil }()
@@ -112,12 +120,18 @@ func drillQ21S6Witness(t *testing.T, rig *drillRig) string {
 		if string(recorded) != string(att.Digest[:]) || string(receipt) != string(cp.ReceiptDigest[:]) || string(root) != string(cp.NewRoot[:]) || string(detail) != string(receipt) || authority.CompletionReceiptDigest(tuple) != cp.ReceiptDigest || authority.FoldRoot(cp.PriorRoot, tuple) != cp.NewRoot || pos != att.Position || ack != att.Position || string(ackDigest) != string(recorded) || string(ackRoot) != string(root) {
 			t.Fatal("S6 committed receipt/root/position/audit bytes mismatch")
 		}
-		if pp10RowCount(t, fx, `SELECT count(*) FROM synthetic_control_acknowledgments WHERE tenant_id=$1 AND kind='recovery_attestation'`, tenant) != 1 || pp10RowCount(t, fx, `SELECT count(*) FROM synthetic_recovery_audit WHERE tenant_id=$1 AND action='completion'`, tenant) != 1 {
-			t.Fatal("S6 receipt or audit is not unique")
+		if n := pp10RowCount(t, fx, `SELECT count(*) FROM synthetic_control_acknowledgments WHERE tenant_id=$1 AND kind='recovery_attestation'`, tenant); n != 1 {
+			t.Fatalf("expected one recovery attestation receipt, got %d", n)
+		}
+		if n := auditTotal(); n != auditBeforeS6+1 {
+			t.Fatalf("expected exactly one new completion audit: before=%d after=%d", auditBeforeS6, n)
 		}
 		return cp
 	}
 	expected := readPG()
+	if state := records.NewAuthorityGate(fx.serving).GateStateFor(ctx, fx.guarded, tenant); state == records.GateOpenCurrent {
+		t.Fatal("guarded readiness opened before completion")
+	}
 	replayClosedSurfaces(t, fx, surfaces)
 	t.Logf("Q21_S6_PREAPPEND attestation_position=%d slot=%d generation=%d exact_pg_tuple=true exact_audit=true active_owner=true completion_absent=true", att.Position, priorHead.SlotHead, gen)
 
@@ -150,6 +164,7 @@ func drillQ21S6Witness(t *testing.T, rig *drillRig) string {
 		}
 		t.Logf("Q21_S6_RETRY retry=%d slot=%d exact_terminal=true exact_pg_tuple=true owner_cleared=true no_duplicates=true", i, head.SlotHead)
 	}
+	pp10ReopenAfterQualification(t, fx, barrier)
 	for _, surface := range surfaces {
 		pp10SurfaceRead(t, fx, surface, 200)
 	}
