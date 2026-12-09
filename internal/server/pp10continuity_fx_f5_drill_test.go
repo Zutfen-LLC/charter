@@ -1558,11 +1558,16 @@ type fxF5Session struct {
 	Outcome       string
 }
 
+// fxF5Sessions censuses client-credential sessions only: backend_type
+// 'client backend'. Replication and background workers (e.g. the
+// replica-topology walsender running under the owner role, observed as a
+// NULL-database NULL-state session on attempt 3 of Q-FX-APPROVE-ROLLBACK)
+// are infrastructure, not credential sessions, and are excluded.
 func fxF5Sessions(t *testing.T, ctx context.Context, db *pgxpool.Pool, roleNames, apps []string) []fxF5Session {
 	t.Helper()
 	rows, err := db.Query(ctx, `SELECT pid,backend_start,coalesce(datname,''),usename,application_name,
 		coalesce(state,''),xact_start IS NOT NULL FROM pg_stat_activity
-		WHERE pid<>pg_backend_pid() AND (usename=ANY($1::text[]) OR application_name=ANY($2::text[])) ORDER BY pid`, roleNames, apps)
+		WHERE pid<>pg_backend_pid() AND backend_type='client backend' AND (usename=ANY($1::text[]) OR application_name=ANY($2::text[])) ORDER BY pid`, roleNames, apps)
 	fxF5Must(t, err)
 	defer rows.Close()
 	out := []fxF5Session{}
