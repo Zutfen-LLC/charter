@@ -385,7 +385,11 @@ func f8PreservationRow(t *testing.T, r *drillRig) string {
 	if err := svc.Complete(target.http.ctx, target.http.e.tenant, id, generation); err != nil {
 		t.Fatal(err)
 	}
-	pp10AssertCompletedRecovery(t, target, id, generation, capture.Gap)
+	// v4 stage 5: K2 is still ungranted at S6/completion, so the
+	// completed-recovery assertion uses the stage-appropriate
+	// CLOSED_LINEAGE gate expectation; OPEN_CURRENT is required later,
+	// only after the target acknowledges the handoff grant (below).
+	pp10AssertCompletedRecoveryAtGate(t, target, id, generation, capture.Gap, records.GateClosedLineage)
 	check("S6 and completion")
 	f8RequireChainPrefix(t, target, terminalChain)
 
