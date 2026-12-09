@@ -13,6 +13,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -29,10 +31,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// F8 cleanup is local to the test-owned SQL objects. The controller owns and
-// verifies Docker resources; this value does not assert that teardown ran.
-const f8CleanupContract = `{"version":1,"test_owned":["witness_triggers","witness_function","witness_sequence"],"controller_owned":["containers","network","volumes"],"partial_setup":"per_resource_t_cleanup"}`
-
 func init() {
 	pp10DrillExtensions = append(pp10DrillExtensions, struct {
 		id string
@@ -43,12 +41,55 @@ func init() {
 // The row must fail closed until all three cells are implemented. In
 // particular, never attach the accepted Q-16 K1 copy as a serving stack.
 func f8PreservationRow(t *testing.T, r *drillRig) string {
-	t.Logf("F8_CLEANUP_CONTRACT %s", f8CleanupContract)
+	// Registered first so it runs last (LIFO). Machine-readable custody
+	// contract naming the test-owned SQL objects; Docker resources stay
+	// controller-side and runtime cleanup is controller-proven per
+	// execution/SOP-fx-run.md — this row does not claim teardown ran.
+	var acObserver *f8ACObserver
+	t.Cleanup(func() {
+		contract := map[string]any{
+			"version": "pp10-fx-custody-v1", "row_id": "Q-FX-PRESERVATION",
+			"producer_sha":     os.Getenv("PP10_PRODUCER_SHA"),
+			"test_owned":       []string{"witness_triggers", "witness_function", "witness_sequence"},
+			"controller_owned": []string{"containers", "network", "volumes"},
+			"partial_setup":    "per_resource_t_cleanup",
+			"namespace":        "controller-must-bind",
+			"cleanup_proven":   false, "test_failed": t.Failed(),
+			"controller_obligations": []string{"capture-exact-owned-acquisitions", "preserve-and-hash-evidence", "remove-only-exact-owned-resources", "verify-each-runtime-absence", "fail-closed-on-unknown"},
+		}
+		if acObserver != nil {
+			acObserver.mu.Lock()
+			decodeErr := acObserver.decodeErr
+			acObserver.mu.Unlock()
+			if decodeErr != nil {
+				t.Errorf("F8 AC observer request decode error: %v", decodeErr)
+			}
+		}
+		raw, err := json.MarshalIndent(contract, "", "  ")
+		if err == nil && r.results != "" {
+			path := filepath.Join(filepath.Dir(r.results), "custody-q-fx-preservation.json")
+			f, ferr := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+			if ferr == nil {
+				_, err = f.Write(append(raw, '\n'))
+				if cerr := f.Close(); err == nil {
+					err = cerr
+				}
+			} else {
+				err = ferr
+			}
+		}
+		if err == nil {
+			t.Logf("F8_CLEANUP_CONTRACT %s", raw)
+		} else {
+			t.Errorf("F8 custody contract artifact: %v", err)
+		}
+	})
 	// Q-16-ac.01: wrap the shared rig transport before any AC client is
 	// constructed, so every serving K1/K2 and operator append attempt is
 	// observed. Docker namespaced resources stay controller-side; this
 	// observes only the AC requests this test process issues.
 	observer := f8ObserveACAppends(t, r)
+	acObserver = observer
 	source := newPP10DrillFixture(t, r, r.lineage)
 	surfaces := pp10AllSurfaces(t, source)
 	pp10SeedPreservationWitness(t, source)
@@ -146,7 +187,12 @@ func f8PreservationRow(t *testing.T, r *drillRig) string {
 	check("installed witnesses")
 	for _, s := range surfaces {
 		check("before stale " + s.ID)
+		staleHead, staleChain := f8Chain(t, source)
 		f8RequireNoAppendAttempts(t, observer, "stale "+s.ID, func() { drillRequireClosedRelease(t, source, s) })
+		staleHeadAfter, staleChainAfter := f8Chain(t, source)
+		if !reflect.DeepEqual(staleChain, staleChainAfter) || !reflect.DeepEqual(staleHeadAfter, staleHead) {
+			t.Fatal("F8 stale window changed the signed chain")
+		}
 		check("after stale " + s.ID)
 	}
 
@@ -167,7 +213,12 @@ func f8PreservationRow(t *testing.T, r *drillRig) string {
 	pp10RequireGateState(t, source, records.GateRecoveryPending)
 	for _, s := range surfaces {
 		check("before admitted " + s.ID)
+		admHead, admChain := f8Chain(t, source)
 		f8RequireNoAppendAttempts(t, observer, "admitted "+s.ID, func() { drillRequireClosedRelease(t, source, s) })
+		admHeadAfter, admChainAfter := f8Chain(t, source)
+		if !reflect.DeepEqual(admChain, admChainAfter) || !reflect.DeepEqual(admHeadAfter, admHead) {
+			t.Fatal("F8 admitted window changed the signed chain")
+		}
 		check("after admitted " + s.ID)
 	}
 	check("before source barrier")
@@ -412,9 +463,10 @@ type f8ACAttempt struct {
 // and never alters request bytes or routing. Serving-nonce discipline during
 // a held window is asserted by the zero-append gate-request windows.
 type f8ACObserver struct {
-	mu       sync.Mutex
-	base     http.RoundTripper
-	attempts []f8ACAttempt
+	mu        sync.Mutex
+	base      http.RoundTripper
+	attempts  []f8ACAttempt
+	decodeErr error
 }
 
 // f8ObserveACAppends installs the observer on the rig transport and restores
@@ -437,7 +489,15 @@ func (o *f8ACObserver) RoundTrip(request *http.Request) (*http.Response, error) 
 	}
 	request.Body = io.NopCloser(bytes.NewReader(body))
 	var appendRequest authority.AppendRequest
-	_ = json.Unmarshal(body, &appendRequest)
+	if uerr := json.Unmarshal(body, &appendRequest); uerr != nil {
+		// Non-AC payloads classify as zero-valued gate attempts (fail-closed
+		// downstream); the decode error itself is surfaced at cleanup.
+		o.mu.Lock()
+		if o.decodeErr == nil {
+			o.decodeErr = uerr
+		}
+		o.mu.Unlock()
+	}
 	attempt := f8ACAttempt{Path: request.URL.Path, Kind: string(appendRequest.Kind), Tenant: appendRequest.TenantID, Class: "gate"}
 	if appendRequest.Admission != nil {
 		attempt.Class = "authorized"
