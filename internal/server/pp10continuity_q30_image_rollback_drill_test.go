@@ -326,6 +326,7 @@ func drillQ30ImageRollback(t *testing.T, rig *drillRig) string {
 	// synthetic_recovery_steps, keyed by historical attestation position.
 	// Reject even a partially matching or orphaned AC bridge/prepare.
 	oldTerminal := oldChain[len(oldChain)-1]
+	oldBridgeStepID := fmt.Sprintf("historical-bridge-%020d", oldAtt.Position)
 	bridgeEntries, bridgePrepares := 0, 0
 	for _, rec := range restoredChain {
 		switch rec.Kind {
@@ -354,21 +355,38 @@ func drillQ30ImageRollback(t *testing.T, rig *drillRig) string {
 			if p.Operation != "historical_bridge" {
 				continue
 			}
+			// Fail closed: a historical_bridge prepare whose step identity is
+			// derived from the old attestation position binds the old
+			// completion even when Affected is absent, null or malformed.
+			if p.StepID == oldBridgeStepID {
+				bridgePrepares++
+				continue
+			}
 			var source struct {
-				Position uint64           `json:"attestation_position"`
-				Digest   authority.Digest `json:"attestation_digest"`
+				Position uint64                                    `json:"attestation_position"`
+				Digest   authority.Digest                          `json:"attestation_digest"`
+				Bridge   authority.HistoricalCompletionBridgeEntry `json:"bridge"`
 			}
 			if json.Unmarshal(p.Affected, &source) != nil {
-				t.Fatal("malformed historical bridge prepare")
+				// Ambiguous Affected shape on a historical_bridge prepare is
+				// superseding evidence, not absence.
+				bridgePrepares++
+				continue
 			}
-			if source.Position == oldAtt.Position || source.Digest == oldAtt.Digest {
+			// Required, nonzero and mutually consistent top-level and nested
+			// identities; any deviation is ambiguous evidence and counts.
+			if source.Position == 0 || source.Position != source.Bridge.AttestationPosition || source.Digest != source.Bridge.AttestationDigest {
+				bridgePrepares++
+				continue
+			}
+			if source.Position == oldAtt.Position || source.Digest == oldAtt.Digest ||
+				source.Bridge.AttestationPosition == oldAtt.Position || source.Bridge.AttestationDigest == oldAtt.Digest {
 				bridgePrepares++
 			}
 		}
 	}
 	var localBridgeSteps int
-	stepID := fmt.Sprintf("historical-bridge-%020d", oldAtt.Position)
-	if err := obs.QueryRow(ctx, `SELECT count(*) FROM synthetic_recovery_steps WHERE tenant_id=$1 AND step_id=$2`, tenant, stepID).Scan(&localBridgeSteps); err != nil {
+	if err := obs.QueryRow(ctx, `SELECT count(*) FROM synthetic_recovery_steps WHERE tenant_id=$1 AND step_id=$2`, tenant, oldBridgeStepID).Scan(&localBridgeSteps); err != nil {
 		t.Fatal(err)
 	}
 	if bridgeEntries != 0 || bridgePrepares != 0 || localBridgeSteps != 0 {
