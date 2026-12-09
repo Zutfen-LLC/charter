@@ -12,7 +12,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"reflect"
+	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/Zutfen-LLC/charter/internal/authority"
@@ -460,15 +464,101 @@ var f9TeardownContract = struct {
 	Recovery:     "If the supervising controller is killed, a later human may resume only from the private preflight and acquisition records after verifying controller/driver termination and the same base inode; a stale timestamp or matching basename alone is not ownership. If `RUN_ID` or provenance cannot be uniquely established, retain the material and escalate rather than deleting it. No physical attempt or absence result is asserted by this document.",
 }
 
-func drillFXRevokeRedrive(t *testing.T, rig *drillRig) string {
+// Emit before the first row fixture is acquired. The driver has already
+// provisioned its infrastructure; its preflight and partial-setup procedure
+// remain controller obligations, including when this row never starts.
+func f9EmitTeardownContract(t *testing.T, rig *drillRig) {
+	t.Helper()
+	out := filepath.Dir(rig.results)
+	manifestBytes, err := os.ReadFile(filepath.Join(out, "source-manifest.json"))
+	if err != nil {
+		t.Fatalf("F9 source manifest: %v", err)
+	}
+	var manifest struct {
+		SourceDirectory string `json:"source_directory"`
+		ProducerSHA     string `json:"producer_sha"`
+	}
+	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+		t.Fatalf("F9 source manifest decoding: %v", err)
+	}
+	source := manifest.SourceDirectory
+	runID := strings.TrimPrefix(filepath.Base(source), "source-")
+	if !filepath.IsAbs(source) || filepath.Clean(source) != source || filepath.Base(source) != "source-"+runID || !regexp.MustCompile(`^[0-9]{8}T[0-9]{6}Z-[0-9]+-[0-9a-f]{16}$`).MatchString(runID) || manifest.ProducerSHA != os.Getenv("PP10_PRODUCER_SHA") {
+		t.Fatal("F9 source manifest has invalid attempt identity")
+	}
+	ownership, err := os.ReadFile(filepath.Join(out, "volume-ownership.txt"))
+	if err != nil {
+		t.Fatalf("F9 volume ownership: %v", err)
+	}
+	wantOwnership := fmt.Sprintf("volume pp10-%s-pga pp10-run=%s\nvolume pp10-%s-pgb pp10-run=%s\n", runID, runID, runID, runID)
+	if string(ownership) != wantOwnership {
+		t.Fatal("F9 volume ownership does not match attempt")
+	}
+	type resource struct {
+		Kind       string `json:"kind"`
+		Name       string `json:"name"`
+		PostRun    string `json:"post_run_assertion"`
+		Obligation string `json:"teardown_obligation"`
+	}
+	var resources []resource
+	for _, entry := range []struct{ kind, env string }{
+		{"network", "PP10_DRILL_NET_NAME"}, {"container", "PP10_DRILL_PGA_NAME"},
+		{"container", "PP10_DRILL_PGB_NAME"}, {"container", "PP10_DRILL_AC_NAME"},
+		{"container", "PP10_DRILL_GO_NAME"},
+	} {
+		name := os.Getenv(entry.env)
+		if !regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`).MatchString(name) {
+			t.Fatalf("F9 missing or invalid resource name: %s", entry.env)
+		}
+		resources = append(resources, resource{entry.kind, name, "absent in fresh successful Docker inventory", "controller removes only after verifying pp10-run label equals attempt_id"})
+	}
+	for _, suffix := range []string{"pga", "pgb"} {
+		resources = append(resources, resource{"volume", "pp10-" + runID + "-" + suffix, "absent in fresh successful Docker inventory", "controller removes only after verifying pp10-run label equals attempt_id"})
+	}
+	base := filepath.Dir(source)
+	for _, prefix := range []string{"attempt-", "private-", "acstore-", "source-"} {
+		resources = append(resources, resource{"host_path", filepath.Join(base, prefix+runID), "absent by fresh lstat and parent listing", "controller preserves evidence and removes only identity-verified owned path per procedure"})
+	}
+	resources = append(resources, resource{"table", "f9_owned_marker", "absent from the pending-image fixture schema", "row cleanup drops table and reads back absence"})
+	contract, err := json.MarshalIndent(struct {
+		AttemptID string     `json:"attempt_id"`
+		Resources []resource `json:"resources"`
+		InProcess []string   `json:"in_process_teardown_obligations"`
+		Procedure any        `json:"controller_procedure"`
+	}{runID, resources, []string{"disarm each serving transport", "clear records.TransitionFault", "drop f9_owned_marker and verify absence"}, f9TeardownContract}, "", "  ")
+	if err != nil {
+		t.Fatalf("F9 teardown contract encoding: %v", err)
+	}
+	contract = append(contract, '\n')
+	path := filepath.Join(out, "contract-"+runID+".json")
+	file, err := os.CreateTemp(out, ".f9-contract-*.tmp")
+	if err != nil {
+		t.Fatalf("F9 teardown contract create: %v", err)
+	}
+	defer os.Remove(file.Name())
+	_, writeErr := file.Write(contract)
+	closeErr := file.Close()
+	if writeErr != nil || closeErr != nil {
+		t.Fatalf("F9 teardown contract write: write=%v close=%v", writeErr, closeErr)
+	}
+	// Publish a complete file without replacing an existing attempt artifact.
+	if err := os.Link(file.Name(), path); err != nil {
+		t.Fatalf("F9 teardown contract publish: %v", err)
+	}
 	t.Cleanup(func() {
-		contract, err := json.Marshal(f9TeardownContract)
-		if err != nil {
-			t.Errorf("F9 teardown contract encoding: %v", err)
-			return
+		actual, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(actual, contract) {
+			t.Errorf("F9 emitted teardown contract readback mismatch: %v", err)
+		}
+		if records.TransitionFault != nil {
+			t.Error("F9 transition fault remained armed after cleanup")
 		}
 		t.Logf("F9_TEARDOWN_PREREQUISITE %s", contract)
 	})
+}
+
+func drillFXRevokeRedrive(t *testing.T, rig *drillRig) string {
+	f9EmitTeardownContract(t, rig)
 	// A third, isolated tenant calibrates the very same audit observer before
 	// any failure interceptor is armed in either physical-image case.
 	if !t.Run("unarmed-refusal-audit-calibration", func(t *testing.T) {
