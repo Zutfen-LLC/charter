@@ -919,7 +919,7 @@ func (w *f8Witness) checkServingACL(t *testing.T, role string) {
 	t.Helper()
 	ctx := w.fx.http.ctx
 	var schemaUsage, schemaCreate, fnExecute, seqUsage, seqSelect, seqUpdate, ownerMember bool
-	err := w.owner.QueryRow(ctx, `SELECT has_schema_privilege($1,$2,'USAGE'),has_schema_privilege($1,$2,'CREATE'),has_function_privilege($1,$3,'EXECUTE'),has_sequence_privilege($1,$4,'USAGE'),has_sequence_privilege($1,$4,'SELECT'),has_sequence_privilege($1,$4,'UPDATE'),pg_has_role($1,$5,'MEMBER')`, role, w.schema, w.functionOID, w.sequenceOID, w.ownerName).Scan(&schemaUsage, &schemaCreate, &fnExecute, &seqUsage, &seqSelect, &seqUpdate, &ownerMember)
+	err := w.owner.QueryRow(ctx, `SELECT has_schema_privilege($1,$2,'USAGE'),has_schema_privilege($1,$2,'CREATE'),has_function_privilege($1,$3::oid,'EXECUTE'),has_sequence_privilege($1,$4::oid,'USAGE'),has_sequence_privilege($1,$4::oid,'SELECT'),has_sequence_privilege($1,$4::oid,'UPDATE'),pg_has_role($1,$5,'MEMBER')`, role, w.schema, w.functionOID, w.sequenceOID, w.ownerName).Scan(&schemaUsage, &schemaCreate, &fnExecute, &seqUsage, &seqSelect, &seqUpdate, &ownerMember)
 	if err != nil || !schemaUsage || schemaCreate || fnExecute || seqUsage || seqSelect || seqUpdate || ownerMember {
 		t.Fatalf("F8 serving role %s witness ACL: %v", role, err)
 	}
