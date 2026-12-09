@@ -7,8 +7,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -24,6 +26,36 @@ func init() {
 		id string
 		fn func(*testing.T, *drillRig) string
 	}{"Q-FX-RECOVERY-READY", drillFXRecoveryReady})
+}
+
+// fxRequireOwnedAttempt binds this physical row to the controller-side
+// scripts/pp10_fx_owned_attempt.py custody wrapper. The marker is not proof of
+// cleanup: the controller must independently retain its teardown receipt.
+func fxRequireOwnedAttempt(t *testing.T, rig *drillRig, row string) {
+	t.Helper()
+	if rig == nil || rig.markers == "" {
+		t.Fatal("FX physical custody marker is required")
+	}
+	path := filepath.Join(rig.markers, "fx-owned-attempt.json")
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+		t.Fatal("FX controller custody marker missing or unsafe")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal("FX controller custody marker unreadable")
+	}
+	var marker struct {
+		Version   string `json:"version"`
+		RunID     string `json:"run_id"`
+		Namespace string `json:"namespace"`
+		Row       string `json:"row"`
+		Head      string `json:"head"`
+	}
+	if json.Unmarshal(raw, &marker) != nil || marker.Version != "pp10-fx-owned-attempt-v1" || (marker.Row != row && marker.Row != "*") || marker.Head != os.Getenv("PP10_PRODUCER_SHA") || !regexp.MustCompile(`^[0-9]{8}T[0-9]{6}Z-[0-9]+-[0-9a-f]{16}$`).MatchString(marker.RunID) || !regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`).MatchString(marker.Namespace) {
+		t.Fatal("FX controller custody marker identity mismatch")
+	}
+	t.Logf("FX_CONTROLLER_CUSTODY row=%s run=%s namespace=%s producer=%s; cleanup requires separate controller receipt", row, marker.RunID, marker.Namespace, marker.Head)
 }
 
 type fxReadyIdentity struct{ database, system, schema, guarded, serving, tenant string }
@@ -186,6 +218,7 @@ func fxReadyPending(t *testing.T, fx *pp10ContinuityFixture) {
 }
 
 func drillFXRecoveryReady(t *testing.T, rig *drillRig) string {
+	fxRequireOwnedAttempt(t, rig, "Q-FX-RECOVERY-READY")
 	var positive fxReadyIdentity
 	t.Run("isolated-untampered-capture", func(t *testing.T) {
 		key, err := authority.GenerateLineageKey()
@@ -293,5 +326,5 @@ func drillFXRecoveryReady(t *testing.T, rig *drillRig) string {
 		t.Fatal("rejected capture changed image/head/chain")
 	}
 	t.Logf("FX_RECOVERY_READY guarded_database=%s system=%s target_schema=%s positive_schema=%s tenant=%s generation=%d", initial.identity.database, initial.identity.system, initial.identity.schema, positive.schema, initial.identity.tenant, gen)
-	return fmt.Sprintf("Q-12: isolated positive capture with physical drain; same admitted owner closed across unauthorized constructor and tampered capture; usable guarded image and independently verified complete signed chain unchanged; head is mTLS-authenticated, not signed")
+	return "Q-12: isolated positive capture with physical drain; same admitted owner closed across unauthorized constructor and tampered capture; usable guarded image and independently verified complete signed chain unchanged; head is mTLS-authenticated, not signed"
 }
