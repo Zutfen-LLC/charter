@@ -531,8 +531,6 @@ docker run --rm --user "$CONTROLLER_UID:$CONTROLLER_GID" --name "$GO" --label "p
   -e "PP10_PRODUCER_SHA=$HEAD" \
   -e "PP10_EXPECT_SOURCE_HEAD=$HEAD" \
   -e "PP10_DRILL_RESULTS=/work/out/drill-results.json" \
-  -e "PP10_DRILL_NET_NAME=$NET" -e "PP10_DRILL_PGA_NAME=$PGA" \
-  -e "PP10_DRILL_PGB_NAME=$PGB" -e "PP10_DRILL_AC_NAME=$AC" -e "PP10_DRILL_GO_NAME=$GO" \
   golang:1.26-bookworm \
   go test -json -tags "pp10continuity pp10drill" -count=1 -timeout 30m "${RUNARGS[@]}" ./internal/server/ \
   >"$W/out/drill-test.log" 2>&1 &

@@ -22,6 +22,7 @@ import (
 	"github.com/Zutfen-LLC/charter/internal/authority"
 	"github.com/Zutfen-LLC/charter/internal/records"
 	"github.com/Zutfen-LLC/charter/internal/store"
+	"github.com/jackc/pgx/v5"
 )
 
 func init() {
@@ -500,42 +501,49 @@ func f9EmitTeardownContract(t *testing.T, rig *drillRig) {
 		PostRun    string `json:"post_run_assertion"`
 		Obligation string `json:"teardown_obligation"`
 	}
-	var resources []resource
-	for _, entry := range []struct{ kind, env string }{
-		{"network", "PP10_DRILL_NET_NAME"}, {"container", "PP10_DRILL_PGA_NAME"},
-		{"container", "PP10_DRILL_PGB_NAME"}, {"container", "PP10_DRILL_AC_NAME"},
-		{"container", "PP10_DRILL_GO_NAME"},
-	} {
-		name := os.Getenv(entry.env)
-		if !regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`).MatchString(name) {
-			t.Fatalf("F9 missing or invalid resource name: %s", entry.env)
-		}
-		resources = append(resources, resource{entry.kind, name, "absent in fresh successful Docker inventory", "controller removes only after verifying pp10-run label equals attempt_id"})
-	}
-	for _, suffix := range []string{"pga", "pgb"} {
-		resources = append(resources, resource{"volume", "pp10-" + runID + "-" + suffix, "absent in fresh successful Docker inventory", "controller removes only after verifying pp10-run label equals attempt_id"})
-	}
-	base := filepath.Dir(source)
-	for _, prefix := range []string{"attempt-", "private-", "acstore-", "source-"} {
-		resources = append(resources, resource{"host_path", filepath.Join(base, prefix+runID), "absent by fresh lstat and parent listing", "controller preserves evidence and removes only identity-verified owned path per procedure"})
-	}
-	resources = append(resources, resource{"table", "f9_owned_marker", "absent from the pending-image fixture schema", "row cleanup drops table and reads back absence"})
-	contract, err := json.MarshalIndent(struct {
-		AttemptID string     `json:"attempt_id"`
-		Resources []resource `json:"resources"`
-		InProcess []string   `json:"in_process_teardown_obligations"`
-		Procedure any        `json:"controller_procedure"`
-	}{runID, resources, []string{"disarm each serving transport", "clear records.TransitionFault", "drop f9_owned_marker and verify absence"}, f9TeardownContract}, "", "  ")
-	if err != nil {
-		t.Fatalf("F9 teardown contract encoding: %v", err)
-	}
-	contract = append(contract, '\n')
 	path := filepath.Join(out, "contract-"+runID+".json")
 	file, err := os.CreateTemp(out, ".f9-contract-*.tmp")
 	if err != nil {
 		t.Fatalf("F9 teardown contract create: %v", err)
 	}
 	defer os.Remove(file.Name())
+	defer file.Close()
+
+	// The driver binds the attempt work directory at the parent of out. Map
+	// only paths visible beneath that bind to the manifest-derived host path.
+	work := filepath.Dir(out)
+	hostWork := filepath.Join(filepath.Dir(source), "attempt-"+runID)
+	var resources []resource
+	for _, visible := range []string{rig.store, rig.markers, rig.results, path, file.Name()} {
+		rel, err := filepath.Rel(work, visible)
+		if err != nil || !filepath.IsAbs(work) || !filepath.IsAbs(visible) || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			t.Fatal("F9 test-visible path outside attempt work directory")
+		}
+		resources = append(resources, resource{"host_path", filepath.Join(hostWork, rel), "absent after evidence retention and controller cleanup", "controller preserves evidence and removes only identity-verified owned attempt path per procedure"})
+	}
+	for _, entry := range []struct{ name, dsn string }{
+		{"serving", os.Getenv("CHARTER_TEST_DATABASE_URL")},
+		{"restored_copy", rig.copyURL},
+	} {
+		cfg, err := pgx.ParseConfig(entry.dsn)
+		if err != nil || entry.dsn == "" || cfg.Host == "" || cfg.Database == "" || cfg.User == "" {
+			t.Fatalf("F9 invalid %s database identity", entry.name)
+		}
+		identity := fmt.Sprintf("%s host=%s port=%d database=%s user=%s", entry.name, cfg.Host, cfg.Port, cfg.Database, cfg.User)
+		resources = append(resources, resource{"database_connection", identity, "fixture schemas and roles absent with disposable backing clusters", "fixture cleanup and controller verifies disposable backing clusters absent"})
+	}
+	resources = append(resources, resource{"table", "f9_owned_marker", "absent from the pending-image fixture schema", "row cleanup drops table and reads back absence"})
+	contract, err := json.MarshalIndent(struct {
+		AttemptID        string     `json:"attempt_id"`
+		DockerLayerOwner string     `json:"docker_layer_owner"`
+		Resources        []resource `json:"resources"`
+		InProcess        []string   `json:"in_process_teardown_obligations"`
+		Procedure        any        `json:"controller_procedure"`
+	}{runID, "controller", resources, []string{"disarm each serving transport", "clear records.TransitionFault", "drop f9_owned_marker and verify absence"}, f9TeardownContract}, "", "  ")
+	if err != nil {
+		t.Fatalf("F9 teardown contract encoding: %v", err)
+	}
+	contract = append(contract, '\n')
 	_, writeErr := file.Write(contract)
 	closeErr := file.Close()
 	if writeErr != nil || closeErr != nil {
