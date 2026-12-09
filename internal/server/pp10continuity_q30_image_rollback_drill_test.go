@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -36,16 +37,29 @@ func drillQ30ImageRollback(t *testing.T, rig *drillRig) string {
 		q06SurfaceRead(t, fx, surface)
 	}
 	svc := replayRecovery(t, fx)
+	// An ungranted, freshly generated lineage has its own nonce domain and
+	// authenticated client, distinct from both fx.operator and fx.serving.
+	// AC Head deliberately returns forbidden/never_granted with the pinned
+	// head snapshot; Chain accepts the independently signed read proof. This
+	// is readback only, not a grant or a serving credential. Reuse this one
+	// client for its key so nonce counters never compete. rig.transport is the
+	// pinned mTLS transport; neither key nor counter is the operator's.
+	observerKey, err := authority.GenerateLineageKey()
+	if err != nil || observerKey.Digest() == fx.lineage.Digest() {
+		t.Fatalf("independent AC observer key: %v", err)
+	}
+	acObserver := authority.NewClient(rig.acURL, rig.genesis.DeploymentID, rig.genesis.GenesisDigest, rig.vk, rig.transport).WithLineage(observerKey)
 	readChain := func() (authority.HeadInfo, []authority.Record) {
-		head, err := fx.operator.Head(ctx, tenant)
+		head, err := acObserver.Head(ctx, tenant)
+		var api *authority.APIError
+		if !errors.As(err, &api) || api.Code != "forbidden" || api.Detail != "lineage never_granted" || api.Head == nil || !reflect.DeepEqual(*api.Head, head) || head.LineageStatus != "never_granted" || head.GenesisDigest != rig.genesis.GenesisDigest {
+			t.Fatalf("independent AC head snapshot/authentication: %v", err)
+		}
+		chain, err := acObserver.Chain(ctx, tenant, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		chain, err := fx.operator.Chain(ctx, tenant, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := fx.operator.VerifyChain(chain, head); err != nil {
+		if err := acObserver.VerifyChain(chain, head); err != nil {
 			t.Fatal(err)
 		}
 		if len(chain) == 0 || uint64(len(chain)) != head.SlotHead || chain[0].PrevDigest != head.GenesisDigest {
@@ -306,6 +320,61 @@ func drillQ30ImageRollback(t *testing.T, rig *drillRig) string {
 		drillRequireClosedRelease(t, fx, surface)
 	}
 	t.Log("Q30_IMAGE_CHECK_07 C2 closed on usable serving sessions")
+	// Independent absence check before C8: the authenticated chain carries
+	// bridge provenance in recovery attestations, not in a separate SQL
+	// bridge table. Historical replay also writes a local step receipt in
+	// synthetic_recovery_steps, keyed by historical attestation position.
+	// Reject even a partially matching or orphaned AC bridge/prepare.
+	oldTerminal := oldChain[len(oldChain)-1]
+	bridgeEntries, bridgePrepares := 0, 0
+	for _, rec := range restoredChain {
+		switch rec.Kind {
+		case authority.KindRecoveryAttestation:
+			var att authority.RecoveryAttestationPayload
+			if json.Unmarshal(rec.Payload, &att) != nil {
+				t.Fatal("malformed attestation in verified bridge scan")
+			}
+			if len(att.CompletionProvenance) == 0 {
+				continue
+			}
+			var b authority.HistoricalCompletionBridge
+			if json.Unmarshal(att.CompletionProvenance, &b) != nil || b.Version != "pp10-historical-completion-bridge-v1" {
+				t.Fatal("malformed bridge provenance in verified chain")
+			}
+			for _, entry := range b.Completions {
+				if entry.RecoveryID == rid || entry.AttestationPosition == oldAtt.Position || entry.AttestationDigest == oldAtt.Digest || entry.CompletionSlot == oldTerminal.Slot || entry.CompletionDigest == oldTerminal.Digest {
+					bridgeEntries++
+				}
+			}
+		case authority.KindReplayPrepare:
+			var p authority.ReplayPreparePayload
+			if json.Unmarshal(rec.Payload, &p) != nil {
+				t.Fatal("malformed replay prepare in verified bridge scan")
+			}
+			if p.Operation != "historical_bridge" {
+				continue
+			}
+			var source struct {
+				Position uint64           `json:"attestation_position"`
+				Digest   authority.Digest `json:"attestation_digest"`
+			}
+			if json.Unmarshal(p.Affected, &source) != nil {
+				t.Fatal("malformed historical bridge prepare")
+			}
+			if source.Position == oldAtt.Position || source.Digest == oldAtt.Digest {
+				bridgePrepares++
+			}
+		}
+	}
+	var localBridgeSteps int
+	stepID := fmt.Sprintf("historical-bridge-%020d", oldAtt.Position)
+	if err := obs.QueryRow(ctx, `SELECT count(*) FROM synthetic_recovery_steps WHERE tenant_id=$1 AND step_id=$2`, tenant, stepID).Scan(&localBridgeSteps); err != nil {
+		t.Fatal(err)
+	}
+	if bridgeEntries != 0 || bridgePrepares != 0 || localBridgeSteps != 0 {
+		t.Fatalf("old completion has superseding bridge evidence: chain_entries=%d prepares=%d local_steps=%d", bridgeEntries, bridgePrepares, localBridgeSteps)
+	}
+	t.Logf("Q30_IMAGE_BRIDGE_ABSENCE old_position=%d old_digest=%s terminal_slot=%d chain_entries=%d prepares=%d synthetic_recovery_steps=%d", oldAtt.Position, oldAtt.Digest, oldTerminal.Slot, bridgeEntries, bridgePrepares, localBridgeSteps)
 	tx, err := fx.guarded.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -393,7 +462,6 @@ func drillQ30ImageRollback(t *testing.T, rig *drillRig) string {
 		t.Fatal("missing exact historical bridge")
 	}
 	entry := bridge.Completions[0]
-	oldTerminal := oldChain[len(oldChain)-1]
 	histories, err := authority.HistoricalReplayDigestsFor(oldChain, map[string]bool{rid: true})
 	if err != nil {
 		t.Fatal(err)
@@ -418,6 +486,24 @@ func drillQ30ImageRollback(t *testing.T, rig *drillRig) string {
 	}
 	payloadBefore := readPayload()
 	posBefore, ackBefore, digestBefore, rootBefore := pp10ImageMarkers(t, fx)
+	// Count every tenant recovery audit, including non-completion actions and
+	// each outcome class; count all control acknowledgments independently.
+	retryInventory := func() (int, int, string) {
+		t.Helper()
+		var audits, receipts int
+		var classes string
+		if err := obs.QueryRow(ctx, `SELECT count(*) FROM synthetic_recovery_audit WHERE tenant_id=$1`, tenant).Scan(&audits); err != nil {
+			t.Fatal(err)
+		}
+		if err := obs.QueryRow(ctx, `SELECT count(*) FROM synthetic_control_acknowledgments WHERE tenant_id=$1`, tenant).Scan(&receipts); err != nil {
+			t.Fatal(err)
+		}
+		if err := obs.QueryRow(ctx, `SELECT coalesce(jsonb_agg(jsonb_build_array(action,outcome,n) ORDER BY action,outcome),'[]'::jsonb)::text FROM (SELECT action,outcome,count(*) AS n FROM synthetic_recovery_audit WHERE tenant_id=$1 GROUP BY action,outcome) classes`, tenant).Scan(&classes); err != nil {
+			t.Fatal(err)
+		}
+		return audits, receipts, classes
+	}
+	allAuditsBefore, allReceiptsBefore, classesBefore := retryInventory()
 	if err := svc.Complete(ctx, tenant, rid2, gen2); err != nil {
 		t.Fatalf("exact second completion retry: %v", err)
 	}
@@ -437,6 +523,11 @@ func drillQ30ImageRollback(t *testing.T, rig *drillRig) string {
 	if posAfter != posBefore || ackAfter != ackBefore || !bytes.Equal(digestAfter, digestBefore) || !bytes.Equal(rootAfter, rootBefore) {
 		t.Fatal("exact retry changed durable markers")
 	}
+	allAuditsAfter, allReceiptsAfter, classesAfter := retryInventory()
+	if allAuditsAfter != allAuditsBefore || allReceiptsAfter != allReceiptsBefore || classesAfter != classesBefore {
+		t.Fatalf("exact retry changed tenant audit/receipt inventory: audits %d->%d receipts %d->%d classes_before=%s classes_after=%s", allAuditsBefore, allAuditsAfter, allReceiptsBefore, allReceiptsAfter, classesBefore, classesAfter)
+	}
+	t.Logf("Q30_IMAGE_RETRY_INVENTORY audits=%d receipts=%d audit_classes=%s", allAuditsAfter, allReceiptsAfter, classesAfter)
 	if finalAudits, finalAcks := completionAudits(), recoveryAcks(); finalAudits != afterAudits || finalAcks != afterAcks {
 		t.Fatalf("exact retry changed counts: audits %d->%d, acknowledgments %d->%d", afterAudits, finalAudits, afterAcks, finalAcks)
 	}
