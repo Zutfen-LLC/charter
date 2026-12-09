@@ -968,6 +968,20 @@ func f8ComposeTarget(t *testing.T, w *f8Witness, target *pp10ContinuityFixture, 
 		}
 		t.Logf("F8_ACL_DIAG %s", mustPP10JSON(t, d))
 	}
+	// Discriminating composition probes: the plain (protectedReads=false)
+	// exported check and the protected store constructor are run separately
+	// and their outcomes logged, so the failing flag combination is
+	// evidenced, not inferred.
+	plainMembership, plainErr := records.CheckSyntheticComposition(target.http.ctx, target.http.records, target.http.identity)
+	t.Logf("F8_COMPOSITION_PROBE plain_membership=%v plain_error=%v", plainMembership, plainErr)
+	var protectedErr error
+	probeInspection, probeErr := records.NewSyntheticInspectionStore(target.http.service, target.http.fixture.readback)
+	if probeErr == nil {
+		_, protectedErr = records.NewSyntheticProtectedReadStore(target.http.ctx, probeInspection, target.http.identity)
+	} else {
+		protectedErr = probeErr
+	}
+	t.Logf("F8_COMPOSITION_PROBE protected_error=%v", protectedErr)
 	// This is the production-equivalent composition, not an ACL surrogate.
 	handler, readStore := drillGatedStack(t, target.http.ctx, target.http, gate)
 	if handler == nil || readStore == nil {
