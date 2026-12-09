@@ -948,6 +948,26 @@ func f8ComposeTarget(t *testing.T, w *f8Witness, target *pp10ContinuityFixture, 
 		}
 		w.checkServingACL(t, role)
 	}
+	// Composition ACL diagnosis (controller-direct, attempt 6 failed the
+	// composition here): record the actual catalog facts for the fresh
+	// records login before composing, so the grant path (direct vs group vs
+	// restored ACL) is evidenced rather than inferred.
+	for _, tbl := range []string{"synthetic_read_audit_source", "synthetic_read_grants"} {
+		d := struct {
+			Role, Group    string
+			Direct, Group_ bool
+			Table          string
+		}{}
+		if err := target.http.e.st.DB.QueryRow(target.http.ctx, `SELECT $1::text,
+				(SELECT g.rolname FROM pg_auth_members m JOIN pg_roles g ON g.oid=m.roleid JOIN pg_roles u ON u.oid=m.member WHERE u.rolname=$1),
+				has_table_privilege($1,$2,'SELECT'),
+				(SELECT has_table_privilege(g.rolname,$2,'SELECT') FROM pg_auth_members m JOIN pg_roles g ON g.oid=m.roleid JOIN pg_roles u ON u.oid=m.member WHERE u.rolname=$1),
+				$2::text`, target.http.records.Config().ConnConfig.User, pgx.Identifier{w.schema, tbl}.Sanitize()).Scan(&d.Role, &d.Group, &d.Direct, &d.Group_, &d.Table); err != nil {
+			t.Logf("F8_ACL_DIAG %s: %v", tbl, err)
+			continue
+		}
+		t.Logf("F8_ACL_DIAG %s", mustPP10JSON(t, d))
+	}
 	// This is the production-equivalent composition, not an ACL surrogate.
 	handler, readStore := drillGatedStack(t, target.http.ctx, target.http, gate)
 	if handler == nil || readStore == nil {
