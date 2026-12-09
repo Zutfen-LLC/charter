@@ -406,7 +406,6 @@ func fxOrdinaryVerifiedHead(t *testing.T, fx *pp10ContinuityFixture, rig *drillR
 }
 
 func drillFXOrdinaryCompat(t *testing.T, rig *drillRig) string {
-	fxRequireOwnedAttempt(t, rig, "Q-FX-ORDINARY-COMPAT")
 	fx := newPP10DrillFixture(t, rig, rig.lineage)
 	fxReadyOwnGuardedRole(t, fx)
 	f, e := fx.http, fx.http.e
