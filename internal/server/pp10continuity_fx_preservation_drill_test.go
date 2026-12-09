@@ -261,8 +261,8 @@ func f8PreservationRow(t *testing.T, r *drillRig) string {
 	target := copyFx
 	oldRecords := f8OldCredential{Role: source.http.records.Config().ConnConfig.User, Password: source.http.records.Config().ConnConfig.Password}
 	oldIdentity := f8OldCredential{Role: source.http.identity.Config().ConnConfig.User, Password: source.http.identity.Config().ConnConfig.Password}
-	r2 := f8CreateTargetLogin(t, r, copyWitness, "records", f8RecordsPrivilegePairs, oldRecords, oldIdentity)
-	i2 := f8CreateTargetLogin(t, r, copyWitness, "identity", f8IdentityPrivilegePairs, oldRecords, oldIdentity)
+	r2 := f8CreateTargetLogin(t, r, copyWitness, "records", oldRecords, oldIdentity)
+	i2 := f8CreateTargetLogin(t, r, copyWitness, "identity", oldRecords, oldIdentity)
 	f8CompareRestoredPrivileges(t, copyWitness, oldRecords.Role, r2.Role, f8RecordsPrivilegePairs)
 	f8CompareRestoredPrivileges(t, copyWitness, oldIdentity.Role, i2.Role, f8IdentityPrivilegePairs)
 	f8ProveIsolation(t, r, copyWitness, []*f8TargetLogin{r2, i2}, []f8OldCredential{oldRecords, oldIdentity})
@@ -1226,7 +1226,7 @@ type f8TargetLogin struct {
 // identity pool requires. The login did not exist at either checkpoint, is no
 // superuser, database/schema owner or recovery writer, cannot assume any old
 // login or the owner, and is dropped again by attempt-local cleanup.
-func f8CreateTargetLogin(t *testing.T, r *drillRig, w *f8Witness, kind string, pairs []f8PrivilegePair, old ...f8OldCredential) *f8TargetLogin {
+func f8CreateTargetLogin(t *testing.T, r *drillRig, w *f8Witness, kind string, old ...f8OldCredential) *f8TargetLogin {
 	t.Helper()
 	ctx := w.fx.http.ctx
 	owner := w.owner
@@ -1265,22 +1265,18 @@ func f8CreateTargetLogin(t *testing.T, r *drillRig, w *f8Witness, kind string, p
 	probeQuery := `SELECT count(*) FROM synthetic_authority_position`
 	switch kind {
 	case "records":
+		// The standard synthetic-runtime shape: group membership + schema
+		// USAGE. The group carries the table grants (see
+		// internal/testdb/synthetic_runtime.go); serving-stack-only grants
+		// (e.g. synthetic_read_grants) are intentionally absent from a
+		// fresh target-only login and are not part of the compared shape.
 		if _, err := owner.Exec(ctx, "GRANT charter_synthetic_inspection TO "+pgx.Identifier{role}.Sanitize()); err != nil {
 			t.Fatal(err)
 		}
-		// Direct grants, matching the standard synthetic-runtime grant shape
-		// the archived old role was bootstrapped with (the restored image
-		// carries them as direct ACLs; group membership alone does not
-		// reproduce that shape on the restored copy).
-		for _, p := range pairs {
-			if _, err := owner.Exec(ctx, "GRANT "+string(p.Privilege)+" ON "+pgx.Identifier{w.schema, p.Table}.Sanitize()+" TO "+pgx.Identifier{role}.Sanitize()); err != nil {
-				t.Fatal(err)
-			}
-		}
 	case "identity":
 		probeQuery = `SELECT count(*) FROM tenants`
-		for _, p := range pairs {
-			if _, err := owner.Exec(ctx, "GRANT "+string(p.Privilege)+" ON "+pgx.Identifier{w.schema, p.Table}.Sanitize()+" TO "+pgx.Identifier{role}.Sanitize()); err != nil {
+		for _, table := range []string{"tenants", "users", "identities", "tenant_roles"} {
+			if _, err := owner.Exec(ctx, "GRANT SELECT ON "+pgx.Identifier{w.schema, table}.Sanitize()+" TO "+pgx.Identifier{role}.Sanitize()); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -1342,17 +1338,28 @@ type f8PrivilegePair struct {
 	Privilege string `json:"privilege"`
 }
 
+// f8RecordsPrivilegePairs / f8IdentityPrivilegePairs encode the standard
+// synthetic-runtime grant shape (internal/testdb/synthetic_runtime.go) on a
+// has_table_privilege basis: the records login via the
+// charter_synthetic_inspection group, the identity login via its direct
+// 4-table SELECT. Whole-table UPDATE is absent by design (the runtime grants
+// only column-scoped UPDATE), and serving-stack-only privileges
+// (synthetic_read_grants and friends) are out of scope for a fresh
+// target-only login.
 var f8RecordsPrivilegePairs = []f8PrivilegePair{
-	{"holds", "SELECT"}, {"holds", "INSERT"}, {"holds", "UPDATE"},
-	{"synthetic_authority_position", "SELECT"}, {"synthetic_authority_position", "INSERT"},
-	{"synthetic_membership_grants", "SELECT"}, {"synthetic_read_grants", "SELECT"},
-	{"synthetic_read_decisions", "SELECT"}, {"synthetic_read_decisions", "INSERT"},
-	{"synthetic_inspection_requests", "SELECT"}, {"synthetic_recovery_audit", "SELECT"},
+	{"instance", "SELECT"}, {"schema_migrations", "SELECT"}, {"tenants", "SELECT"},
+	{"users", "SELECT"}, {"tenant_roles", "SELECT"}, {"projects", "SELECT"},
+	{"holds", "SELECT"}, {"holds", "INSERT"},
+	{"hold_custodians", "SELECT"}, {"hold_custodians", "INSERT"},
+	{"matter_hold_epochs", "SELECT"}, {"matter_hold_epochs", "INSERT"},
+	{"retention_items", "SELECT"}, {"retention_items", "INSERT"},
+	{"retention_policies", "SELECT"},
+	{"tenant_protection", "SELECT"}, {"tenant_protection", "INSERT"},
+	{"hold_version_claims", "SELECT"}, {"hold_version_claims", "INSERT"},
+	{"disposal_plans", "SELECT"}, {"audit_log", "INSERT"},
 }
-
 var f8IdentityPrivilegePairs = []f8PrivilegePair{
 	{"tenants", "SELECT"}, {"users", "SELECT"}, {"identities", "SELECT"}, {"tenant_roles", "SELECT"},
-	{"holds", "SELECT"}, {"holds", "INSERT"},
 }
 
 // f8CompareRestoredPrivileges compares effective catalog privileges of the
