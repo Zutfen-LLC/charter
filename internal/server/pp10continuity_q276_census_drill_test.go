@@ -159,6 +159,11 @@ func pp10Q276CensusRow(t *testing.T, r *drillRig) string {
 	// enumeration with migration and write-path cites lives on
 	// q276EffectRelations). The census attributes through the registry rows
 	// read back from the database (q276RegistryClasses), not a local copy.
+	// Order note (r4 attempt-1 correction): the instrument DDL — which
+	// creates the registry relation — must run BEFORE participants are
+	// declared into it; the attempt-1 run failed 42P01 on
+	// q276_participant_registry because declaration preceded installation.
+	q276InstallCensusInstrument(t, owner, schema, runID, lineage, 0)
 	q276DeclareParticipants(t, owner, schema, runID, []q276Participant{
 		{Principal: servingRole, Class: q276ClassServing, AppName: fx.http.records.Config().ConnConfig.RuntimeParams["application_name"]},
 		{Principal: identityRole, Class: q276ClassIdentity, AppName: fx.http.identity.Config().ConnConfig.RuntimeParams["application_name"]},
@@ -168,7 +173,6 @@ func pp10Q276CensusRow(t *testing.T, r *drillRig) string {
 		{Principal: ownerRole, Class: q276ClassCollector, AppName: "charter_test_q276_collector_" + slot},
 		{Principal: ownerRole, Class: q276ClassFinal, AppName: "charter_test_q276_final_" + runID},
 	})
-	q276InstallCensusInstrument(t, owner, schema, runID, lineage, 0)
 
 	// Fixture surfaces (actors and effect data) and the §4(b) pre-B
 	// product-path coupling control: one real admitted authority effect
