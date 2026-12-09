@@ -153,9 +153,15 @@ func f8PreservationRow(t *testing.T, r *drillRig) string {
 		}
 	}
 	t.Logf("F8_RECOVERY_BARRIERS %s", mustPP10JSON(t, map[string]any{"source": sourceBarrier, "copy": copyBarriers}))
-	panic("TODO Q-16-scenario.01: fresh R2/I2, real composition, post-drain HTTP, recovery and fresh handoff not implemented")
-	// TODO Q-16-disclosure.01: calibrated per-instance storage observations.
-	// TODO Q-16-ac.01: calibrated per-request AC append observations.
+	// Custody is separate from either database and the controller stores. The
+	// successor is not yet attached to any client or serving stack.
+	keyPath, next := q07Custody(t, r, source.lineage)
+	if keyPath == "" || next.Digest() == source.lineage.Digest() {
+		t.Fatal("F8 successor custody or lineage separation failed")
+	}
+	panic("TODO Q-16-scenario.01: F8 design v4:25 fresh post-restore R2/I2 isolation; searched q07RestoredStack:435-479 and testdb/synthetic_runtime.go:15-99 (no post-barrier target-only precedent)")
+	panic("TODO Q-16-disclosure.01: calibrated per-instance storage observations not implemented")
+	panic("TODO Q-16-ac.01: calibrated per-request AC append observations not implemented")
 }
 
 // f8CopyBarrier records the independently observed exclusion on pgB. An
