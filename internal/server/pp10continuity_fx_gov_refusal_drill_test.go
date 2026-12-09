@@ -579,6 +579,14 @@ func f10Case(t *testing.T, r *drillRig, kind string) {
 		pp10SurfaceRead(t, fx, s, 200)
 	}
 }
+
+// F10's future launching controller must bind its execution SOP to
+// lanes/fb4-impl/F10-CONTROLLER-CLEANUP-CONTRACT.md (SHA-256
+// 88699ee895f4d99169105e44b091bec7bfe293a3d115f28fef12858d33e6176c).
+// The contract captures each attempt's owned resources, including its four
+// host paths, and binds teardown and absence readback on all outcomes, even
+// partial setup. Evidence is retained outside work; ambiguous ownership is
+// never deleted. This test does not verify or claim runtime cleanup.
 func f10Row(t *testing.T, r *drillRig) string {
 	if !t.Run("phase1-chain-calibration", func(t *testing.T) { f10Calibration(t, r) }) {
 		t.Fatal("phase-1 calibration failed; timed cases not started")
