@@ -124,6 +124,14 @@ func pp10Q276SensitivityRow(t *testing.T, r *drillRig) string {
 		guardedRole:  q276ClassGuarded,
 		ownerRole:    q276ClassOwner,
 	}
+	// Order note (r4 attempt-1 correction, sensitivity arm): the instrument
+	// DDL — which creates the registry relation — must run BEFORE
+	// participants are declared into it; declaration ahead of installation
+	// deterministically fails 42P01 on q276_participant_registry (each arm
+	// gets its own fresh charter_test_<run> schema, so the qualifying arm's
+	// ordering fix cannot mask this one). Mirrors the census row's 0a35ab9
+	// fix and its order-note pattern.
+	q276InstallCensusInstrument(t, owner, schema, runID, lineage, 0)
 	q276DeclareParticipants(t, owner, schema, runID, []q276Participant{
 		{Principal: servingRole, Class: q276ClassOldWriter, AppName: "q276-old-lineage-actor"},
 		{Principal: identityRole, Class: q276ClassIdentity, AppName: fx.http.identity.Config().ConnConfig.RuntimeParams["application_name"]},
@@ -131,7 +139,6 @@ func pp10Q276SensitivityRow(t *testing.T, r *drillRig) string {
 		{Principal: ownerRole, Class: q276ClassOwner, AppName: "charter_test_admin"},
 		{Principal: ownerRole, Class: q276ClassFinal, AppName: "charter_test_q276_final_" + runID},
 	})
-	q276InstallCensusInstrument(t, owner, schema, runID, lineage, 0)
 
 	// Effect rows the variants and probes will really mutate.
 	gA := fx.http.grant(t, fx.http.propose(t))

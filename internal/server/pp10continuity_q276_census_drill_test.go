@@ -275,7 +275,11 @@ func pp10Q276CensusRow(t *testing.T, r *drillRig) string {
 	start := time.Now()
 	for time.Since(start) <= 6*time.Second {
 		for _, s := range surfaces {
-			drillRequireClosedRelease(t, fx, s)
+			// Fence-blocked class (r4 correction-2): the hold phase's
+			// sanitized refusals cannot ledger — see the row-local helper
+			// for the product-order cites. The shared +1-ledgered helper
+			// is reserved for the barrier-window control below.
+			q276RequireFenceClosedRelease(t, fx, s)
 		}
 		var currentTxn, currentOwner string
 		var currentAt time.Time
@@ -333,6 +337,29 @@ func pp10Q276CensusRow(t *testing.T, r *drillRig) string {
 	if !accounted || barrier.Lineage != fx.lineage.Digest() || barrier.ControlID != id || barrier.Generation != generation || barrier.PreparedRemaining != 0 || barrier.RemainingBackends != 0 || barrier.ReconnectSQLState != "28000" {
 		t.Fatal("barrier identity or outcome mismatch")
 	}
+
+	// Barrier-window ledgered-refusal control (r4 correction-2): the fence
+	// is resolved (ROLLBACK PREPARED above) and the recovery admission is
+	// active, so the gate itself now closes every lineage (C8 first,
+	// internal/records/synthetic_gate.go:264-268 -> RECOVERY_PENDING) and
+	// every surface refusal REACHES it — each refusal commits one durable
+	// continuity-ledger row (synthetic_recovery_audit action='refusal'
+	// outcome='unknown'; the release-path write is
+	// internal/records/synthetic_selection.go:129-132) — the Q-34/E2 delta
+	// semantics (pp10continuity_recovery_replay_rows_test.go:1514;
+	// pp10continuity_e2_governing_digest_test.go:192-208, delta==len(surfaces)).
+	// This is the durable product record of the gate-closed refusal class,
+	// complementing the hold phase's fence-blocked zero-ledger class
+	// (q276RequireFenceClosedRelease). Placement is deliberate: BEFORE the
+	// Phase-5 baseline markers and window LSN, these four ledger rows and
+	// their serving-class markers are inside the baseline snapshot and below
+	// the census window, so the [B,E] delta stays exactly the guarded drain
+	// audit marker (serving-class in-window markers are old-lineage
+	// violations by design — pp10continuity_q276_wal_test.go:1402-1423).
+	for _, s := range surfaces {
+		drillRequireClosedRelease(t, fx, s)
+	}
+	t.Logf("Q276_LEDGERED_REFUSALS surfaces=%d window=barrier class=gate-closed-ledgered", len(surfaces))
 
 	// Phase 5 — the pre-B baseline: exact sorted marker tuples, the closure
 	// manifest snapshot, the explicit capability-denial assertions, a zero
@@ -469,4 +496,52 @@ func pp10Q276CensusRow(t *testing.T, r *drillRig) string {
 	}
 	t.Logf("Q276_CENSUS_RECEIPT %s", mustPP10JSON(t, receipt))
 	return "Q-27.6 fixture census + WAL cross-check: logical WAL enabled and verified, two-phase slot created pre-actor, same-transaction markers on all 16 in-scope effect relations, pre-B product-path coupling control paired " + fmt.Sprint(paired) + " relations on one xid, verified drain (barrier reconnect " + barrier.ReconnectSQLState + ", audit readback digest match), E census old-lineage delta 0 with exactly the guarded drain-audit closure marker, manifest/capability closure re-read equal, prepared/open zero, slot continuity evidenced, WAL reconciliation " + fmt.Sprint(len(check.WalCommits)) + " window commit(s) all marker-paired"
+}
+
+// q276RequireFenceClosedRelease asserts the fence-blocked refusal class the
+// hold phase actually produces. The prepared witness holds the tenants row
+// (SELECT ... FOR NO KEY UPDATE, prepared above) across the partition, and
+// every protected release must take that same tenant fence FIRST, inside its
+// own bounded transaction (internal/records/synthetic_selection.go:81,89: a
+// 5s context, then SELECT true FROM tenants ... FOR NO KEY UPDATE), with the
+// authority gate evaluated only afterwards (synthetic_selection.go:123-129).
+// The release therefore blocks on the in-doubt fence, times out fail-closed,
+// and rolls back before ANY audit point runs: sanitized body, zero allow
+// rows and zero refusal-ledger rows. The zero-ledger expectation is the
+// product's true semantics for this class, not a weakened census:
+// gateRefusalAudit (internal/records/synthetic_gate.go:239-247, INSERT INTO
+// synthetic_recovery_audit action='refusal' outcome='unknown', called from
+// synthetic_selection.go:129) is unreachable from a transaction parked at
+// the fence, and every refusal class the gate CAN reach does ledger — closed
+// gate states (synthetic_selection.go:129), transitions
+// (synthetic_transition.go:179), pending fence (fence_pending.go:453). That
+// ledgered class is proven separately by the barrier-window control above
+// (RECOVERY_PENDING, one ledger row per surface — the Q-34/E2 delta
+// semantics). The durable closure evidence for the hold phase itself is the
+// AC-partition witness, the in-doubt identity checks re-read in the same
+// loop iterations, and the D-15(a) barrier; the retained sibling receipt
+// (producer f16313a, drill-test.log failure at
+// q27_postdrain_census_drill_test.go:86 "M refusal ... unknown delta=0")
+// failed on exactly the borrowed +1 expectation this correction replaces —
+// the same assertion is unreachable under a held fence on both rows.
+func q276RequireFenceClosedRelease(t *testing.T, fx *pp10ContinuityFixture, s pp10Surface) {
+	t.Helper()
+	db := fx.audit
+	if db == nil {
+		db = fx.http.e.st.DB
+	}
+	countAllows := func() int {
+		var n int
+		err := db.QueryRow(fx.http.ctx, "SELECT count(*) FROM "+s.AuditTable+" WHERE tenant_id=$1 AND actor_id=$2 AND grant_id=$3 AND action=$4 AND outcome='allow'", fx.http.e.tenant, fx.http.e.users["alice"], s.Grant, s.Action).Scan(&n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	beforeAllow, beforeUnknown := countAllows(), pp10RefusalUnknowns(t, fx)
+	body := fx.http.call(t, "alice", http.MethodGet, s.Path, "", http.StatusServiceUnavailable)
+	afterAllow, afterUnknown := countAllows(), pp10RefusalUnknowns(t, fx)
+	if body != "{\"error\":\"unavailable\"}\n" || afterAllow != beforeAllow || afterUnknown != beforeUnknown {
+		t.Fatalf("%s fence-closed refusal: body=%q allow delta=%d ledger delta=%d; want sanitized body, 0 allows, 0 ledger (fence-blocked pre-gate class)", s.ID, body, afterAllow-beforeAllow, afterUnknown-beforeUnknown)
+	}
 }
