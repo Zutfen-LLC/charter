@@ -1299,12 +1299,24 @@ func f8CreateTargetLogin(t *testing.T, r *drillRig, w *f8Witness, kind string, o
 	probeQuery := `SELECT count(*) FROM synthetic_authority_position`
 	switch kind {
 	case "records":
-		// The standard synthetic-runtime shape: group membership + schema
-		// USAGE. The group carries the table grants (see
-		// internal/testdb/synthetic_runtime.go); serving-stack-only grants
-		// (e.g. synthetic_read_grants) are intentionally absent from a
-		// fresh target-only login and are not part of the compared shape.
 		if _, err := owner.Exec(ctx, "GRANT charter_synthetic_inspection TO "+pgx.Identifier{role}.Sanitize()); err != nil {
+			t.Fatal(err)
+		}
+		// The protected-reads serving grants, applied directly to the login
+		// exactly as newReadsHTTP does for the serving credential
+		// (internal/server/synthetic_reads_test.go): migration 0017 grants
+		// nothing itself, and the composition's exact-match SELECT check
+		// requires these on the records login.
+		if _, err := owner.Exec(ctx, "GRANT SELECT ON synthetic_read_policies,synthetic_read_requests,synthetic_read_grants,synthetic_read_audit_source TO "+pgx.Identifier{role}.Sanitize()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := owner.Exec(ctx, "GRANT INSERT ON synthetic_read_requests,synthetic_read_grants,synthetic_read_decisions TO "+pgx.Identifier{role}.Sanitize()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := owner.Exec(ctx, "GRANT UPDATE(revoked_at) ON synthetic_read_grants TO "+pgx.Identifier{role}.Sanitize()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := owner.Exec(ctx, "GRANT USAGE ON SEQUENCE synthetic_read_decisions_id_seq TO "+pgx.Identifier{role}.Sanitize()); err != nil {
 			t.Fatal(err)
 		}
 	case "identity":
@@ -1391,6 +1403,10 @@ var f8RecordsPrivilegePairs = []f8PrivilegePair{
 	{"tenant_protection", "SELECT"}, {"tenant_protection", "INSERT"},
 	{"hold_version_claims", "SELECT"}, {"hold_version_claims", "INSERT"},
 	{"disposal_plans", "SELECT"}, {"audit_log", "INSERT"},
+	{"synthetic_read_policies", "SELECT"}, {"synthetic_read_requests", "SELECT"},
+	{"synthetic_read_grants", "SELECT"}, {"synthetic_read_audit_source", "SELECT"},
+	{"synthetic_read_requests", "INSERT"}, {"synthetic_read_grants", "INSERT"},
+	{"synthetic_read_decisions", "INSERT"},
 }
 var f8IdentityPrivilegePairs = []f8PrivilegePair{
 	{"tenants", "SELECT"}, {"users", "SELECT"}, {"identities", "SELECT"}, {"tenant_roles", "SELECT"},
