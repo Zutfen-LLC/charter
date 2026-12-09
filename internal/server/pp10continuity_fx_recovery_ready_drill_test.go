@@ -6,16 +6,24 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"net/url"
+	"os"
+	"path/filepath"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
 
 	"github.com/Zutfen-LLC/charter/internal/authority"
+	"github.com/Zutfen-LLC/charter/internal/handoff"
 	"github.com/Zutfen-LLC/charter/internal/records"
 	"github.com/Zutfen-LLC/charter/internal/recovery"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func init() {
@@ -23,6 +31,197 @@ func init() {
 		id string
 		fn func(*testing.T, *drillRig) string
 	}{"Q-FX-RECOVERY-READY", drillFXRecoveryReady})
+}
+
+// FX custody is a machine-readable, per-run handoff to the launching
+// controller, not proof that any host or Docker resource was removed. The
+// controller must bind this contract digest to the separately retained SOP.
+const fxCustodyContractSHA256 = "30f5b3aed95eef324ca1dba994cfddfc73fbb08459c9280eb4c940a35a6b9a25"
+
+type fxCustody struct {
+	row      string
+	runID    string
+	source   string
+	producer string
+	binding  string
+	events   []map[string]any
+}
+
+func (c *fxCustody) record(t *testing.T, event map[string]any) {
+	t.Helper()
+	c.events = append(c.events, event)
+	data, err := json.Marshal(event)
+	if err != nil {
+		t.Errorf("FX custody event encoding: %v", err)
+		return
+	}
+	t.Logf("FX_CUSTODY_RESOURCE %s", data)
+}
+
+// The driver's existing source manifest is an observation made inside the
+// attempt; it is not a new marker or proof of external ownership. Unknown
+// attempt binding never silently becomes a cleanup success.
+func fxStartCustody(t *testing.T, rig *drillRig, row string) *fxCustody {
+	t.Helper()
+	c := &fxCustody{row: row, producer: os.Getenv("PP10_PRODUCER_SHA"), binding: "unknown", events: []map[string]any{}}
+	if rig != nil && rig.results != "" {
+		raw, err := os.ReadFile(filepath.Join(filepath.Dir(rig.results), "source-manifest.json"))
+		var m struct {
+			Producer string `json:"producer_sha"`
+			Source   string `json:"source_directory"`
+			Tree     string `json:"tree_oid"`
+		}
+		if err == nil && json.Unmarshal(raw, &m) == nil && m.Producer == c.producer && filepath.IsAbs(m.Source) && filepath.Clean(m.Source) == m.Source && regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(m.Tree) {
+			name := filepath.Base(m.Source)
+			if strings.HasPrefix(name, "source-") && regexp.MustCompile(`^[0-9]{8}T[0-9]{6}Z-[0-9]+-[0-9a-f]{16}$`).MatchString(strings.TrimPrefix(name, "source-")) {
+				c.runID, c.source, c.binding = strings.TrimPrefix(name, "source-"), m.Source, "source-manifest-observed-controller-verification-required"
+			}
+		}
+	}
+	c.record(t, map[string]any{"event": "fixture-setup-start", "row": row, "run_id": c.runID, "binding": c.binding, "producer_sha": c.producer})
+	t.Cleanup(func() {
+		contract := map[string]any{
+			"version": "pp10-fx-custody-v1", "row_id": c.row, "producer_sha": c.producer,
+			"run_id": c.runID, "source_directory": c.source, "attempt_binding": c.binding,
+			"namespace": "controller-must-bind", "contract_sha256": fxCustodyContractSHA256,
+			"contract_path":          "lanes/fb1-impl/FB1-CONTROLLER-CLEANUP-CONTRACT.md",
+			"controller_obligations": []string{"capture-exact-owned-acquisitions", "preserve-and-hash-evidence", "remove-only-exact-owned-resources", "verify-each-runtime-absence", "fail-closed-on-unknown"},
+			"cleanup_proven":         false, "test_failed": t.Failed(), "events": c.events,
+		}
+		if c.runID != "" {
+			base := filepath.Dir(c.source)
+			contract["derived_candidate_paths"] = []string{filepath.Join(base, "attempt-"+c.runID), filepath.Join(base, "private-"+c.runID), filepath.Join(base, "acstore-"+c.runID), c.source}
+			contract["derived_candidate_volume_names"] = []string{"pp10-" + c.runID + "-pga", "pp10-" + c.runID + "-pgb"}
+			contract["docker_ownership_label"] = map[string]string{"key": "pp10-run", "value": c.runID}
+		}
+		data, err := json.MarshalIndent(contract, "", "  ")
+		if err != nil {
+			t.Errorf("FX custody contract encoding: %v", err)
+			return
+		}
+		t.Logf("FX_CUSTODY %s", data)
+		if rig == nil || rig.results == "" {
+			t.Errorf("FX custody output path unavailable")
+			return
+		}
+		path := filepath.Join(filepath.Dir(rig.results), "custody-"+strings.ToLower(row)+".json")
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			t.Errorf("FX custody receipt create: %v", err)
+			return
+		}
+		if _, err = f.Write(append(data, '\n')); err != nil {
+			_ = f.Close()
+			t.Errorf("FX custody receipt write: %v", err)
+			return
+		}
+		if err := f.Close(); err != nil {
+			t.Errorf("FX custody receipt close: %v", err)
+		}
+	})
+	return c
+}
+
+// Provision the guarded login in test code so its exact role cleanup is
+// registered immediately after CREATE ROLE, before any grants/pool/bootstrap.
+// The inherited newReadsHTTP fixture owns its own resources; an abort before
+// it returns is explicitly unknown and belongs to the controller's disposable
+// database/volume cleanup contract, not an unsafe name-pattern deletion.
+func fxScopedGuardedPool(t *testing.T, f *membershipHTTP, c *fxCustody, scope string) *pgxpool.Pool {
+	t.Helper()
+	var random [8]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		t.Fatal(err)
+	}
+	suffix := hex.EncodeToString(random[:])
+	role, password := "charter_syn_rcv_"+suffix, "guard-"+suffix
+	schema := f.records.Config().ConnConfig.RuntimeParams["search_path"]
+	if schema == "" {
+		t.Fatal("FX guarded schema unavailable")
+	}
+	owner := f.e.st.DB
+	if _, err := owner.Exec(f.ctx, "CREATE ROLE "+pgx.Identifier{role}.Sanitize()+" LOGIN PASSWORD '"+password+"'"); err != nil {
+		c.record(t, map[string]any{"event": "guarded-create-failed-ownership-unknown", "scope": scope, "role": role})
+		t.Fatal("FX guarded role create failed; ownership may be unknown")
+	}
+	t.Cleanup(func() {
+		if _, err := owner.Exec(context.Background(), "DROP OWNED BY "+pgx.Identifier{role}.Sanitize()); err != nil {
+			c.record(t, map[string]any{"event": "guarded-role-cleanup-failed", "scope": scope, "role": role})
+			t.Errorf("FX guarded role owned cleanup: %v", err)
+			return
+		}
+		if _, err := owner.Exec(context.Background(), "DROP ROLE "+pgx.Identifier{role}.Sanitize()); err != nil {
+			c.record(t, map[string]any{"event": "guarded-role-cleanup-failed", "scope": scope, "role": role})
+			t.Errorf("FX guarded role drop: %v", err)
+			return
+		}
+		var exists bool
+		if err := owner.QueryRow(context.Background(), `SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=$1)`, role).Scan(&exists); err != nil || exists {
+			c.record(t, map[string]any{"event": "guarded-role-readback-unknown", "scope": scope, "role": role})
+			t.Errorf("FX guarded role absence not verified: exists=%t error=%v", exists, err)
+			return
+		}
+		c.record(t, map[string]any{"event": "guarded-role-absent-in-test", "scope": scope, "role": role})
+	})
+	c.record(t, map[string]any{"event": "guarded-role-created", "scope": scope, "role": role, "schema": schema})
+	if _, err := owner.Exec(f.ctx, "GRANT charter_synthetic_recovery TO "+pgx.Identifier{role}.Sanitize()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(f.ctx, "GRANT USAGE ON SCHEMA "+pgx.Identifier{schema}.Sanitize()+" TO "+pgx.Identifier{role}.Sanitize()); err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(os.Getenv("CHARTER_TEST_DATABASE_URL"))
+	if err != nil || u == nil {
+		t.Fatal("FX guarded database configuration invalid")
+	}
+	u.User = url.UserPassword(role, password)
+	cfg, err := pgxpool.ParseConfig(u.String())
+	if err != nil {
+		t.Fatal("FX guarded pool configuration invalid")
+	}
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema
+	cfg.ConnConfig.RuntimeParams["application_name"] = "charter_test_guarded"
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatal("FX guarded pool allocation failed")
+	}
+	t.Cleanup(func() {
+		pool.Close()
+		c.record(t, map[string]any{"event": "guarded-pool-closed", "scope": scope, "role": role})
+	})
+	c.record(t, map[string]any{"event": "guarded-pool-acquired", "scope": scope, "role": role})
+	return pool
+}
+
+func fxScopedDrillFixture(t *testing.T, rig *drillRig, lineage *authority.LineageKey, c *fxCustody, scope string) *pp10ContinuityFixture {
+	t.Helper()
+	c.record(t, map[string]any{"event": "inherited-fixture-start", "scope": scope, "partial_setup_ownership": "controller-volume-boundary"})
+	f := newReadsHTTP(t)
+	c.record(t, map[string]any{"event": "inherited-fixture-observed", "scope": scope, "schema": f.e.st.DB.Config().ConnConfig.RuntimeParams["search_path"], "serving_role": f.records.Config().ConnConfig.User, "identity_role": f.identity.Config().ConnConfig.User, "tenant": f.e.tenant, "other_tenant": f.e.otherTen})
+	var database, systemID string
+	if err := f.e.st.DB.QueryRow(f.ctx, `SELECT current_database(),system_identifier::text FROM pg_control_system()`).Scan(&database, &systemID); err != nil {
+		t.Fatal(err)
+	}
+	c.record(t, map[string]any{"event": "fixture-pg-identity", "scope": scope, "database": database, "system_id": systemID})
+	operatorTransport := &pp10TransportSwitch{delegate: rig.transport}
+	operator := authority.NewClient(rig.acURL, rig.genesis.DeploymentID, rig.genesis.GenesisDigest, rig.vk, operatorTransport).WithOperator(rig.op)
+	serving := rig.servingClient(lineage)
+	guarded := fxScopedGuardedPool(t, f, c, scope)
+	handoffService, err := handoff.NewService(operator, guarded)
+	if err != nil {
+		t.Fatalf("FX handoff service: %v", err)
+	}
+	if err := handoffService.Bootstrap(f.ctx, f.e.tenant, lineage.Digest()); err != nil {
+		t.Fatalf("FX lineage bootstrap: %v", err)
+	}
+	gate := records.NewAuthorityGate(serving)
+	drillStartup(t, gate, f.ctx)
+	gated, readStore := drillGatedStack(t, f.ctx, f, gate)
+	f.h, f.foreign = gated, gated
+	fx := &pp10ContinuityFixture{http: f, serving: serving, operator: operator, operatorTransport: operatorTransport, lineage: lineage, handoff: handoffService, pool: f.records, guarded: guarded, audit: f.e.st.DB, genesis: rig.genesis, vk: rig.vk, readStore: readStore}
+	fx.counts = func() pp10AuditCounts { return pp10FixtureCounts(t, f) }
+	c.record(t, map[string]any{"event": "fixture-composed", "scope": scope, "tenant": f.e.tenant, "lineage_digest": lineage.Digest().String()})
+	return fx
 }
 
 type fxReadyIdentity struct{ database, system, schema, guarded, serving, tenant string }
@@ -185,14 +384,14 @@ func fxReadyPending(t *testing.T, fx *pp10ContinuityFixture) {
 }
 
 func drillFXRecoveryReady(t *testing.T, rig *drillRig) string {
+	custody := fxStartCustody(t, rig, "Q-FX-RECOVERY-READY")
 	var positive fxReadyIdentity
 	t.Run("isolated-untampered-capture", func(t *testing.T) {
 		key, err := authority.GenerateLineageKey()
 		if err != nil {
 			t.Fatal(err)
 		}
-		fx := newPP10DrillFixture(t, rig, key)
-		fxReadyOwnGuardedRole(t, fx)
+		fx := fxScopedDrillFixture(t, rig, key, custody, "positive-control")
 		pp10AllSurfaces(t, fx)
 		positive = fxReadyReadImage(t, fx).identity
 		svc := replayRecovery(t, fx)
@@ -213,8 +412,7 @@ func drillFXRecoveryReady(t *testing.T, rig *drillRig) string {
 	if t.Failed() {
 		t.Fatal("isolated valid capture control failed")
 	}
-	fx := newPP10DrillFixture(t, rig, rig.lineage)
-	fxReadyOwnGuardedRole(t, fx)
+	fx := fxScopedDrillFixture(t, rig, rig.lineage, custody, "target")
 	pp10AllSurfaces(t, fx)
 	initial := fxReadyReadImage(t, fx)
 	if initial.identity.tenant == positive.tenant || initial.identity.schema == positive.schema || initial.identity.guarded == positive.guarded || initial.identity.serving == positive.serving {
