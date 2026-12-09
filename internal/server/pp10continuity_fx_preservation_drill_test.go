@@ -5,8 +5,11 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"reflect"
 	"strings"
@@ -14,7 +17,9 @@ import (
 	"time"
 
 	"github.com/Zutfen-LLC/charter/internal/authority"
+	"github.com/Zutfen-LLC/charter/internal/handoff"
 	"github.com/Zutfen-LLC/charter/internal/records"
+	"github.com/Zutfen-LLC/charter/internal/recovery"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -159,9 +164,203 @@ func f8PreservationRow(t *testing.T, r *drillRig) string {
 	if keyPath == "" || next.Digest() == source.lineage.Digest() {
 		t.Fatal("F8 successor custody or lineage separation failed")
 	}
-	panic("TODO Q-16-scenario.01: F8 design v4:25 fresh post-restore R2/I2 isolation; searched q07RestoredStack:435-479 and testdb/synthetic_runtime.go:15-99 (no post-barrier target-only precedent)")
-	panic("TODO Q-16-disclosure.01: calibrated per-instance storage observations not implemented")
-	panic("TODO Q-16-ac.01: calibrated per-request AC append observations not implemented")
+
+	// Close the Step-B gap first: every excluded old login is enumerated
+	// with its complete role membership on each image, and no excluded role
+	// reaches the image owner through any membership path.
+	f8EnumerateBarrierRoles(t, source, sourceBarrier, copyFx, copyBarriers)
+
+	// Fresh target-only pgB credentials, created only now by the separate
+	// pgB owner pool. They did not exist at either checkpoint and never
+	// carried or served K1. K2 stays custody-file only.
+	target := copyFx
+	oldRecords := f8OldCredential{Role: source.http.records.Config().ConnConfig.User, Password: source.http.records.Config().ConnConfig.Password}
+	oldIdentity := f8OldCredential{Role: source.http.identity.Config().ConnConfig.User, Password: source.http.identity.Config().ConnConfig.Password}
+	r2 := f8CreateTargetLogin(t, r, copyWitness, "records", oldRecords, oldIdentity)
+	i2 := f8CreateTargetLogin(t, r, copyWitness, "identity", oldRecords, oldIdentity)
+	f8CompareRestoredPrivileges(t, copyWitness, oldRecords.Role, r2.Role, f8RecordsPrivilegePairs)
+	f8CompareRestoredPrivileges(t, copyWitness, oldIdentity.Role, i2.Role, f8IdentityPrivilegePairs)
+	f8ProveIsolation(t, r, copyWitness, []*f8TargetLogin{r2, i2}, []f8OldCredential{oldRecords, oldIdentity})
+
+	// Rebind the restored fixture onto the fresh credentials and compose the
+	// real production gated stack over them. K2 is still ungranted:
+	// composition must succeed against a genuine authenticated
+	// forbidden-with-snapshot head carried by the active recovery owner,
+	// never a transport failure.
+	target.http.records, target.http.identity = r2.Pool, i2.Pool
+	target.lineage = next
+	target.http.service = &records.Service{Store: &records.Store{DB: r2.Pool}, Backend: target.http.fixture, Storage: target.http.fixture, Retained: true, Logf: func(string, ...any) {}}
+	k2Serving := authority.NewClient(r.acURL, source.genesis.DeploymentID, source.genesis.GenesisDigest, source.vk, r.transport).WithLineage(next)
+	k2Gate := records.NewAuthorityGate(k2Serving)
+	drillStartup(t, k2Gate, target.http.ctx)
+	f8RequireForbiddenSnapshot(t, k2Serving, source.operator, target.http.ctx, target.http.e.tenant, "recovery", id, generation)
+	target.serving = k2Serving
+	f8ComposeTarget(t, copyWitness, target, k2Gate)
+	check("target composed")
+
+	// Pre-drain: the pgB handler refuses every surface under the exact
+	// recovery challenge with the full witness, hold and chain checks.
+	pp10RequireGateState(t, target, records.GateRecoveryPending)
+	_, preDrainChain := f8Chain(t, target)
+	for _, s := range surfaces {
+		check("before pre-drain " + s.ID)
+		drillRequireClosedRelease(t, target, s)
+		f8RequireUnchangedChain(t, target, preDrainChain)
+		check("after pre-drain " + s.ID)
+	}
+
+	// Quiesce every target session so the drain observes no outstanding
+	// target transaction; the R2 role itself stays LOGIN for reconnection.
+	r2.Pool.Reset()
+	i2.Pool.Reset()
+
+	// The real drain binds both independently verified old-role barriers.
+	drainProof, err := svc.Drain(target.http.ctx, target.http.e.tenant, id, recovery.DrainOptions{
+		OldLineageDigest:         source.lineage.Digest(),
+		AdmissionBarrierVerified: true,
+		Evidence:                 mustPP10JSON(t, map[string]any{"source": sourceBarrier, "copy": copyBarriers}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var census struct {
+		Lineage    authority.Digest `json:"lineage"`
+		DatabaseID string           `json:"database_system_identifier"`
+		Generation uint64           `json:"generation"`
+		Prepared   int              `json:"prepared_transactions"`
+		Idle       int              `json:"idle_in_transaction"`
+	}
+	if err := json.Unmarshal(drainProof, &census); err != nil {
+		t.Fatal(err)
+	}
+	var preparedXacts, openXacts int
+	if err := target.guarded.QueryRow(target.http.ctx, `SELECT count(*) FROM pg_prepared_xacts WHERE database=current_database()`).Scan(&preparedXacts); err != nil || preparedXacts != 0 {
+		t.Fatalf("F8 post-drain prepared census: %d %v", preparedXacts, err)
+	}
+	if err := target.guarded.QueryRow(target.http.ctx, `SELECT count(*) FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid=l.pid WHERE l.locktype='virtualxid' AND l.mode='ExclusiveLock' AND l.pid<>pg_backend_pid() AND a.datname=current_database() AND a.usename IS NOT NULL`).Scan(&openXacts); err != nil || openXacts != 0 {
+		t.Fatalf("F8 post-drain open-transaction census: %d %v", openXacts, err)
+	}
+	if census.Prepared != 0 || census.Idle != 0 || census.DatabaseID != copySystem || census.Generation != generation || census.Lineage != source.lineage.Digest() {
+		t.Fatalf("F8 drain proof does not bind the drained image: %+v", census)
+	}
+	check("drain")
+
+	// Reconnect R2 freshly while both old pgB logins stay excluded, and
+	// re-authenticate K2 against the still-active recovery owner.
+	r2.Pool.Reset()
+	if err := r2.Pool.Ping(target.http.ctx); err != nil {
+		t.Fatal(err)
+	}
+	copyCfg, err := pgxpool.ParseConfig(r.copyURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f8RequireExcludedOldLogins(t, target.http.ctx, copyFx.http.e.st.DB, copyCfg.ConnConfig, []f8OldCredential{oldRecords, oldIdentity})
+	f8RequireForbiddenSnapshot(t, k2Serving, source.operator, target.http.ctx, target.http.e.tenant, "recovery", id, generation)
+	pp10RequireGateState(t, target, records.GateRecoveryPending)
+	_, postDrainChain := f8Chain(t, target)
+	for _, s := range surfaces {
+		check("before post-drain " + s.ID)
+		drillRequireClosedRelease(t, target, s)
+		f8RequireUnchangedChain(t, target, postDrainChain)
+		check("after post-drain " + s.ID)
+	}
+
+	// Recovery terminal: the same real capture, the exact single-gap revoke
+	// replay, invalidation, attestation and S6 completion.
+	capture, err := svc.CaptureAndFence(target.http.ctx, target.http.e.tenant, id, generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if capture.ImagePosition != ack || len(capture.Gap) != 1 {
+		t.Fatalf("F8 unexpected recovery gap: image=%d ack=%d gap=%d", capture.ImagePosition, ack, len(capture.Gap))
+	}
+	check("capture")
+	terminalChain := f8RequireChainPrefix(t, target, postDrainChain)
+	step := pp10ReplayExactRevoke(t, target, capture.Gap[0], "f8-revoke-replay", "", 0)
+	if err := svc.Step(target.http.ctx, target.http.e.tenant, id, capture.FenceID, step); err != nil {
+		t.Fatal(err)
+	}
+	pp10CheckReplayStep(t, target, id, generation, capture.FenceID, step, true, true)
+	check("replay")
+	terminalChain = f8RequireChainPrefix(t, target, terminalChain)
+	if err := svc.Invalidate(target.http.ctx, target.http.e.tenant, id, capture.FenceID, []recovery.Invalidation{{GrantTable: "synthetic_inspection_requests", GrantID: surfaces[1].Grant, Reason: "gap_touched"}}); err != nil {
+		t.Fatal(err)
+	}
+	check("invalidation")
+	terminalChain = f8RequireChainPrefix(t, target, terminalChain)
+	if err := svc.Attest(target.http.ctx, target.http.e.tenant, id, generation); err != nil {
+		t.Fatal(err)
+	}
+	check("attestation")
+	terminalChain = f8RequireChainPrefix(t, target, terminalChain)
+	if err := svc.Complete(target.http.ctx, target.http.e.tenant, id, generation); err != nil {
+		t.Fatal(err)
+	}
+	pp10AssertCompletedRecovery(t, target, id, generation, capture.Gap)
+	check("S6 and completion")
+	f8RequireChainPrefix(t, target, terminalChain)
+
+	// The recovery owner is cleared and K2 is still ungranted: it must not
+	// be called open in this window.
+	if state := records.NewAuthorityGate(k2Serving).GateStateFor(target.http.ctx, target.http.e.st.DB, target.http.e.tenant); state != records.GateClosedLineage {
+		t.Fatalf("F8 ungranted K2 state=%s, want CLOSED_LINEAGE", state)
+	}
+
+	// A fresh handoff owner on the pgB guarded pool: the missing-proof
+	// refusal must leave a NEW active handoff owner, not the completed
+	// recovery owner. The recovery receipt is not a handoff-owner proof.
+	handoffService, err := handoff.NewService(source.operator, target.guarded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("F8_RECOVERY_SERVICE instance=%p handoff_instance=%p", svc, handoffService)
+	handoffOwner, _ := lineageDrillStartHandoff(t, handoffService, target.http.ctx, target.http.e.tenant, source.lineage.Digest(), next.Digest())
+	if handoffOwner.ControlSlot.Kind != "handoff" || handoffOwner.ControlSlot.ID == id || handoffOwner.ControlSlot.Generation == 0 {
+		t.Fatalf("F8 handoff owner is not a new control owner: %+v", handoffOwner.ControlSlot)
+	}
+	check("handoff owner")
+
+	// Under the new handoff owner: re-run the positive old-role exclusion on
+	// pgA bound to K1/pgA, and independently recheck the pgB exclusions.
+	freshProof := pp10PositiveBarrier(t, source, handoffOwner.ControlSlot.ID, handoffOwner.ControlSlot.Generation)
+	if freshProof.ControlKind != "handoff" || freshProof.ControlID != handoffOwner.ControlSlot.ID || freshProof.Generation != handoffOwner.ControlSlot.Generation || freshProof.Lineage != source.lineage.Digest() || freshProof.SystemID != sourceBarrier.SystemID || freshProof.Database != sourceBarrier.Database || freshProof.Schema != sourceBarrier.Schema {
+		t.Fatalf("F8 fresh handoff barrier does not bind K1/pgA/handoff owner: %+v", freshProof)
+	}
+	f8ReexcludeCopiedRoles(t, r, target, []f8OldCredential{oldRecords, oldIdentity}, handoffOwner.ControlSlot.ID, handoffOwner.ControlSlot.Generation, sourceBarrier)
+	sourceBinding := lineageDrillSource(t, source)
+	preHandoffHead, preHandoffChain := f8Chain(t, target)
+	evidence, err := constructLineageDrainEvidence(mustPP10JSON(t, freshProof), lineageDrainBinding{
+		SourceSystemID: sourceBinding.SystemID, SourceDatabase: sourceBinding.Database, SourceSchema: sourceBinding.Schema,
+		TargetImage: copySystem, ControlID: handoffOwner.ControlSlot.ID, ControlKind: "handoff",
+		Generation: handoffOwner.ControlSlot.Generation, Lineage: source.lineage.Digest(),
+	})
+	if err != nil {
+		t.Fatalf("F8 handoff drain proof binding: %v", err)
+	}
+	if err := handoffService.Handoff(target.http.ctx, target.http.e.tenant, source.lineage.Digest(), next.Digest(), evidence); err != nil {
+		t.Fatalf("F8 handoff after positive drain proof: %v", err)
+	}
+	lineageAssertGrantSourceTarget(t, source, target, handoffOwner)
+	f8RequireHandoffGrant(t, target, source.lineage.Digest(), preHandoffChain, preHandoffHead, handoffOwner, next.Digest(), copySystem)
+	check("handoff grant")
+
+	// Only after the target acknowledged the grant: exact K2 open on the
+	// working pgB pool, K1 fenced at the AC, both old logins still excluded,
+	// then each still-valid protected release serves with one allow.
+	pp10RequireGateState(t, target, records.GateOpenCurrent)
+	var fenced *authority.APIError
+	if _, headErr := source.serving.Head(source.http.ctx, source.http.e.tenant); !errors.As(headErr, &fenced) || fenced.Code != "forbidden" || fenced.Head == nil || fenced.Head.ActiveLineage != next.Digest() {
+		t.Fatalf("F8 K1 head is not refused as fenced: %v", headErr)
+	}
+	f8RequireExcludedOldLogins(t, source.http.ctx, source.http.e.st.DB, source.http.records.Config().ConnConfig, []f8OldCredential{oldRecords, oldIdentity})
+	for _, s := range []pp10Surface{surfaces[0], surfaces[2], surfaces[3]} {
+		pp10SurfaceRead(t, target, s, http.StatusOK)
+		check("reopened " + s.ID)
+	}
+	pp10SurfaceRead(t, target, surfaces[1], http.StatusNotFound)
+	check("revoked surface stays closed")
+	return fmt.Sprintf("F8 scenario: R2=%s I2=%s target-only composition refused stale/admitted/pre-drain/post-drain windows; real drain, single-gap replay, attestation, S6 completion and fresh handoff owner %s/%d granted K2 on %s/%s", r2.Role, i2.Role, handoffOwner.ControlSlot.ID, handoffOwner.ControlSlot.Generation, copyDB, copySystem)
 }
 
 // f8CopyBarrier records the independently observed exclusion on pgB. An
@@ -592,5 +791,427 @@ func (w *f8Witness) check(t *testing.T, phase string) {
 	t.Helper()
 	if w.called(t) || pp10PreservationSnapshot(t, w.fx) != w.baseline {
 		t.Fatalf("%s: preservation witness changed", phase)
+	}
+}
+
+// f8OldCredential carries one excluded old login for re-authentication
+// probes. The password is never logged or serialized.
+type f8OldCredential struct {
+	Role     string `json:"role"`
+	Password string `json:"-"`
+}
+
+// f8RoleInventory is the complete catalog enumeration of one role on one
+// image: privilege flags, direct and inherited memberships, session census.
+type f8RoleInventory struct {
+	Role        string   `json:"role"`
+	Absent      bool     `json:"absent"`
+	Database    string   `json:"database"`
+	SystemID    string   `json:"system_identifier"`
+	Schema      string   `json:"schema"`
+	CanLogin    bool     `json:"can_login"`
+	Superuser   bool     `json:"superuser"`
+	CreateRole  bool     `json:"create_role"`
+	CreateDB    bool     `json:"create_db"`
+	Replication bool     `json:"replication"`
+	BypassRLS   bool     `json:"bypass_rls"`
+	MemberOf    []string `json:"direct_memberships"`
+	Inherited   []string `json:"inherited_memberships"`
+	Sessions    int      `json:"sessions"`
+}
+
+func f8ReadRoleInventory(t *testing.T, ctx context.Context, owner *pgxpool.Pool, role string) f8RoleInventory {
+	t.Helper()
+	inv := f8RoleInventory{Role: role}
+	if err := owner.QueryRow(ctx, `SELECT current_database(),system_identifier::text,current_schema() FROM pg_control_system()`).Scan(&inv.Database, &inv.SystemID, &inv.Schema); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.QueryRow(ctx, `SELECT NOT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=$1)`, role).Scan(&inv.Absent); err != nil {
+		t.Fatal(err)
+	}
+	if inv.Absent {
+		return inv
+	}
+	const query = `WITH RECURSIVE inherited(roleid) AS (
+ SELECT roleid FROM pg_auth_members WHERE member=(SELECT oid FROM pg_roles WHERE rolname=$1)
+ UNION
+ SELECT m.roleid FROM pg_auth_members m JOIN inherited i ON m.member=i.roleid
+), direct AS (
+ SELECT roleid FROM pg_auth_members WHERE member=(SELECT oid FROM pg_roles WHERE rolname=$1)
+)
+SELECT r.rolcanlogin,r.rolsuper,r.rolcreaterole,r.rolcreatedb,r.rolreplication,r.rolbypassrls,
+ COALESCE((SELECT jsonb_agg(g.rolname ORDER BY g.rolname)::text FROM pg_roles g JOIN direct d ON d.roleid=g.oid),'[]'),
+ COALESCE((SELECT jsonb_agg(g.rolname ORDER BY g.rolname)::text FROM pg_roles g JOIN inherited i ON i.roleid=g.oid),'[]'),
+ (SELECT count(*) FROM pg_stat_activity a WHERE a.usename=$1)
+FROM pg_roles r WHERE r.rolname=$1`
+	var direct, inherited string
+	if err := owner.QueryRow(ctx, query, role, role).Scan(&inv.CanLogin, &inv.Superuser, &inv.CreateRole, &inv.CreateDB, &inv.Replication, &inv.BypassRLS, &direct, &inherited, &inv.Sessions); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(direct), &inv.MemberOf); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(inherited), &inv.Inherited); err != nil {
+		t.Fatal(err)
+	}
+	return inv
+}
+
+func f8RequireExcludedInventory(t *testing.T, inv f8RoleInventory, label string) {
+	t.Helper()
+	if inv.Absent {
+		return
+	}
+	if inv.CanLogin || inv.Sessions != 0 || inv.Superuser || inv.CreateRole || inv.CreateDB || inv.Replication || inv.BypassRLS {
+		t.Fatalf("F8 %s old login inventory is not durably excluded: %+v", label, inv)
+	}
+}
+
+// f8EnumerateBarrierRoles closes the Step-B gap: after both independently
+// observed barriers, both old logins are enumerated on each image with their
+// full membership and flags, and no excluded role can reach the image owner
+// through any membership path.
+func f8EnumerateBarrierRoles(t *testing.T, source *pp10ContinuityFixture, sourceBarrier pp10BarrierReceipt, copyFx *pp10ContinuityFixture, copyBarriers []f8CopyBarrier) {
+	t.Helper()
+	ctx := source.http.ctx
+	sourceOwner := source.http.e.st.DB
+	inventories := map[string]f8RoleInventory{}
+	for _, role := range []string{sourceBarrier.ServingRole, source.http.identity.Config().ConnConfig.User} {
+		inv := f8ReadRoleInventory(t, ctx, sourceOwner, role)
+		f8RequireExcludedInventory(t, inv, "pgA "+role)
+		var reachesOwner bool
+		if err := sourceOwner.QueryRow(ctx, `SELECT pg_has_role($1,$2,'MEMBER') OR pg_has_role($1,$2,'USAGE') OR pg_has_role($1,$2,'SET')`, role, sourceOwner.Config().ConnConfig.User).Scan(&reachesOwner); err != nil || reachesOwner {
+			t.Fatalf("F8 pgA old role %s reaches the image owner: %v", role, err)
+		}
+		inventories["pgA/"+role] = inv
+	}
+	copyOwner := copyFx.http.e.st.DB
+	for _, b := range copyBarriers {
+		inv := f8ReadRoleInventory(t, ctx, copyOwner, b.Role)
+		f8RequireExcludedInventory(t, inv, "pgB "+b.Role)
+		if inv.Absent != b.Absent {
+			t.Fatalf("F8 pgB old role %s absence disagrees with its barrier receipt: inventory=%+v receipt_absent=%t", b.Role, inv, b.Absent)
+		}
+		var reachesOwner bool
+		if err := copyOwner.QueryRow(ctx, `SELECT pg_has_role($1,$2,'MEMBER') OR pg_has_role($1,$2,'USAGE') OR pg_has_role($1,$2,'SET')`, b.Role, copyOwner.Config().ConnConfig.User).Scan(&reachesOwner); err != nil || reachesOwner {
+			t.Fatalf("F8 pgB old role %s reaches the image owner: %v", b.Role, err)
+		}
+		inventories["pgB/"+b.Role] = inv
+	}
+	t.Logf("F8_BARRIER_ROLE_MEMBERSHIP %s", mustPP10JSON(t, inventories))
+}
+
+// f8TargetLogin is one fresh target-only pgB credential and its readback.
+type f8TargetLogin struct {
+	Role      string          `json:"role"`
+	Database  string          `json:"database"`
+	SystemID  string          `json:"system_identifier"`
+	Schema    string          `json:"schema"`
+	Inventory f8RoleInventory `json:"inventory"`
+	Pool      *pgxpool.Pool   `json:"-"`
+}
+
+// f8CreateTargetLogin creates one fresh target-only login on pgB through the
+// separate owner pool, with only the privileges the restored records or
+// identity pool requires. The login did not exist at either checkpoint, is no
+// superuser, database/schema owner or recovery writer, cannot assume any old
+// login or the owner, and is dropped again by attempt-local cleanup.
+func f8CreateTargetLogin(t *testing.T, r *drillRig, w *f8Witness, kind string, old ...f8OldCredential) *f8TargetLogin {
+	t.Helper()
+	ctx := w.fx.http.ctx
+	owner := w.owner
+	var nameBytes, passBytes [12]byte
+	if _, err := rand.Read(nameBytes[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rand.Read(passBytes[:]); err != nil {
+		t.Fatal(err)
+	}
+	role := "charter_f8_rec_" + hex.EncodeToString(nameBytes[:])
+	if kind == "identity" {
+		role = "charter_f8_id_" + hex.EncodeToString(nameBytes[:])
+	}
+	password := "f8-target-" + hex.EncodeToString(passBytes[:])
+	var exists bool
+	if err := owner.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=$1)`, role).Scan(&exists); err != nil || exists {
+		t.Fatalf("F8 fresh target-only login %s already exists: %v", role, err)
+	}
+	if _, err := owner.Exec(ctx, "CREATE ROLE "+pgx.Identifier{role}.Sanitize()+" LOGIN PASSWORD '"+password+"'"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := owner.Exec(cleanupCtx, "DROP OWNED BY "+pgx.Identifier{role}.Sanitize()); err != nil {
+			t.Errorf("F8 cleanup target login %s: %v", role, err)
+		}
+		if _, err := owner.Exec(cleanupCtx, "DROP ROLE "+pgx.Identifier{role}.Sanitize()); err != nil {
+			t.Errorf("F8 cleanup target login %s: %v", role, err)
+		}
+	})
+	if _, err := owner.Exec(ctx, "GRANT USAGE ON SCHEMA "+pgx.Identifier{w.schema}.Sanitize()+" TO "+pgx.Identifier{role}.Sanitize()); err != nil {
+		t.Fatal(err)
+	}
+	probeQuery := `SELECT count(*) FROM synthetic_authority_position`
+	switch kind {
+	case "records":
+		if _, err := owner.Exec(ctx, "GRANT charter_synthetic_inspection TO "+pgx.Identifier{role}.Sanitize()); err != nil {
+			t.Fatal(err)
+		}
+	case "identity":
+		probeQuery = `SELECT count(*) FROM tenants`
+		for _, table := range []string{"tenants", "users", "identities", "tenant_roles"} {
+			if _, err := owner.Exec(ctx, "GRANT SELECT ON "+pgx.Identifier{w.schema, table}.Sanitize()+" TO "+pgx.Identifier{role}.Sanitize()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	default:
+		t.Fatalf("unknown F8 target login kind %q", kind)
+	}
+	cfg, err := pgxpool.ParseConfig(r.copyURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.User = role
+	cfg.ConnConfig.Password = password
+	cfg.ConnConfig.RuntimeParams["search_path"] = w.schema
+	cfg.ConnConfig.RuntimeParams["application_name"] = "charter_test_f8_" + role
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	login := f8TargetLogin{Role: role}
+	var user, session string
+	if err := pool.QueryRow(ctx, `SELECT current_user,session_user,current_database(),system_identifier::text,current_schema() FROM pg_control_system()`).Scan(&user, &session, &login.Database, &login.SystemID, &login.Schema); err != nil {
+		t.Fatal(err)
+	}
+	if user != role || session != role || login.Schema != w.schema {
+		t.Fatalf("F8 %s authenticated identity mismatch: user=%s session=%s schema=%s", role, user, session, login.Schema)
+	}
+	var probe int
+	if err := pool.QueryRow(ctx, probeQuery).Scan(&probe); err != nil {
+		t.Fatalf("F8 %s harmless authorized query failed: %v", role, err)
+	}
+	login.Inventory = f8ReadRoleInventory(t, ctx, owner, role)
+	if !login.Inventory.CanLogin || login.Inventory.Superuser || login.Inventory.CreateRole || login.Inventory.CreateDB || login.Inventory.Replication || login.Inventory.BypassRLS {
+		t.Fatalf("F8 %s inventory flags invalid: %+v", role, login.Inventory)
+	}
+	want := []string{}
+	if kind == "records" {
+		want = []string{"charter_synthetic_inspection"}
+	}
+	if !reflect.DeepEqual(login.Inventory.MemberOf, want) || !reflect.DeepEqual(login.Inventory.Inherited, want) {
+		t.Fatalf("F8 %s membership mismatch: direct=%v inherited=%v want=%v", role, login.Inventory.MemberOf, login.Inventory.Inherited, want)
+	}
+	w.checkServingACL(t, role)
+	for _, prior := range old {
+		var assumable bool
+		if err := owner.QueryRow(ctx, `SELECT pg_has_role($1,$2,'MEMBER') OR pg_has_role($1,$2,'USAGE') OR pg_has_role($1,$2,'SET')`, role, prior.Role).Scan(&assumable); err != nil || assumable {
+			t.Fatalf("F8 %s can assume old login %s: %v", role, prior.Role, err)
+		}
+	}
+	login.Pool = pool
+	t.Logf("F8_TARGET_LOGIN role=%s kind=%s database=%s system=%s", role, kind, login.Database, login.SystemID)
+	return &login
+}
+
+// f8PrivilegePair is one (table, privilege) projection compared between the
+// restored old role and the fresh target-only login.
+type f8PrivilegePair struct {
+	Table     string `json:"table"`
+	Privilege string `json:"privilege"`
+}
+
+var f8RecordsPrivilegePairs = []f8PrivilegePair{
+	{"holds", "SELECT"}, {"holds", "INSERT"}, {"holds", "UPDATE"},
+	{"synthetic_authority_position", "SELECT"}, {"synthetic_authority_position", "INSERT"},
+	{"synthetic_membership_grants", "SELECT"}, {"synthetic_read_grants", "SELECT"},
+	{"synthetic_read_decisions", "SELECT"}, {"synthetic_read_decisions", "INSERT"},
+	{"synthetic_inspection_requests", "SELECT"}, {"synthetic_recovery_audit", "SELECT"},
+}
+
+var f8IdentityPrivilegePairs = []f8PrivilegePair{
+	{"tenants", "SELECT"}, {"users", "SELECT"}, {"identities", "SELECT"}, {"tenant_roles", "SELECT"},
+	{"holds", "SELECT"}, {"holds", "INSERT"},
+}
+
+// f8CompareRestoredPrivileges compares effective catalog privileges of the
+// fresh login against the restored old role it replaces.
+func f8CompareRestoredPrivileges(t *testing.T, w *f8Witness, oldRole, freshRole string, pairs []f8PrivilegePair) {
+	t.Helper()
+	ctx := w.fx.http.ctx
+	for _, p := range pairs {
+		var oldPriv, freshPriv bool
+		if err := w.owner.QueryRow(ctx, `SELECT has_table_privilege($1,$2,$3),has_table_privilege($4,$2,$3)`, oldRole, pgx.Identifier{w.schema, p.Table}.Sanitize(), p.Privilege, freshRole).Scan(&oldPriv, &freshPriv); err != nil {
+			t.Fatal(err)
+		}
+		if oldPriv != freshPriv {
+			t.Fatalf("F8 fresh login %s effective %s on %s=%t differs from restored role %s=%t", freshRole, p.Privilege, p.Table, freshPriv, oldRole, oldPriv)
+		}
+	}
+}
+
+// f8ProveIsolation runs the negative controls against the fresh logins: real
+// SET ROLE escalation attempts against every old login and the image owner
+// must fail, schema CREATE must fail, and the old credentials must still be
+// refused after the fresh logins exist.
+func f8ProveIsolation(t *testing.T, r *drillRig, w *f8Witness, fresh []*f8TargetLogin, old []f8OldCredential) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(w.fx.http.ctx, 15*time.Second)
+	defer cancel()
+	for _, login := range fresh {
+		for _, prior := range old {
+			if _, err := login.Pool.Exec(ctx, "SET ROLE "+pgx.Identifier{prior.Role}.Sanitize()); err == nil {
+				t.Fatalf("F8 %s assumed old login %s", login.Role, prior.Role)
+			}
+		}
+		if _, err := login.Pool.Exec(ctx, "SET ROLE "+pgx.Identifier{w.owner.Config().ConnConfig.User}.Sanitize()); err == nil {
+			t.Fatalf("F8 %s assumed the image owner", login.Role)
+		}
+		if _, err := login.Pool.Exec(ctx, "CREATE TABLE "+pgx.Identifier{w.schema, "f8_escalation_probe"}.Sanitize()+" (x int)"); err == nil {
+			t.Fatalf("F8 %s created a table in the trusted schema", login.Role)
+		}
+	}
+	cfg, err := pgxpool.ParseConfig(r.copyURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, prior := range old {
+		f8RequireExcludedLogin(t, ctx, w.owner, cfg.ConnConfig, prior.Role, prior.Password)
+	}
+}
+
+// f8RequireExcludedLogin proves one old login is durably NOLOGIN with zero
+// sessions and that a real fresh authentication attempt is refused 28000.
+func f8RequireExcludedLogin(t *testing.T, ctx context.Context, owner *pgxpool.Pool, base *pgx.ConnConfig, role, password string) {
+	t.Helper()
+	var noLogin bool
+	if err := owner.QueryRow(ctx, `SELECT NOT rolcanlogin FROM pg_roles WHERE rolname=$1`, role).Scan(&noLogin); err != nil || !noLogin {
+		t.Fatalf("F8 old login %s is not durably NOLOGIN: %v", role, err)
+	}
+	var sessions int
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE usename=$1`, role).Scan(&sessions); err != nil || sessions != 0 {
+		t.Fatalf("F8 old login %s has sessions: %d %v", role, sessions, err)
+	}
+	reconnect := base.Copy()
+	reconnect.User = role
+	reconnect.Password = password
+	reconnect.ConnectTimeout = 2 * time.Second
+	conn, err := pgx.ConnectConfig(ctx, reconnect)
+	if conn != nil {
+		_ = conn.Close(context.Background())
+	}
+	var refused *pgconn.PgError
+	if !errors.As(err, &refused) || refused.Code != "28000" {
+		t.Fatalf("F8 old login %s reconnect was not refused 28000: %v", role, err)
+	}
+}
+
+func f8RequireExcludedOldLogins(t *testing.T, ctx context.Context, owner *pgxpool.Pool, base *pgx.ConnConfig, creds []f8OldCredential) {
+	t.Helper()
+	for _, c := range creds {
+		f8RequireExcludedLogin(t, ctx, owner, base, c.Role, c.Password)
+	}
+}
+
+// f8ReexcludeCopiedRoles re-runs the pgB old-login exclusion under a new
+// control owner and records fresh receipts bound to that owner.
+func f8ReexcludeCopiedRoles(t *testing.T, r *drillRig, fx *pp10ContinuityFixture, creds []f8OldCredential, controlID string, generation uint64, barrier pp10BarrierReceipt) []f8CopyBarrier {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(fx.http.ctx, 15*time.Second)
+	defer cancel()
+	head, err := fx.operator.Head(ctx, fx.http.e.tenant)
+	if err != nil || head.ControlSlot.Kind != "handoff" || head.ControlSlot.ID != controlID || head.ControlSlot.Generation != generation {
+		t.Fatalf("F8 pgB re-exclusion lacks the exact handoff owner: %v", err)
+	}
+	cfg, err := pgxpool.ParseConfig(r.copyURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipts := make([]f8CopyBarrier, 0, len(creds))
+	for _, c := range creds {
+		f8RequireExcludedLogin(t, ctx, fx.http.e.st.DB, cfg.ConnConfig, c.Role, c.Password)
+		receipts = append(receipts, f8CopyBarrier{ControlID: controlID, Generation: generation, Lineage: barrier.Lineage, Database: barrier.Database, SystemID: barrier.SystemID, Schema: barrier.Schema, Role: c.Role, Backends: []pp10DrainedBackend{}, ReconnectSQLState: "28000"})
+	}
+	t.Logf("F8_COPY_REEXCLUSION %s", mustPP10JSON(t, receipts))
+	return receipts
+}
+
+// f8RequireForbiddenSnapshot proves a serving head read returns the genuine
+// authenticated forbidden-with-snapshot challenge bound to the pinned genesis
+// and the named active control owner, not a transport or nonce failure.
+func f8RequireForbiddenSnapshot(t *testing.T, serving *authority.Client, operator *authority.Client, ctx context.Context, tenant, controlKind, controlID string, generation uint64) authority.HeadInfo {
+	t.Helper()
+	owner, err := operator.Head(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = serving.Head(ctx, tenant)
+	var forbidden *authority.APIError
+	if !errors.As(err, &forbidden) || forbidden.Code != "forbidden" || forbidden.Head == nil {
+		t.Fatalf("F8 serving head was not an authenticated forbidden-with-snapshot: %v", err)
+	}
+	if forbidden.Head.GenesisDigest != owner.GenesisDigest || forbidden.Head.SlotHead != owner.SlotHead || forbidden.Head.AuthorityHead != owner.AuthorityHead || forbidden.Head.AuthorityHeadDigest != owner.AuthorityHeadDigest || !forbidden.Head.RecoveryActive || forbidden.Head.ControlSlot.Kind != controlKind || forbidden.Head.ControlSlot.ID != controlID || forbidden.Head.ControlSlot.Generation != generation {
+		t.Fatalf("F8 forbidden snapshot does not match the active %s owner: %+v vs %+v", controlKind, forbidden.Head, owner)
+	}
+	return *forbidden.Head
+}
+
+func f8RequireUnchangedChain(t *testing.T, fx *pp10ContinuityFixture, prior []authority.Record) {
+	t.Helper()
+	_, chain := f8Chain(t, fx)
+	if len(chain) != len(prior) || !reflect.DeepEqual(chain, prior) {
+		t.Fatal("F8 gate request changed the signed chain")
+	}
+}
+
+// f8RequireChainPrefix proves the signed chain retains its exact prior
+// prefix across a protocol stage and returns the extended chain.
+func f8RequireChainPrefix(t *testing.T, fx *pp10ContinuityFixture, prior []authority.Record) []authority.Record {
+	t.Helper()
+	_, chain := f8Chain(t, fx)
+	if len(chain) < len(prior) || !reflect.DeepEqual(chain[:len(prior)], prior) {
+		t.Fatal("F8 signed chain prefix changed")
+	}
+	return chain
+}
+
+// f8RequireHandoffGrant verifies the handoff added exactly one positioned
+// authority record granting K2, fencing K1, targeting the pgB image, that
+// the archived signed prefix is retained, the control slot is cleared, and
+// pgB acknowledged the grant at that exact position.
+func f8RequireHandoffGrant(t *testing.T, fx *pp10ContinuityFixture, fenced authority.Digest, prior []authority.Record, priorHead authority.HeadInfo, owner authority.HeadInfo, next authority.Digest, targetImage string) {
+	t.Helper()
+	head, chain := f8Chain(t, fx)
+	if head.AuthorityHead != priorHead.AuthorityHead+1 {
+		t.Fatalf("F8 handoff head=%d want=%d", head.AuthorityHead, priorHead.AuthorityHead+1)
+	}
+	if head.ActiveLineage != next || head.ControlSlot != (authority.ControlSlot{}) {
+		t.Fatalf("F8 handoff did not complete clearance: active=%q slot=%+v", head.ActiveLineage, head.ControlSlot)
+	}
+	if len(chain) < len(prior) || !reflect.DeepEqual(chain[:len(prior)], prior) {
+		t.Fatal("F8 handoff changed the archived signed prefix")
+	}
+	grants := 0
+	for _, rec := range chain[len(prior):] {
+		if !rec.Kind.IsAuthority() {
+			continue
+		}
+		grants++
+		var grant authority.LineageGrantPayload
+		if grants > 1 || rec.Kind != authority.KindLineageGrant || rec.Position != priorHead.AuthorityHead+1 || json.Unmarshal(rec.Payload, &grant) != nil || grant.HandoffID != owner.ControlSlot.ID || grant.Generation != owner.ControlSlot.Generation || grant.NewLineage != next || grant.FencedLineage != fenced || grant.TargetImage != targetImage {
+			t.Fatalf("F8 handoff grant record mismatch: position=%d kind=%s", rec.Position, rec.Kind)
+		}
+	}
+	if grants != 1 {
+		t.Fatalf("F8 handoff authority records=%d want=1", grants)
+	}
+	var position, acked uint64
+	if err := fx.http.records.QueryRow(fx.http.ctx, `SELECT position,acked_position FROM synthetic_authority_position WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&position, &acked); err != nil {
+		t.Fatal(err)
+	}
+	if position != head.AuthorityHead || acked != head.AuthorityHead {
+		t.Fatalf("F8 pgB markers did not acknowledge the grant: position=%d acked=%d head=%d", position, acked, head.AuthorityHead)
 	}
 }
