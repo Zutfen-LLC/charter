@@ -13,7 +13,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
+	"regexp"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -449,7 +453,94 @@ func (h *fxF4LostResponse) RoundTrip(req *http.Request) (*http.Response, error) 
 
 // A nontransactional sequence records that the resolver reached the UPDATE
 // even though the injected exception rolls the resolver transaction back.
-func fxF4InstallAbort(t *testing.T, fx *pp10ContinuityFixture) {
+// fxF4ControllerContractSHA256 pins the shared retained controller cleanup
+// contract (lanes/fb1-impl/FB1-CONTROLLER-CLEANUP-CONTRACT.md) by exact
+// digest; the controller consumes it per execution/SOP-fx-run.md.
+const fxF4ControllerContractSHA256 = "30f5b3aed95eef324ca1dba994cfddfc73fbb08459c9280eb4c940a35a6b9a25"
+
+type fxF4Custody struct {
+	row      string
+	producer string
+	runID    string
+	source   string
+	binding  string
+	events   []map[string]any
+}
+
+func (c *fxF4Custody) record(t *testing.T, event map[string]any) {
+	t.Helper()
+	c.events = append(c.events, event)
+	data, err := json.Marshal(event)
+	if err != nil {
+		t.Errorf("F4 custody event encoding: %v", err)
+		return
+	}
+	t.Logf("F4_CUSTODY_RESOURCE %s", data)
+}
+
+func fxF4StartCustody(t *testing.T, rig *drillRig, row string) *fxF4Custody {
+	t.Helper()
+	c := &fxF4Custody{row: row, producer: os.Getenv("PP10_PRODUCER_SHA"), binding: "unknown", events: []map[string]any{}}
+	if rig != nil && rig.results != "" {
+		raw, err := os.ReadFile(filepath.Join(filepath.Dir(rig.results), "source-manifest.json"))
+		var m struct {
+			Producer string `json:"producer_sha"`
+			Source   string `json:"source_directory"`
+			Tree     string `json:"tree_oid"`
+		}
+		if err == nil && json.Unmarshal(raw, &m) == nil && m.Producer == c.producer && filepath.IsAbs(m.Source) && filepath.Clean(m.Source) == m.Source && regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(m.Tree) {
+			name := filepath.Base(m.Source)
+			if strings.HasPrefix(name, "source-") && regexp.MustCompile(`^[0-9]{8}T[0-9]{6}Z-[0-9]+-[0-9a-f]{16}$`).MatchString(strings.TrimPrefix(name, "source-")) {
+				c.runID, c.source, c.binding = strings.TrimPrefix(name, "source-"), m.Source, "source-manifest-observed-controller-verification-required"
+			}
+		}
+	}
+	c.record(t, map[string]any{"event": "fixture-setup-start", "row": row, "run_id": c.runID, "binding": c.binding, "producer_sha": c.producer})
+	t.Cleanup(func() {
+		contract := map[string]any{
+			"version": "pp10-fx-custody-v1", "row_id": c.row, "producer_sha": c.producer,
+			"run_id": c.runID, "source_directory": c.source, "attempt_binding": c.binding,
+			"namespace": "controller-must-bind", "contract_sha256": fxF4ControllerContractSHA256,
+			"contract_path":          "lanes/fb1-impl/FB1-CONTROLLER-CLEANUP-CONTRACT.md",
+			"controller_obligations": []string{"capture-exact-owned-acquisitions", "preserve-and-hash-evidence", "remove-only-exact-owned-resources", "verify-each-runtime-absence", "fail-closed-on-unknown"},
+			"inherited_fixture_note": "pp10SupplementFixture helper-internal cleanups are not individually bound below this record; on partial setup the controller retains the exact owned PG container/volume and disposes it by verified identity",
+			"cleanup_proven":         false, "test_failed": t.Failed(), "events": c.events,
+		}
+		if c.runID != "" {
+			base := filepath.Dir(c.source)
+			contract["derived_candidate_paths"] = []string{filepath.Join(base, "attempt-"+c.runID), filepath.Join(base, "private-"+c.runID), filepath.Join(base, "acstore-"+c.runID), c.source}
+			contract["derived_candidate_volume_names"] = []string{"pp10-" + c.runID + "-pga", "pp10-" + c.runID + "-pgb"}
+			contract["docker_ownership_label"] = map[string]string{"key": "pp10-run", "value": c.runID}
+		}
+		data, err := json.MarshalIndent(contract, "", "  ")
+		if err != nil {
+			t.Errorf("F4 custody contract encoding: %v", err)
+			return
+		}
+		t.Logf("F4_CUSTODY %s", data)
+		if rig == nil || rig.results == "" {
+			t.Errorf("F4 custody output path unavailable")
+			return
+		}
+		path := filepath.Join(filepath.Dir(rig.results), "custody-"+strings.ToLower(row)+".json")
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			t.Errorf("F4 custody receipt create: %v", err)
+			return
+		}
+		if _, err = f.Write(append(data, '\n')); err != nil {
+			_ = f.Close()
+			t.Errorf("F4 custody receipt write: %v", err)
+			return
+		}
+		if err := f.Close(); err != nil {
+			t.Errorf("F4 custody receipt close: %v", err)
+		}
+	})
+	return c
+}
+
+func fxF4InstallAbort(t *testing.T, fx *pp10ContinuityFixture, custody *fxF4Custody) {
 	t.Helper()
 	db := fx.http.e.st.DB
 	setup := []struct{ create, drop string }{
@@ -465,6 +556,7 @@ func fxF4InstallAbort(t *testing.T, fx *pp10ContinuityFixture) {
 		if _, err := db.Exec(fx.http.ctx, step.create); err != nil {
 			t.Fatalf("F4 setup %s: %v", step.create, err)
 		}
+		custody.record(t, map[string]any{"event": "owned-db-object", "create": step.create, "drop": step.drop, "installed": true})
 		if step.drop != "" {
 			drop := step.drop
 			t.Cleanup(func() {
@@ -479,6 +571,7 @@ func fxF4InstallAbort(t *testing.T, fx *pp10ContinuityFixture) {
 }
 
 func fxF4Case(t *testing.T, rig *drillRig, id string) {
+	custody := fxF4StartCustody(t, rig, "Q-FX-LOST-ACK-"+id)
 	fx := pp10SupplementFixture(t, rig)
 	surface, table, target := fxF4Seed(t, fx, id)
 	expected := fxF4Expected(t, fx, id)
@@ -490,7 +583,7 @@ func fxF4Case(t *testing.T, rig *drillRig, id string) {
 	if len(before.UnresolvedIntents) != 0 {
 		t.Fatal("baseline unresolved")
 	}
-	fxF4InstallAbort(t, fx)
+	fxF4InstallAbort(t, fx, custody)
 	var rowBefore string
 	var posBefore, ackBefore uint64
 	if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, "SELECT to_jsonb(g)::text FROM "+table+" g WHERE tenant_id=$1 AND id=$2", fx.http.e.tenant, target).Scan(&rowBefore); err != nil {
@@ -508,6 +601,7 @@ func fxF4Case(t *testing.T, rig *drillRig, id string) {
 	if ap == bp {
 		t.Fatal("shared backend")
 	}
+	custody.record(t, map[string]any{"event": "attempt-local-pool", "producer_app": "charter_test_fx_f4_a", "producer_pid": ap, "waiter_app": "charter_test_fx_f4_b", "waiter_pid": bp, "cleanup": "t.Cleanup(pool.Close) per handler"})
 	h := &fxF4LostResponse{base: base, accepted: make(chan fxF4Accepted, 1), release: make(chan struct{})}
 	sw.Use(h)
 	ctx, cancel := context.WithCancel(fx.http.ctx)
@@ -536,6 +630,12 @@ func fxF4Case(t *testing.T, rig *drillRig, id string) {
 	})
 	allows := pp10SurfaceAllows(t, fx, surface)
 	oldUnknown := fxF4UnknownRows(t, fx)
+	// Preinstall the tenant-scoped abort control before the append window.
+	// Its baseline requires a later committed unknown audit, so the trigger
+	// can record an early hit but cannot be mistaken for a post-gate hit.
+	if _, err := fx.http.e.st.DB.Exec(ctx, `INSERT INTO fx_f4_abort(tenant_id,baseline) SELECT $1,coalesce(max(id),0) FROM synthetic_recovery_audit WHERE tenant_id=$1`, fx.http.e.tenant); err != nil {
+		t.Fatal(err)
+	}
 	as = true
 	go func() { adone <- a.send(ctx, "erin", http.MethodPost, pp10SurfaceRevokePath(surface), "") }()
 	var accepted fxF4Accepted
@@ -551,6 +651,13 @@ func fxF4Case(t *testing.T, rig *drillRig, id string) {
 	held, chain := fxF4Chain(t, fx)
 	if held.SlotHead != accepted.request.ExpectedSlot || held.AuthorityHead != before.AuthorityHead || len(held.UnresolvedIntents) != 1 || held.UnresolvedIntents[0] != ip.IntentID || !fxF4HasIntent(chain, accepted.request.ExpectedSlot, fx.http.e.tenant, ip.IntentID, table, target) || !bytes.Equal(chain[accepted.request.ExpectedSlot-1].Payload, accepted.request.Payload) || len(chain) != len(oldChain)+1 {
 		t.Fatal("accepted intent identity/chain mismatch")
+	}
+	if !reflect.DeepEqual(chain[:before.SlotHead], oldChain) {
+		t.Fatal("pre-intent signed chain prefix changed across the append")
+	}
+	intentRecord := chain[accepted.request.ExpectedSlot-1]
+	if intentRecord.Position != 0 || intentRecord.GoverningDigest != authority.ZeroDigest || intentRecord.CompletionRoot != authority.ZeroDigest {
+		t.Fatal("intent record not initial: positioned or carries governing/completion state")
 	}
 	var acceptedResponse authority.AppendResponse
 	if err := json.Unmarshal(accepted.response, &acceptedResponse); err != nil || !reflect.DeepEqual(acceptedResponse.Record, chain[accepted.request.ExpectedSlot-1]) || acceptedResponse.Head.SlotHead != held.SlotHead || acceptedResponse.Head.AuthorityHead != held.AuthorityHead || acceptedResponse.Head.AuthorityHeadDigest != held.AuthorityHeadDigest || acceptedResponse.Head.GenesisDigest != held.GenesisDigest {
@@ -617,7 +724,10 @@ func fxF4Case(t *testing.T, rig *drillRig, id string) {
 	if state != records.GateClosedTransition && state != records.GateClosedConflict {
 		t.Fatalf("unexpected gate state %s", state)
 	}
-	detail, _ := json.Marshal([]any{string(state), final.AuthorityHead, final.AuthorityHeadDigest.String()})
+	detail, err := json.Marshal([]any{string(state), final.AuthorityHead, final.AuthorityHeadDigest.String()})
+	if err != nil {
+		t.Fatalf("gate detail encoding: %v", err)
+	}
 	digest := sha256.Sum256(detail)
 	rows := fxF4UnknownRows(t, fx)
 	added := 0
