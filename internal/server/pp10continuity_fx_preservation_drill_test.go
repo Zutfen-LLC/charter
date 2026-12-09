@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -103,10 +104,17 @@ func f8PreservationRow(t *testing.T, r *drillRig) string {
 	}
 	sourceWitness := f8InstallWitness(t, source)
 	copyWitness := f8InstallWitness(t, copyFx)
+	// Q-16-disclosure.01: attach the additive per-instance storage witness
+	// before any measured refusal and calibrate each counter on an isolated
+	// sacrificial version.
+	sourceStorage := f8AttachStorageWitness(t, source.http.service, "source")
+	f8CalibrateStorageWitness(t, source.http.ctx, sourceStorage, "source")
+	var targetStorage *f8StorageWitness
 	check := func(phase string) {
 		t.Helper()
 		sourceWitness.check(t, "source "+phase)
 		copyWitness.check(t, "copy "+phase)
+		f8RequireNoStorageWrites(t, sourceStorage, "source "+phase)
 		ref := source.http.fixture.ref
 		storage := source.http.service.Storage
 		hold, err := storage.LegalHold(source.http.ctx, ref.Key, ref.Version)
@@ -115,6 +123,16 @@ func f8PreservationRow(t *testing.T, r *drillRig) string {
 		}
 		if err := storage.Head(source.http.ctx, ref.Key, ref.Version); err != nil {
 			t.Fatalf("F8 %s: fixture version absent: %v", phase, err)
+		}
+		if targetStorage != nil {
+			f8RequireNoStorageWrites(t, targetStorage, "target "+phase)
+			targetHold, targetErr := targetStorage.LegalHold(copyFx.http.ctx, ref.Key, ref.Version)
+			if targetErr != nil || targetHold != "ON" {
+				t.Fatalf("F8 %s: target fixture hold %q: %v", phase, targetHold, targetErr)
+			}
+			if headErr := targetStorage.Head(copyFx.http.ctx, ref.Key, ref.Version); headErr != nil {
+				t.Fatalf("F8 %s: target fixture version absent: %v", phase, headErr)
+			}
 		}
 	}
 	check("installed witnesses")
@@ -189,7 +207,10 @@ func f8PreservationRow(t *testing.T, r *drillRig) string {
 	// never a transport failure.
 	target.http.records, target.http.identity = r2.Pool, i2.Pool
 	target.lineage = next
-	target.http.service = &records.Service{Store: &records.Store{DB: r2.Pool}, Backend: target.http.fixture, Storage: target.http.fixture, Retained: true, Logf: func(string, ...any) {}}
+	targetService := &records.Service{Store: &records.Store{DB: r2.Pool}, Backend: target.http.fixture, Storage: target.http.fixture, Retained: true, Logf: func(string, ...any) {}}
+	targetStorage = f8AttachStorageWitness(t, targetService, "target")
+	f8CalibrateStorageWitness(t, target.http.ctx, targetStorage, "target")
+	target.http.service = targetService
 	k2Serving := authority.NewClient(r.acURL, source.genesis.DeploymentID, source.genesis.GenesisDigest, source.vk, r.transport).WithLineage(next)
 	k2Gate := records.NewAuthorityGate(k2Serving)
 	drillStartup(t, k2Gate, target.http.ctx)
@@ -1214,4 +1235,86 @@ func f8RequireHandoffGrant(t *testing.T, fx *pp10ContinuityFixture, fenced autho
 	if position != head.AuthorityHead || acked != head.AuthorityHead {
 		t.Fatalf("F8 pgB markers did not acknowledge the grant: position=%d acked=%d head=%d", position, acked, head.AuthorityHead)
 	}
+}
+
+// f8StorageWitness is the disclosure cell's additive per-instance wrapper: it
+// counts every attempted protection write (on, off, delete) including
+// attempts the backend rejects, and forwards reads unchanged.
+type f8StorageWitness struct {
+	records.RecordsStorage
+	ons, offs, deletes atomic.Int64
+}
+
+func (w *f8StorageWitness) SetLegalHold(ctx context.Context, key, version string, on bool) error {
+	if on {
+		w.ons.Add(1)
+	} else {
+		w.offs.Add(1)
+	}
+	return w.RecordsStorage.SetLegalHold(ctx, key, version, on)
+}
+
+func (w *f8StorageWitness) DeleteVersion(ctx context.Context, key, version string) error {
+	w.deletes.Add(1)
+	return w.RecordsStorage.DeleteVersion(ctx, key, version)
+}
+
+func (w *f8StorageWitness) counters() (int64, int64, int64) {
+	return w.ons.Load(), w.offs.Load(), w.deletes.Load()
+}
+
+// f8AttachStorageWitness wraps the service's RecordsStorage in place and
+// records the exact service/storage pointer identities: the composed
+// drillGatedStack stack retains this service pointer, so no unwrapped
+// instance exists on the measured paths.
+func f8AttachStorageWitness(t *testing.T, service *records.Service, label string) *f8StorageWitness {
+	t.Helper()
+	if service == nil || service.Storage == nil {
+		t.Fatalf("F8 %s storage witness attach: service or storage missing", label)
+	}
+	w := &f8StorageWitness{RecordsStorage: service.Storage}
+	service.Storage = w
+	t.Logf("F8_STORAGE_WITNESS %s service=%p storage=%p", label, service, w)
+	return w
+}
+
+func f8RequireNoStorageWrites(t *testing.T, w *f8StorageWitness, phase string) {
+	t.Helper()
+	if w == nil {
+		t.Fatalf("F8 %s: storage witness is missing", phase)
+	}
+	ons, offs, deletes := w.counters()
+	if ons != 0 || offs != 0 || deletes != 0 {
+		t.Fatalf("F8 %s: attempted storage writes on=%d off=%d delete=%d", phase, ons, offs, deletes)
+	}
+}
+
+// f8CalibrateStorageWitness proves each counter increments exactly once on an
+// isolated sacrificial version even when the backend rejects the write, the
+// other counters do not move, and the fixture object is never touched.
+func f8CalibrateStorageWitness(t *testing.T, ctx context.Context, w *f8StorageWitness, label string) {
+	t.Helper()
+	const probeKey, probeVersion = "f8-sacrificial-storage-calibration", "probe-v1"
+	if err := w.SetLegalHold(ctx, probeKey, probeVersion, true); err == nil {
+		t.Fatalf("%s storage on-calibration unexpectedly succeeded", label)
+	}
+	if ons, offs, deletes := w.counters(); ons != 1 || offs != 0 || deletes != 0 {
+		t.Fatalf("%s storage on-calibration counters on=%d off=%d delete=%d", label, ons, offs, deletes)
+	}
+	if err := w.SetLegalHold(ctx, probeKey, probeVersion, false); err == nil {
+		t.Fatalf("%s storage off-calibration unexpectedly succeeded", label)
+	}
+	if ons, offs, deletes := w.counters(); ons != 1 || offs != 1 || deletes != 0 {
+		t.Fatalf("%s storage off-calibration counters on=%d off=%d delete=%d", label, ons, offs, deletes)
+	}
+	if err := w.DeleteVersion(ctx, probeKey, probeVersion); err == nil {
+		t.Fatalf("%s storage delete-calibration unexpectedly succeeded", label)
+	}
+	if ons, offs, deletes := w.counters(); ons != 1 || offs != 1 || deletes != 1 {
+		t.Fatalf("%s storage delete-calibration counters on=%d off=%d delete=%d", label, ons, offs, deletes)
+	}
+	w.ons.Store(0)
+	w.offs.Store(0)
+	w.deletes.Store(0)
+	f8RequireNoStorageWrites(t, w, label+" storage calibrated")
 }
