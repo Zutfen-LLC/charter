@@ -5,6 +5,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -86,11 +87,9 @@ func (w *f9Wire) RoundTrip(req *http.Request) (*http.Response, error) {
 		if w.heads == 2 {
 			// The resolver enters only after the transaction's audit commit.
 			// Query through a separate owner pool before failing its Head.
-			var count int
-			var id int64
-			err := w.fx.audit.QueryRow(req.Context(), `SELECT count(*),coalesce(max(id),0) FROM synthetic_recovery_audit WHERE tenant_id=$1 AND id>$2 AND action='refusal' AND outcome='unknown' AND detail_digest=$3`, w.tenant, w.baselineID, w.wantDigest).Scan(&count, &id)
-			if err != nil || count != 1 || id <= w.baselineID || w.chains != boolInt(w.wantChain) {
-				w.failure = fmt.Errorf("resolver arrived without exact committed refusal or gate calls: count=%d id=%d chains=%d err=%v", count, id, w.chains, err)
+			id, err := f9ObserveUnknown(req.Context(), w.fx, w.baselineID, w.wantDigest)
+			if err != nil || w.chains != boolInt(w.wantChain) {
+				w.failure = fmt.Errorf("resolver arrived without exact committed refusal or gate calls: id=%d chains=%d err=%v", id, w.chains, err)
 				return nil, w.failure
 			}
 			w.auditID, w.faults = id, w.faults+1
@@ -139,6 +138,18 @@ func (w *f9Wire) RoundTrip(req *http.Request) (*http.Response, error) {
 		w.gateChain = result.Records
 	}
 	return resp, nil
+}
+
+// f9ObserveUnknown is shared by the independent unarmed control and the
+// measured requests. It observes all new tenant rows, not only matching rows.
+func f9ObserveUnknown(ctx context.Context, fx *pp10ContinuityFixture, after int64, digest []byte) (int64, error) {
+	var total, matches int
+	var id int64
+	err := fx.audit.QueryRow(ctx, `SELECT count(*),count(*) FILTER (WHERE action='refusal' AND outcome='unknown' AND detail_digest=$3),coalesce(max(id) FILTER (WHERE action='refusal' AND outcome='unknown' AND detail_digest=$3),0) FROM synthetic_recovery_audit WHERE tenant_id=$1 AND id>$2`, fx.http.e.tenant, after, digest).Scan(&total, &matches, &id)
+	if err != nil || total != 1 || matches != 1 || id <= after {
+		return 0, fmt.Errorf("unknown observer: total=%d matches=%d id=%d after=%d err=%v", total, matches, id, after, err)
+	}
+	return id, nil
 }
 
 func boolInt(v bool) int {
@@ -236,15 +247,15 @@ func f9Rollback(t *testing.T, rig *drillRig, fx *pp10ContinuityFixture) {
 }
 
 type f9Pending struct {
-	position                                   uint64
-	kind, table, grant, actor, intent, binding string
-	digest                                     []byte
+	position                                                             uint64
+	kind, subKind, table, grant, actor, project, matter, intent, binding string
+	digest                                                               []byte
 }
 
 func f9ReadPending(t *testing.T, fx *pp10ContinuityFixture) f9Pending {
 	t.Helper()
 	var p f9Pending
-	err := fx.audit.QueryRow(fx.http.ctx, `SELECT position,kind,grant_table,grant_id::text,actor_id::text,intent_id,db_binding,governing_digest FROM synthetic_authority_pending WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&p.position, &p.kind, &p.table, &p.grant, &p.actor, &p.intent, &p.binding, &p.digest)
+	err := fx.audit.QueryRow(fx.http.ctx, `SELECT position,kind,coalesce(sub_kind,''),grant_table,coalesce(grant_id::text,''),coalesce(actor_id::text,''),coalesce(project_id::text,''),coalesce(matter_id::text,''),intent_id,db_binding,governing_digest FROM synthetic_authority_pending WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&p.position, &p.kind, &p.subKind, &p.table, &p.grant, &p.actor, &p.project, &p.matter, &p.intent, &p.binding, &p.digest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,6 +264,33 @@ func f9ReadPending(t *testing.T, fx *pp10ContinuityFixture) f9Pending {
 		t.Fatalf("pending row census count=%d err=%v", count, err)
 	}
 	return p
+}
+
+// Bind every field used by transitionIdentity, excluding only the before image.
+func f9AssertIntent(t *testing.T, p f9Pending, chain []authority.Record) {
+	t.Helper()
+	want := authority.TransitionPayload{Kind: p.kind, SubKind: p.subKind, GrantTable: p.table, GrantID: p.grant, ActorID: p.actor, RequestedBy: p.actor, ProjectID: p.project, MatterID: p.matter, IntentID: p.intent}
+	matches := 0
+	for _, rec := range chain {
+		if rec.Kind != authority.KindIntent {
+			continue
+		}
+		var ip authority.IntentPayload
+		if err := json.Unmarshal(rec.Payload, &ip); err != nil {
+			t.Fatalf("invalid signed intent: %v", err)
+		}
+		if ip.IntentID != p.intent {
+			continue
+		}
+		matches++
+		ip.Transition.Applied = nil
+		if !reflect.DeepEqual(ip.Transition, want) {
+			t.Fatalf("signed intent identity differs from full pending tuple: got=%+v want=%+v", ip.Transition, want)
+		}
+	}
+	if matches != 1 {
+		t.Fatalf("matching signed intent count=%d want=1", matches)
+	}
 }
 
 func f9Interrupted(t *testing.T, fx *pp10ContinuityFixture, w *f9Wire, target pp10Surface, initial authority.HeadInfo, prefix []authority.Record) (f9Pending, authority.HeadInfo, []authority.Record) {
@@ -291,15 +329,11 @@ func f9Interrupted(t *testing.T, fx *pp10ContinuityFixture, w *f9Wire, target pp
 	if h.AuthorityHead != ack || len(h.UnresolvedIntents) != 1 || h.UnresolvedIntents[0] != p.intent || len(chain) != len(prefix)+1 || !reflect.DeepEqual(chain[:len(prefix)], prefix) || h.SlotHead != initial.SlotHead+1 {
 		t.Fatal("phase-0 intent/chain mismatch")
 	}
-	var ip authority.IntentPayload
-	last := chain[len(chain)-1]
-	if last.Kind != authority.KindIntent || json.Unmarshal(last.Payload, &ip) != nil || ip.IntentID != p.intent || ip.Transition.Kind != p.kind || ip.Transition.GrantTable != p.table || ip.Transition.GrantID != p.grant || ip.Transition.ActorID != p.actor {
-		t.Fatal("intent differs from pending target")
-	}
+	f9AssertIntent(t, p, chain)
 	return p, h, chain
 }
 
-func f9Refusal(t *testing.T, fx *pp10ContinuityFixture, w *f9Wire, s pp10Surface, h authority.HeadInfo, chain []authority.Record, wantChain bool) {
+func f9Refusal(t *testing.T, fx *pp10ContinuityFixture, w *f9Wire, s pp10Surface, p f9Pending, h authority.HeadInfo, chain []authority.Record, wantChain bool) {
 	t.Helper()
 	ctx, tenant := fx.http.ctx, fx.http.e.tenant
 	var lastID int64
@@ -326,9 +360,12 @@ func f9Refusal(t *testing.T, fx *pp10ContinuityFixture, w *f9Wire, s pp10Surface
 	if wantChain && (!reflect.DeepEqual(w.gateChain, chain) || fx.serving.VerifyChain(w.gateChain, w.gateHead) != nil) {
 		t.Fatal("genuine gate chain differs from verified chain")
 	}
-	var count int
-	if err := fx.audit.QueryRow(ctx, `SELECT count(*) FROM synthetic_recovery_audit WHERE tenant_id=$1 AND id>$2`, tenant, lastID).Scan(&count); err != nil || count != 1 {
-		t.Fatalf("refusal audit exact delta=%d err=%v", count, err)
+	if wantChain {
+		f9AssertIntent(t, p, w.gateChain)
+	}
+	id, err := f9ObserveUnknown(ctx, fx, lastID, sum[:])
+	if err != nil || id != w.auditID {
+		t.Fatalf("refusal observer mismatch id=%d want=%d err=%v", id, w.auditID, err)
 	}
 	h2, c2 := f9Chain(t, fx)
 	if !reflect.DeepEqual(h, h2) || !reflect.DeepEqual(chain, c2) {
@@ -398,7 +435,64 @@ func f9Resolve(t *testing.T, fx *pp10ContinuityFixture, w *f9Wire, ins *records.
 	}
 }
 
+// Physical execution additionally requires the exact-attempt ownership and
+// teardown procedure in pp10continuity_fx_revoke_redrive_teardown.md. Its
+// separate controller receipt is mandatory; this row cannot verify host paths.
 func drillFXRevokeRedrive(t *testing.T, rig *drillRig) string {
+	// A third, isolated tenant calibrates the very same audit observer before
+	// any failure interceptor is armed in either physical-image case.
+	if !t.Run("unarmed-refusal-audit-calibration", func(t *testing.T) {
+		key, err := authority.GenerateLineageKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		fx := newPP10DrillFixture(t, rig, key)
+		target := pp10SurfaceByID(t, pp10AllSurfaces(t, fx), "M")
+		pp10SurfaceRead(t, fx, target, 200)
+		w, _ := f9Compose(t, fx, rig)
+		initial, prefix := f9Chain(t, fx)
+		p, h, chain := f9Interrupted(t, fx, w, target, initial, prefix)
+		var baseline int64
+		if err := fx.audit.QueryRow(fx.http.ctx, `SELECT coalesce(max(id),0) FROM synthetic_recovery_audit WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&baseline); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal([]any{string(records.GateClosedTransition), h.AuthorityHead, h.AuthorityHeadDigest.String()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		digest := sha256.Sum256(raw)
+		if id, err := f9ObserveUnknown(fx.http.ctx, fx, baseline, digest[:]); err == nil {
+			t.Fatalf("observer accepted no new refusal: %d", id)
+		}
+		allow, heads, appends := pp10SurfaceAllows(t, fx, target), w.deliveredHeads, len(w.appends)
+		if w.armed {
+			t.Fatal("calibration unexpectedly armed")
+		}
+		body := fx.http.call(t, "alice", http.MethodGet, target.Path, "", 503)
+		if body != "{\"error\":\"unavailable\"}\n" || w.armed || w.faults != 0 || w.deliveredHeads < heads+2 || pp10SurfaceAllows(t, fx, target) != allow {
+			t.Fatal("unarmed actual refusal did not execute correctly")
+		}
+		id, err := f9ObserveUnknown(fx.http.ctx, fx, baseline, digest[:])
+		if err != nil || id <= baseline {
+			t.Fatalf("unarmed observer calibration failed id=%d err=%v", id, err)
+		}
+		h2, c2 := f9Chain(t, fx)
+		if len(c2) != len(chain)+1 || !reflect.DeepEqual(c2[:len(chain)], chain) || h2.SlotHead != h.SlotHead+1 || len(h2.UnresolvedIntents) != 0 || len(w.appends) != appends+1 {
+			t.Fatal("unarmed resolver did not append exactly one terminal")
+		}
+		terminal := c2[len(c2)-1]
+		var tr authority.TransitionPayload
+		if terminal.Kind != authority.KindRevoke || terminal.Position != p.position || terminal.PrevDigest != chain[len(chain)-1].Digest || !bytes.Equal(terminal.GoverningDigest[:], p.digest) || json.Unmarshal(terminal.Payload, &tr) != nil || tr.IntentID != p.intent || tr.GrantID != p.grant || tr.GrantTable != p.table || tr.ActorID != p.actor {
+			t.Fatal("unarmed calibration terminal mismatch")
+		}
+		pp10RequireGateState(t, fx, records.GateOpenCurrent)
+		if pp10SurfaceRead(t, fx, target, 404) != "{\"error\":\"not found\"}\n" {
+			t.Fatal("calibration target did not remain revoked")
+		}
+		t.Logf("F9_UNARMED_UNKNOWN tenant=%s actor=%s grant=%s audit=%d", fx.http.e.tenant, fx.http.e.users["alice"], target.Grant, id)
+	}) {
+		t.FailNow()
+	}
 	if !t.Run("main-pre-revoke-checkpoint", func(t *testing.T) {
 		key, err := authority.GenerateLineageKey()
 		if err != nil {
@@ -438,7 +532,7 @@ func drillFXRevokeRedrive(t *testing.T, rig *drillRig) string {
 		}
 		w, ins := f9Compose(t, fx, rig)
 		for _, s := range surfaces {
-			f9Refusal(t, fx, w, s, h, chain, false)
+			f9Refusal(t, fx, w, s, p, h, chain, false)
 		}
 		f9Resolve(t, fx, w, ins, target, p, h, chain)
 		for _, s := range surfaces {
@@ -501,7 +595,7 @@ func drillFXRevokeRedrive(t *testing.T, rig *drillRig) string {
 		if !reflect.DeepEqual(h, h2) || !reflect.DeepEqual(chain, c2) {
 			t.Fatal("control AC changed")
 		}
-		f9Refusal(t, fx, w, target, h, chain, true)
+		f9Refusal(t, fx, w, target, restored, h, chain, true)
 		f9Resolve(t, fx, w, ins, target, p, h, chain)
 	}) {
 		t.FailNow()
