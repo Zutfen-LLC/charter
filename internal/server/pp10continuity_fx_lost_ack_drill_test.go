@@ -31,7 +31,7 @@ import (
 func fxF4Handler(t *testing.T, fx *pp10ContinuityFixture, client *authority.Client, name string) (*membershipHTTP, int) {
 	t.Helper()
 	cfg := fx.http.records.Config().Copy()
-	cfg.MaxConns = 1
+	cfg.MaxConns = 2 // verifySyntheticACL iterates rows + inner queries on one pool; 1 conn self-deadlocks. The pool stays handler-dedicated (unique application_name).
 	cfg.MinConns = 1
 	cfg.ConnConfig.RuntimeParams["application_name"] = name
 	pool, err := pgxpool.NewWithConfig(fx.http.ctx, cfg)
@@ -67,14 +67,15 @@ func fxF4Wait(t *testing.T, fx *pp10ContinuityFixture, done <-chan *httptest.Res
 		default:
 		}
 		var ok bool
-		err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity a WHERE a.pid=$1 AND a.application_name=$2 AND a.state='active' AND a.wait_event_type='Lock' AND ($3='' OR a.wait_event=$3) AND a.query LIKE $4 AND $5=ANY(pg_blocking_pids(a.pid)))`, pid, app, wait, query, blocker).Scan(&ok)
+		err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity a WHERE a.application_name=$1 AND a.state='active' AND a.wait_event_type='Lock' AND ($2='' OR a.wait_event=$2) AND a.query LIKE $3 AND $4=ANY(pg_blocking_pids(a.pid)))`, app, wait, query, blocker).Scan(&ok)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if ok {
 			var actualQuery, actualEvent string
+			var observedPid int32
 			var blockers []int32
-			if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT query,wait_event,pg_blocking_pids(pid) FROM pg_stat_activity WHERE pid=$1 AND application_name=$2 AND state='active' AND wait_event_type='Lock'`, pid, app).Scan(&actualQuery, &actualEvent, &blockers); err != nil {
+			if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT pid,query,wait_event,pg_blocking_pids(pid) FROM pg_stat_activity WHERE application_name=$1 AND state='active' AND wait_event_type='Lock'`, app).Scan(&observedPid, &actualQuery, &actualEvent, &blockers); err != nil {
 				t.Fatalf("waiter identity vanished before observation: %v", err)
 			}
 			found := false
@@ -86,7 +87,7 @@ func fxF4Wait(t *testing.T, fx *pp10ContinuityFixture, done <-chan *httptest.Res
 			if !found || (wait != "" && actualEvent != wait) {
 				t.Fatal("waiter changed before observation")
 			}
-			t.Logf("F4 parked pid=%d application=%s wait_type=Lock wait_event=%s query=%q blockers=%v", pid, app, actualEvent, actualQuery, blockers)
+			t.Logf("F4 parked pid=%d application=%s wait_type=Lock wait_event=%s query=%q blockers=%v", observedPid, app, actualEvent, actualQuery, blockers)
 			return true, nil
 		}
 		time.Sleep(10 * time.Millisecond)
