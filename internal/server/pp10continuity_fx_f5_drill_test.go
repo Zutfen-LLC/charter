@@ -913,8 +913,11 @@ func fxF5NewCustody(t *testing.T) *fxF5Custody {
 		fxF5Receipt(t, "cleanup_contract", struct {
 			Version, Attempt, Test, Scope string
 			Complete                      bool
+			CleanupProven                 bool     `json:"cleanup_proven"`
+			TestFailed                    bool     `json:"test_failed"`
+			ControllerObligations         []string `json:"controller_obligations"`
 			Resources                     []*fxF5Resource
-		}{"fx-f5-cleanup-v1", c.id, t.Name(), "Go process and exact attempt SQL identities", clean, c.resources})
+		}{"fx-f5-cleanup-v1", c.id, t.Name(), "Go process and exact attempt SQL identities", clean, false, t.Failed(), []string{"capture-exact-owned-acquisitions", "preserve-and-hash-evidence", "remove-only-exact-owned-resources", "verify-each-runtime-absence", "fail-closed-on-unknown"}, c.resources})
 		if !clean {
 			t.Error("attempt-local cleanup not fully verified")
 		}

@@ -79,13 +79,16 @@ type fxF3Resource struct {
 }
 
 type fxF3Lifecycle struct {
-	Version   string          `json:"version"`
-	Attempt   string          `json:"attempt"`
-	Producer  string          `json:"producer_sha"`
-	Row       string          `json:"row"`
-	Resources []*fxF3Resource `json:"resources"`
-	CleanupOK bool            `json:"cleanup_ok"`
-	next      int
+	Version               string          `json:"version"`
+	Attempt               string          `json:"attempt"`
+	Producer              string          `json:"producer_sha"`
+	Row                   string          `json:"row"`
+	Resources             []*fxF3Resource `json:"resources"`
+	CleanupOK             bool            `json:"cleanup_ok"`
+	CleanupProven         bool            `json:"cleanup_proven"`
+	TestFailed            bool            `json:"test_failed"`
+	ControllerObligations []string        `json:"controller_obligations"`
+	next                  int
 }
 
 func fxF3NewLifecycle(t *testing.T, r *drillRig) *fxF3Lifecycle {
@@ -106,6 +109,11 @@ func fxF3NewLifecycle(t *testing.T, r *drillRig) *fxF3Lifecycle {
 				life.CleanupOK = false
 			}
 		}
+		// Test-side lifecycle bookkeeping only: the controller proves
+		// runtime cleanup per execution/SOP-fx-run.md.
+		life.CleanupProven = false
+		life.TestFailed = t.Failed()
+		life.ControllerObligations = []string{"capture-exact-owned-acquisitions", "preserve-and-hash-evidence", "remove-only-exact-owned-resources", "verify-each-runtime-absence", "fail-closed-on-unknown"}
 		raw, err := json.MarshalIndent(life, "", "  ")
 		if err == nil {
 			err = os.WriteFile(filepath.Join(filepath.Dir(r.results), "fx-f3-cleanup.json"), append(raw, '\n'), 0o600)
@@ -770,6 +778,7 @@ type fxF3Hold struct {
 	arrived   chan fxF3Wire
 	delivered chan fxF3Delivery
 	extra     int
+	closeErr  error
 	beforeACK func() // runs only on A, after the real response is buffered
 }
 
@@ -819,7 +828,11 @@ func (h *fxF3Hold) RoundTrip(req *http.Request) (*http.Response, error) {
 		case d := <-h.delivered:
 			if err := req.Context().Err(); err != nil {
 				if d.response != nil {
-					_ = d.response.Body.Close()
+					if closeErr := d.response.Body.Close(); closeErr != nil {
+						h.mu.Lock()
+						h.closeErr = closeErr
+						h.mu.Unlock()
+					}
 				}
 				return nil, err
 			}
@@ -2370,6 +2383,14 @@ func fxF3Race(t *testing.T, r *drillRig, life *fxF3Lifecycle, operator *authorit
 			}
 		},
 	}
+	t.Cleanup(func() {
+		hold.mu.Lock()
+		closeErr := hold.closeErr
+		hold.mu.Unlock()
+		if closeErr != nil {
+			t.Errorf("F3 held-transport response close error: %v", closeErr)
+		}
+	})
 	sw.Use(hold)
 	life.own(t, "serving_transport_hold", tenant, func() error {
 		sw.Use(r.transport)
