@@ -549,7 +549,7 @@ func fxF4InstallAbort(t *testing.T, fx *pp10ContinuityFixture, custody *fxF4Cust
 		{`CREATE SEQUENCE fx_f4_early`, `DROP SEQUENCE fx_f4_early`},
 		{`GRANT SELECT ON fx_f4_abort TO charter_synthetic_inspection`, ""},
 		{`GRANT USAGE, SELECT ON SEQUENCE fx_f4_hits, fx_f4_early TO charter_synthetic_inspection`, ""},
-		{`CREATE FUNCTION fx_f4_abort_update() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF EXISTS (SELECT 1 FROM fx_f4_abort WHERE tenant_id=NEW.tenant_id) THEN IF NOT EXISTS (SELECT 1 FROM synthetic_recovery_audit a JOIN fx_f4_abort c ON c.tenant_id=a.tenant_id WHERE a.tenant_id=NEW.tenant_id AND a.id>c.baseline AND a.action='refusal' AND a.outcome='unknown') THEN PERFORM nextval('fx_f4_early'); END IF; PERFORM nextval('fx_f4_hits'); RAISE EXCEPTION 'F4 resolver abort'; END IF; RETURN NEW; END $$`, `DROP FUNCTION fx_f4_abort_update()`},
+		{`CREATE FUNCTION fx_f4_abort_update() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF EXISTS (SELECT 1 FROM fx_f4_abort WHERE tenant_id=NEW.tenant_id) THEN IF EXISTS (SELECT 1 FROM synthetic_recovery_audit a JOIN fx_f4_abort c ON c.tenant_id=a.tenant_id WHERE a.tenant_id=NEW.tenant_id AND a.id>c.baseline AND a.action='refusal' AND a.outcome='unknown') THEN PERFORM nextval('fx_f4_hits'); RAISE EXCEPTION 'F4 resolver abort'; END IF; PERFORM nextval('fx_f4_early'); END IF; RETURN NEW; END $$`, `DROP FUNCTION fx_f4_abort_update()`},
 		{`CREATE TRIGGER fx_f4_abort_update BEFORE UPDATE ON synthetic_authority_position FOR EACH ROW EXECUTE FUNCTION fx_f4_abort_update()`, `DROP TRIGGER fx_f4_abort_update ON synthetic_authority_position`},
 	}
 	for _, step := range setup {
@@ -630,9 +630,13 @@ func fxF4Case(t *testing.T, rig *drillRig, id string) {
 	})
 	allows := pp10SurfaceAllows(t, fx, surface)
 	oldUnknown := fxF4UnknownRows(t, fx)
-	// Preinstall the tenant-scoped abort control before the append window.
-	// Its baseline requires a later committed unknown audit, so the trigger
-	// can record an early hit but cannot be mistaken for a post-gate hit.
+	// Arm the tenant-scoped abort control once, BEFORE the append window
+	// (no DB mutation between accept-capture and the post-refusal
+	// observation). The trigger only raises once a committed refusal /
+	// unknown audit exists above this baseline — i.e. in the post-refusal
+	// abort phase; every pre-refusal position update (including the
+	// accepted append's own Phase-1 advance) is counted in fx_f4_early
+	// without raising.
 	if _, err := fx.http.e.st.DB.Exec(ctx, `INSERT INTO fx_f4_abort(tenant_id,baseline) SELECT $1,coalesce(max(id),0) FROM synthetic_recovery_audit WHERE tenant_id=$1`, fx.http.e.tenant); err != nil {
 		t.Fatal(err)
 	}
@@ -681,9 +685,6 @@ func fxF4Case(t *testing.T, rig *drillRig, id string) {
 	during, duringChain := fxF4Chain(t, fx)
 	if !reflect.DeepEqual(during, held) || !reflect.DeepEqual(duringChain, chain) {
 		t.Fatal("unresolved intent changed while identified B was parked")
-	}
-	if _, err := fx.http.e.st.DB.Exec(ctx, `INSERT INTO fx_f4_abort(tenant_id,baseline) SELECT $1,coalesce(max(id),0) FROM synthetic_recovery_audit WHERE tenant_id=$1`, fx.http.e.tenant); err != nil {
-		t.Fatal(err)
 	}
 	sw.Use(base) // A's accepted append is delivered; B must use the same allocator.
 	release()
@@ -747,11 +748,12 @@ func fxF4Case(t *testing.T, rig *drillRig, id string) {
 	if err := fx.http.e.st.DB.QueryRow(ctx, `SELECT last_value,is_called FROM fx_f4_hits`).Scan(&hits, &called); err != nil || !called || hits != 1 {
 		t.Fatalf("missing resolver abort: %d %v %v", hits, called, err)
 	}
-	var earlyHit bool
-	if err := fx.http.e.st.DB.QueryRow(ctx, `SELECT is_called FROM fx_f4_early`).Scan(&earlyHit); err != nil || earlyHit {
-		t.Fatalf("fault hit before the committed gate refusal: %v %v", earlyHit, err)
+	var earlyHits int64
+	var earlyCalled bool
+	if err := fx.http.e.st.DB.QueryRow(ctx, `SELECT last_value,is_called FROM fx_f4_early`).Scan(&earlyHits, &earlyCalled); err != nil || !earlyCalled || earlyHits != 1 {
+		t.Fatalf("pre-gate abort touches=%d (want exactly 1: the accepted append's own Phase-1 position advance): %v %v", earlyHits, earlyCalled, err)
 	}
-	t.Logf("F4_EVIDENCE %s", mustPP10JSON(t, map[string]any{"surface": id, "tenant": fx.http.e.tenant, "grant": surface.Grant, "target_table": table, "target": target, "producer_pid": ap, "waiter_pid": bp, "request": json.RawMessage(accepted.wire), "accepted_status": accepted.status, "accepted_response": json.RawMessage(accepted.response), "intent": ip.IntentID, "chain": finalChain, "gate": state, "unknown_before": len(oldUnknown), "unknown_after": len(rows), "allow_before": allows, "allow_after": pp10SurfaceAllows(t, fx, surface), "fault_hits": hits, "early_hit": earlyHit}))
+	t.Logf("F4_EVIDENCE %s", mustPP10JSON(t, map[string]any{"surface": id, "tenant": fx.http.e.tenant, "grant": surface.Grant, "target_table": table, "target": target, "producer_pid": ap, "waiter_pid": bp, "request": json.RawMessage(accepted.wire), "accepted_status": accepted.status, "accepted_response": json.RawMessage(accepted.response), "intent": ip.IntentID, "chain": finalChain, "gate": state, "unknown_before": len(oldUnknown), "unknown_after": len(rows), "allow_before": allows, "allow_after": pp10SurfaceAllows(t, fx, surface), "fault_hits": hits, "early_touches": earlyHits}))
 }
 func fxF4Row(t *testing.T, rig *drillRig) string {
 	for _, id := range []string{"M", "I", "L", "A"} {
