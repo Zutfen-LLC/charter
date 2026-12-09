@@ -1067,7 +1067,7 @@ SELECT r.rolcanlogin,r.rolsuper,r.rolcreaterole,r.rolcreatedb,r.rolreplication,r
  (SELECT count(*) FROM pg_stat_activity a WHERE a.usename=$1)
 FROM pg_roles r WHERE r.rolname=$1`
 	var direct, inherited string
-	if err := owner.QueryRow(ctx, query, role, role).Scan(&inv.CanLogin, &inv.Superuser, &inv.CreateRole, &inv.CreateDB, &inv.Replication, &inv.BypassRLS, &direct, &inherited, &inv.Sessions); err != nil {
+	if err := owner.QueryRow(ctx, query, role).Scan(&inv.CanLogin, &inv.Superuser, &inv.CreateRole, &inv.CreateDB, &inv.Replication, &inv.BypassRLS, &direct, &inherited, &inv.Sessions); err != nil {
 		t.Fatal(err)
 	}
 	if err := json.Unmarshal([]byte(direct), &inv.MemberOf); err != nil {
