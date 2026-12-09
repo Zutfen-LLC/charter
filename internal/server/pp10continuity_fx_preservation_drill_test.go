@@ -4,15 +4,18 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -41,6 +44,11 @@ func init() {
 // particular, never attach the accepted Q-16 K1 copy as a serving stack.
 func f8PreservationRow(t *testing.T, r *drillRig) string {
 	t.Logf("F8_CLEANUP_CONTRACT %s", f8CleanupContract)
+	// Q-16-ac.01: wrap the shared rig transport before any AC client is
+	// constructed, so every serving K1/K2 and operator append attempt is
+	// observed. Docker namespaced resources stay controller-side; this
+	// observes only the AC requests this test process issues.
+	observer := f8ObserveACAppends(t, r)
 	source := newPP10DrillFixture(t, r, r.lineage)
 	surfaces := pp10AllSurfaces(t, source)
 	pp10SeedPreservationWitness(t, source)
@@ -138,7 +146,7 @@ func f8PreservationRow(t *testing.T, r *drillRig) string {
 	check("installed witnesses")
 	for _, s := range surfaces {
 		check("before stale " + s.ID)
-		drillRequireClosedRelease(t, source, s)
+		f8RequireNoAppendAttempts(t, observer, "stale "+s.ID, func() { drillRequireClosedRelease(t, source, s) })
 		check("after stale " + s.ID)
 	}
 
@@ -159,7 +167,7 @@ func f8PreservationRow(t *testing.T, r *drillRig) string {
 	pp10RequireGateState(t, source, records.GateRecoveryPending)
 	for _, s := range surfaces {
 		check("before admitted " + s.ID)
-		drillRequireClosedRelease(t, source, s)
+		f8RequireNoAppendAttempts(t, observer, "admitted "+s.ID, func() { drillRequireClosedRelease(t, source, s) })
 		check("after admitted " + s.ID)
 	}
 	check("before source barrier")
@@ -225,7 +233,7 @@ func f8PreservationRow(t *testing.T, r *drillRig) string {
 	_, preDrainChain := f8Chain(t, target)
 	for _, s := range surfaces {
 		check("before pre-drain " + s.ID)
-		drillRequireClosedRelease(t, target, s)
+		f8RequireNoAppendAttempts(t, observer, "pre-drain "+s.ID, func() { drillRequireClosedRelease(t, target, s) })
 		f8RequireUnchangedChain(t, target, preDrainChain)
 		check("after pre-drain " + s.ID)
 	}
@@ -282,7 +290,7 @@ func f8PreservationRow(t *testing.T, r *drillRig) string {
 	_, postDrainChain := f8Chain(t, target)
 	for _, s := range surfaces {
 		check("before post-drain " + s.ID)
-		drillRequireClosedRelease(t, target, s)
+		f8RequireNoAppendAttempts(t, observer, "post-drain "+s.ID, func() { drillRequireClosedRelease(t, target, s) })
 		f8RequireUnchangedChain(t, target, postDrainChain)
 		check("after post-drain " + s.ID)
 	}
@@ -381,7 +389,140 @@ func f8PreservationRow(t *testing.T, r *drillRig) string {
 	}
 	pp10SurfaceRead(t, target, surfaces[1], http.StatusNotFound)
 	check("revoked surface stays closed")
+	f8RequireACCensus(t, observer, target.http.e.tenant)
 	return fmt.Sprintf("F8 scenario: R2=%s I2=%s target-only composition refused stale/admitted/pre-drain/post-drain windows; real drain, single-gap replay, attestation, S6 completion and fresh handoff owner %s/%d granted K2 on %s/%s", r2.Role, i2.Role, handoffOwner.ControlSlot.ID, handoffOwner.ControlSlot.Generation, copyDB, copySystem)
+}
+
+// f8ACAttempt is one observed AC request with its decoded serialized context.
+type f8ACAttempt struct {
+	Seq       int    `json:"seq"`
+	Path      string `json:"path"`
+	Kind      string `json:"kind"`
+	Tenant    string `json:"tenant"`
+	Class     string `json:"class"`
+	Admission string `json:"admission_binding,omitempty"`
+	Status    int    `json:"status"`
+	Err       string `json:"error,omitempty"`
+}
+
+// f8ACObserver is the AC cell's additive per-request transport wrapper over
+// the shared rig transport. It distinguishes gate/serving requests from
+// explicitly authorized recovery and handoff operations by the serialized
+// admission binding, records every /append attempt including rejected ones,
+// and never alters request bytes or routing. Serving-nonce discipline during
+// a held window is asserted by the zero-append gate-request windows.
+type f8ACObserver struct {
+	mu       sync.Mutex
+	base     http.RoundTripper
+	attempts []f8ACAttempt
+}
+
+// f8ObserveACAppends installs the observer on the rig transport and restores
+// the original transport at cleanup.
+func f8ObserveACAppends(t *testing.T, r *drillRig) *f8ACObserver {
+	t.Helper()
+	o := &f8ACObserver{base: r.transport}
+	r.transport = o
+	t.Cleanup(func() { r.transport = o.base })
+	return o
+}
+
+func (o *f8ACObserver) RoundTrip(request *http.Request) (*http.Response, error) {
+	if request.URL.Path != "/append" {
+		return o.base.RoundTrip(request)
+	}
+	body, err := io.ReadAll(request.Body)
+	if err != nil {
+		return nil, err
+	}
+	request.Body = io.NopCloser(bytes.NewReader(body))
+	var appendRequest authority.AppendRequest
+	_ = json.Unmarshal(body, &appendRequest)
+	attempt := f8ACAttempt{Path: request.URL.Path, Kind: string(appendRequest.Kind), Tenant: appendRequest.TenantID, Class: "gate"}
+	if appendRequest.Admission != nil {
+		attempt.Class = "authorized"
+		attempt.Admission = fmt.Sprintf("%s/%s/%d", appendRequest.Admission.Kind, appendRequest.Admission.ID, appendRequest.Admission.Generation)
+	}
+	response, rtErr := o.base.RoundTrip(request)
+	if response != nil {
+		attempt.Status = response.StatusCode
+	}
+	if rtErr != nil {
+		attempt.Err = rtErr.Error()
+	}
+	o.mu.Lock()
+	attempt.Seq = len(o.attempts) + 1
+	o.attempts = append(o.attempts, attempt)
+	o.mu.Unlock()
+	return response, rtErr
+}
+
+func (o *f8ACObserver) total() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.attempts)
+}
+
+// f8RequireNoAppendAttempts requires zero AC append attempts of any kind,
+// not merely zero preservation-named kinds, while one measured gate request
+// executes.
+func f8RequireNoAppendAttempts(t *testing.T, o *f8ACObserver, phase string, fn func()) {
+	t.Helper()
+	before := o.total()
+	fn()
+	after := o.total()
+	if after != before {
+		o.mu.Lock()
+		recent := append([]f8ACAttempt(nil), o.attempts[before:after]...)
+		o.mu.Unlock()
+		t.Fatalf("F8 %s: %d unexpected AC append attempts during a gate request: %s", phase, after-before, mustPP10JSON(t, recent))
+	}
+}
+
+// f8RequireACCensus audits the complete observed append census for the
+// fixture tenant: every authorized protocol append carries its admission
+// binding and succeeded; the only unbound fixture-tenant appends are the
+// authenticated serving transition and the ownership-taking control appends;
+// the recorded serving transition and recovery admission prove observer
+// sensitivity and the chain movement is independently verified around them.
+// The full kind census is retained in the test log.
+func f8RequireACCensus(t *testing.T, o *f8ACObserver, tenant string) {
+	t.Helper()
+	o.mu.Lock()
+	attempts := append([]f8ACAttempt(nil), o.attempts...)
+	o.mu.Unlock()
+	servingIntent, servingRevoke, admissionObserved := false, false, false
+	authorized := 0
+	for _, a := range attempts {
+		if a.Tenant != tenant {
+			continue
+		}
+		if a.Class == "authorized" {
+			if a.Admission == "" || a.Status != http.StatusOK {
+				t.Fatalf("F8 authorized append lacks its binding or did not succeed: %+v", a)
+			}
+			authorized++
+			continue
+		}
+		if a.Status != http.StatusOK {
+			t.Fatalf("F8 unbound fixture append did not succeed: %+v", a)
+		}
+		switch authority.Kind(a.Kind) {
+		case authority.KindIntent:
+			servingIntent = true
+		case authority.KindRevoke:
+			servingRevoke = true
+		case authority.KindRecoveryAdmission:
+			admissionObserved = true
+		case authority.KindFencePending, authority.KindLineageFence:
+		default:
+			t.Fatalf("F8 unbound append of unexpected kind on the held tenant: %+v", a)
+		}
+	}
+	if !admissionObserved || !servingIntent || !servingRevoke || authorized == 0 {
+		t.Fatalf("F8 AC observer sensitivity incomplete: admission=%t serving_intent=%t serving_revoke=%t authorized=%d", admissionObserved, servingIntent, servingRevoke, authorized)
+	}
+	t.Logf("F8_AC_ATTEMPT_CENSUS %s", mustPP10JSON(t, attempts))
 }
 
 // f8CopyBarrier records the independently observed exclusion on pgB. An
