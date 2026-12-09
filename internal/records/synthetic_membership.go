@@ -167,10 +167,26 @@ func lookupMembership(ctx context.Context, tx pgx.Tx, tenant, id string, byGrant
 }
 
 func membershipAudit(ctx context.Context, tx pgx.Tx, p store.Principal, scope membershipPolicy, action, outcome string, reason, req, grant *string, digest []byte) error {
+	// Test-only fault seam (inert in production): "insert" fails the audit
+	// write, "commit" lets the write succeed but fails the turn, and
+	// "suppressed" drops the row silently (Q-14).
+	if MembershipAuditFault != nil {
+		switch MembershipAuditFault() {
+		case "insert":
+			return ErrSyntheticUnavailable
+		case "suppressed":
+			return nil
+		}
+	}
 	written, err := tx.Exec(ctx, `INSERT INTO synthetic_membership_audit
  (tenant_id,project_id,matter_id,actor_id,action,outcome,reason,request_id,grant_id,intent_digest)
  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, p.TenantID, scope.project, scope.matter, p.UserID, action, outcome, reason, req, grant, digest)
 	if err != nil || written.RowsAffected() != 1 {
+		return ErrSyntheticUnavailable
+	}
+	if MembershipAuditFault != nil && MembershipAuditFault() == "commit" {
+		// The row is written but the turn fails: the rollback leaves no
+		// durable allow (Q-14).
 		return ErrSyntheticUnavailable
 	}
 	return nil
@@ -182,6 +198,10 @@ func membershipAllow(ctx context.Context, tx pgx.Tx, p store.Principal, scope me
 
 // The caller's relationship to an authoritative scope must already be known.
 // No target identifiers or request fields are recorded on refusal.
+// MembershipAuditFault is a test-only seam for the audit fault rows.
+// Production never sets it.
+var MembershipAuditFault func() string
+
 func membershipRefuse(ctx context.Context, tx pgx.Tx, p store.Principal, scope membershipPolicy, action, reason string) error {
 	outcome, response := "deny", ErrNotFound
 	if reason == "fixture_unavailable" {
@@ -252,59 +272,38 @@ func (s *SyntheticMembership) Approve(ctx context.Context, p store.Principal, id
 		return SyntheticMembershipGrant{}, ErrNotFound
 	}
 	var out SyntheticMembershipGrant
+	if s.inspection.gate != nil {
+		var boundID string
+		if terr := s.inspection.transition(ctx, p, authorityPlan{
+			kind: "approve", grantTable: "synthetic_membership_grants", actorID: p.UserID,
+			bindGrantID: func(ctx context.Context, tx pgx.Tx, p store.Principal) (string, error) {
+				err := tx.QueryRow(ctx, `SELECT COALESCE((SELECT id FROM synthetic_membership_grants WHERE tenant_id=$1 AND request_id=$2), gen_random_uuid())::text`, p.TenantID, id).Scan(&boundID)
+				return boundID, err
+			},
+			op: func(ctx context.Context, tx pgx.Tx, p store.Principal) error {
+				if err := s.approveOp(ctx, tx, p, id, presented, boundID, &out); err != nil {
+					return err
+				}
+				if out.ID != boundID {
+					return ErrSyntheticUnavailable
+				}
+				return nil
+			},
+			afterRow: func(ctx context.Context, p store.Principal) (string, string) {
+				var grantID string
+				if err := s.inspection.service.Store.DB.QueryRow(ctx, `SELECT id::text FROM synthetic_membership_grants WHERE tenant_id=$1 AND request_id=$2`,
+					p.TenantID, id).Scan(&grantID); err != nil {
+					return "synthetic_membership_grants", ""
+				}
+				return "synthetic_membership_grants", grantID
+			},
+		}); terr != nil {
+			return SyntheticMembershipGrant{}, terr
+		}
+		return out, nil
+	}
 	err = s.transaction(ctx, p, func(ctx context.Context, tx pgx.Tx, p store.Principal) error {
-		r, g, err := lookupMembership(ctx, tx, p.TenantID, id, false)
-		if err != nil {
-			return err
-		}
-		scope, err := loadMembershipPolicy(ctx, tx, p.TenantID, r.project, r.matter)
-		if err != nil {
-			return err
-		}
-		if p.UserID == r.proposer || p.UserID == r.subject {
-			return membershipRefuse(ctx, tx, p, scope, "approve", "independence")
-		}
-		if !slices.Contains(scope.owners, p.UserID) {
-			return ErrNotFound
-		}
-		if !bytes.Equal(presented, r.digest) {
-			return membershipRefuse(ctx, tx, p, scope, "approve", "intent")
-		}
-		current, err := r.current(ctx, tx, p.TenantID, scope)
-		if err != nil {
-			return err
-		}
-		if !current {
-			return membershipRefuse(ctx, tx, p, scope, "approve", "stale")
-		}
-		epoch, err := membershipEpoch(ctx, tx, p.TenantID, p.UserID)
-		if err != nil {
-			return err
-		}
-		if g.ID != "" {
-			if g.approver != p.UserID {
-				return membershipRefuse(ctx, tx, p, scope, "approve", "authority")
-			}
-			if g.revoked || g.approverEpoch != epoch {
-				return membershipRefuse(ctx, tx, p, scope, "approve", "revoked")
-			}
-			live, err := membershipUnexpired(ctx, tx, g.ExpiresAt)
-			if err != nil {
-				return err
-			}
-			if !live {
-				return membershipRefuse(ctx, tx, p, scope, "approve", "expired")
-			}
-			out = g.SyntheticMembershipGrant
-			return nil
-		}
-		if err = tx.QueryRow(ctx, `WITH decision AS (SELECT clock_timestamp() AS at)
-    INSERT INTO synthetic_membership_grants(tenant_id,request_id,proposer_id,subject_id,approver_id,approver_epoch,approved_at,expires_at)
-    SELECT $1,$2,$3,$4,$5,$6,at,at+$7*interval '1 second' FROM decision RETURNING id::text,expires_at`, p.TenantID, id, r.proposer, r.subject, p.UserID, epoch, r.lifetime).
-			Scan(&out.ID, &out.ExpiresAt); err != nil {
-			return err
-		}
-		return membershipAllow(ctx, tx, p, scope, "approve", r, &out.ID)
+		return s.approveOp(ctx, tx, p, id, presented, "", &out)
 	})
 	if err != nil {
 		return SyntheticMembershipGrant{}, err
@@ -312,41 +311,116 @@ func (s *SyntheticMembership) Approve(ctx context.Context, p store.Principal, id
 	return out, nil
 }
 
+// approveOp is the shared approve body used by both paths.
+func (s *SyntheticMembership) approveOp(ctx context.Context, tx pgx.Tx, p store.Principal, id string, presented []byte, boundID string, out *SyntheticMembershipGrant) error {
+	r, g, err := lookupMembership(ctx, tx, p.TenantID, id, false)
+	if err != nil {
+		return err
+	}
+	scope, err := loadMembershipPolicy(ctx, tx, p.TenantID, r.project, r.matter)
+	if err != nil {
+		return err
+	}
+	if p.UserID == r.proposer || p.UserID == r.subject {
+		return membershipRefuse(ctx, tx, p, scope, "approve", "independence")
+	}
+	if !slices.Contains(scope.owners, p.UserID) {
+		return ErrNotFound
+	}
+	if !bytes.Equal(presented, r.digest) {
+		return membershipRefuse(ctx, tx, p, scope, "approve", "intent")
+	}
+	current, err := r.current(ctx, tx, p.TenantID, scope)
+	if err != nil {
+		return err
+	}
+	if !current {
+		return membershipRefuse(ctx, tx, p, scope, "approve", "stale")
+	}
+	epoch, err := membershipEpoch(ctx, tx, p.TenantID, p.UserID)
+	if err != nil {
+		return err
+	}
+	if g.ID != "" {
+		if g.approver != p.UserID {
+			return membershipRefuse(ctx, tx, p, scope, "approve", "authority")
+		}
+		if g.revoked || g.approverEpoch != epoch {
+			return membershipRefuse(ctx, tx, p, scope, "approve", "revoked")
+		}
+		live, err := membershipUnexpired(ctx, tx, g.ExpiresAt)
+		if err != nil {
+			return err
+		}
+		if !live {
+			return membershipRefuse(ctx, tx, p, scope, "approve", "expired")
+		}
+		*out = g.SyntheticMembershipGrant
+		return nil
+	}
+	if err = tx.QueryRow(ctx, `WITH decision AS (SELECT clock_timestamp() AS at)
+    INSERT INTO synthetic_membership_grants(id,tenant_id,request_id,proposer_id,subject_id,approver_id,approver_epoch,approved_at,expires_at)
+    SELECT COALESCE(NULLIF($8,'')::uuid, gen_random_uuid()),$1,$2,$3,$4,$5,$6,at,at+$7*interval '1 second' FROM decision RETURNING id::text,expires_at`, p.TenantID, id, r.proposer, r.subject, p.UserID, epoch, r.lifetime, boundID).
+		Scan(&out.ID, &out.ExpiresAt); err != nil {
+		return err
+	}
+	return membershipAllow(ctx, tx, p, scope, "approve", r, &out.ID)
+}
+
 func (s *SyntheticMembership) Revoke(ctx context.Context, p store.Principal, id string) error {
 	if !membershipIDs(&id) {
 		return ErrNotFound
 	}
+	if s.inspection.gate != nil {
+		return s.inspection.transition(ctx, p, authorityPlan{
+			kind: "revoke", grantTable: "synthetic_membership_grants", grantID: id, actorID: p.UserID,
+			op: func(ctx context.Context, tx pgx.Tx, p store.Principal) error {
+				return s.revokeOp(ctx, tx, p, id)
+			},
+			beforeRow: func(ctx context.Context, tx pgx.Tx, p store.Principal) (string, string) {
+				return "synthetic_membership_grants", id
+			},
+			afterRow: func(ctx context.Context, p store.Principal) (string, string) {
+				return "synthetic_membership_grants", id
+			},
+		})
+	}
 	return s.transaction(ctx, p, func(ctx context.Context, tx pgx.Tx, p store.Principal) error {
-		r, g, err := lookupMembership(ctx, tx, p.TenantID, id, true)
-		if err != nil {
-			return err
-		}
-		scope, err := loadMembershipPolicy(ctx, tx, p.TenantID, r.project, r.matter)
-		if err != nil {
-			return err
-		}
-		owner := slices.Contains(scope.owners, p.UserID)
-		var admin bool
-		if !owner && slices.Contains(scope.revokers, p.UserID) {
-			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM tenant_roles WHERE tenant_id=$1 AND user_id=$2 AND role='tenant_admin')`, p.TenantID, p.UserID).Scan(&admin); err != nil {
-				return err
-			}
-		}
-		if !owner && !admin {
-			if p.UserID == r.proposer || p.UserID == r.subject || slices.Contains(scope.revokers, p.UserID) {
-				return membershipRefuse(ctx, tx, p, scope, "revoke", "authority")
-			}
-			return ErrNotFound
-		}
-		if g.revoked {
-			return nil
-		}
-		updated, err := tx.Exec(ctx, `UPDATE synthetic_membership_grants SET revoked_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2 AND revoked_at IS NULL`, p.TenantID, id)
-		if err != nil || updated.RowsAffected() != 1 {
-			return ErrSyntheticUnavailable
-		}
-		return membershipAllow(ctx, tx, p, scope, "revoke", r, &id)
+		return s.revokeOp(ctx, tx, p, id)
 	})
+}
+
+// revokeOp is the shared revoke body used by both paths.
+func (s *SyntheticMembership) revokeOp(ctx context.Context, tx pgx.Tx, p store.Principal, id string) error {
+	r, g, err := lookupMembership(ctx, tx, p.TenantID, id, true)
+	if err != nil {
+		return err
+	}
+	scope, err := loadMembershipPolicy(ctx, tx, p.TenantID, r.project, r.matter)
+	if err != nil {
+		return err
+	}
+	owner := slices.Contains(scope.owners, p.UserID)
+	var admin bool
+	if !owner && slices.Contains(scope.revokers, p.UserID) {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM tenant_roles WHERE tenant_id=$1 AND user_id=$2 AND role='tenant_admin')`, p.TenantID, p.UserID).Scan(&admin); err != nil {
+			return err
+		}
+	}
+	if !owner && !admin {
+		if p.UserID == r.proposer || p.UserID == r.subject || slices.Contains(scope.revokers, p.UserID) {
+			return membershipRefuse(ctx, tx, p, scope, "revoke", "authority")
+		}
+		return ErrNotFound
+	}
+	if g.revoked {
+		return nil
+	}
+	updated, err := tx.Exec(ctx, `UPDATE synthetic_membership_grants SET revoked_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2 AND revoked_at IS NULL`, p.TenantID, id)
+	if err != nil || updated.RowsAffected() != 1 {
+		return ErrSyntheticUnavailable
+	}
+	return membershipAllow(ctx, tx, p, scope, "revoke", r, &id)
 }
 
 func (s *SyntheticMembership) Workspace(ctx context.Context, p store.Principal, project, id, op string) (SyntheticWorkspaceDocument, error) {
@@ -371,6 +445,15 @@ func (s *SyntheticMembership) Workspace(ctx context.Context, p store.Principal, 
 		}
 		if g.revoked {
 			return membershipRefuse(ctx, tx, p, scope, "use", "revoked")
+		}
+		// A recovery invalidation makes the grant stale (R6, D-3):
+		// conservatively refused even though revoked_at is unset.
+		var invalidated bool
+		if err := tx.QueryRow(ctx, `SELECT true FROM synthetic_grant_invalidations WHERE tenant_id=$1 AND grant_table='synthetic_membership_grants' AND grant_id=$2`, p.TenantID, id).Scan(&invalidated); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if invalidated {
+			return membershipRefuse(ctx, tx, p, scope, "use", "stale")
 		}
 		current, err := r.current(ctx, tx, p.TenantID, scope)
 		if err != nil {

@@ -21,7 +21,7 @@ jobs:
           --health-timeout 5s --health-retries 10
     env:
       GOTOOLCHAIN: local
-      CHARTER_TEST_DATABASE_URL: postgres://charter:ci-throwaway@127.0.0.1:5432/charter?sslmode=disable
+      CHARTER_TEST_DATABASE_URL: postgres://charter:ci-throwaway@127.0.0.1:5432/charter?sslmode=disable&application_name=charter_test_suite
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -32,7 +32,9 @@ jobs:
       - name: Go version
         run: go version
       - name: Format
-        run: test -z "$(gofmt -l .)"
+        run: |
+          formatted=$(gofmt -l .)
+          test -z "$formatted"
       - name: Vet
         run: go vet ./...
       - name: Vet tagged drills
@@ -43,6 +45,12 @@ jobs:
         run: go vet -tags pp10restore ./...
       - name: Compile restore harness
         run: go test -tags pp10restore -count=1 -run '^$' ./internal/server/
+      - name: Vet continuity harness
+        run: go vet -tags pp10continuity ./...
+      - name: Compile continuity harness
+        run: go test -tags pp10continuity -count=1 -run '^$' ./internal/server/
+      - name: Compile two-PostgreSQL drill (controller-run; compile-only in CI)
+        run: go test -tags "pp10continuity pp10drill" -count=1 -run '^$' ./internal/server/
       - name: Static check
         run: |
           go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 -version
@@ -52,7 +60,9 @@ jobs:
         run: |
           work=$(mktemp -d)
           trap 'rm -rf "$work"' EXIT
-          if ! go list ./... >"$work/packages" 2>"$work/list.stderr"; then
+          list_status=0
+          go list ./... >"$work/packages" 2>"$work/list.stderr" || list_status=$?
+          if (( list_status != 0 )); then
             echo 'Go package discovery failed; coverage cannot be verified.'
             : >"$work/packages"
           fi
@@ -60,6 +70,7 @@ jobs:
           go test -json -count=1 ./... >"$work/events" 2>"$work/test.stderr" || go_status=$?
           report_status=0
           python3 scripts/ci-go-report.py "$work/events" "$go_status" "$work/packages" || report_status=$?
+          if (( list_status != 0 )); then exit "$list_status"; fi
           if (( go_status != 0 )); then exit "$go_status"; fi
           exit "$report_status"
       - name: Contract fixtures

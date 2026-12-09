@@ -1,6 +1,7 @@
 package records
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -9,9 +10,12 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Zutfen-LLC/charter/internal/store"
@@ -22,8 +26,46 @@ import (
 const MaxSyntheticReadPage = 50
 
 type SyntheticProtectedReads struct {
-	fixture *SyntheticMembership
-	cursor  cipher.AEAD
+	fixture          *SyntheticMembership
+	cursor           cipher.AEAD
+	cursorOpens      atomic.Uint64
+	cursorSeals      atomic.Uint64
+	readEntries      atomic.Uint64
+	cursorEntries    atomic.Uint64
+	cursorStructural atomic.Uint64
+}
+
+// CursorOperationCounts reports actual AEAD calls on this store instance.
+// It neither exposes the cursor key nor changes cursor acceptance.
+func (s *SyntheticProtectedReads) CursorOperationCounts() (opens, seals uint64) {
+	return s.cursorOpens.Load(), s.cursorSeals.Load()
+}
+
+// CursorProcessingCounts reports how far a protected read reached on this
+// exact store instance, in the order the read path executes. ReadEntries
+// counts entries into Read: request-shape validation and HTTP parameter
+// acceptance happen there, before the tenant-fenced transaction and the
+// continuity gate, so a gate-closed request still counts one. DecoderEntries
+// counts entries into the cursor decoder with a token; the decoder runs only
+// inside the release operation after the gate has passed, so it is the
+// cursor-processing stage the gate ordering is stated against.
+// StructuralRefusals counts tokens the decoder rejected before any key use
+// (encoding, head commitment, length); Opens and Seals are the actual AEAD
+// calls. Like CursorOperationCounts it only reads monotonic counters: it
+// neither exposes the cursor key nor changes cursor acceptance.
+type CursorProcessingCounts struct {
+	ReadEntries, DecoderEntries, StructuralRefusals, Opens, Seals uint64
+}
+
+// CursorProcessingCounts returns the per-instance cursor-processing stages.
+func (s *SyntheticProtectedReads) CursorProcessingCounts() CursorProcessingCounts {
+	return CursorProcessingCounts{
+		ReadEntries:        s.readEntries.Load(),
+		DecoderEntries:     s.cursorEntries.Load(),
+		StructuralRefusals: s.cursorStructural.Load(),
+		Opens:              s.cursorOpens.Load(),
+		Seals:              s.cursorSeals.Load(),
+	}
 }
 
 // NewSyntheticProtectedReadStore requires explicit isolated fixture credentials.
@@ -33,8 +75,8 @@ func NewSyntheticProtectedReadStore(ctx context.Context, inspection *SyntheticIn
 		return nil, ErrSyntheticUnavailable
 	}
 	var membership bool
-	if checkSyntheticComposition(ctx, inspection.service.Store.DB, identityDB, &membership, true) != nil {
-		return nil, ErrSyntheticUnavailable
+	if err := checkSyntheticComposition(ctx, inspection.service.Store.DB, identityDB, &membership, true); err != nil {
+		return nil, fmt.Errorf("%w (store composition: %v)", ErrSyntheticUnavailable, err)
 	}
 	var key [32]byte
 	if _, err := rand.Read(key[:]); err != nil {
@@ -96,14 +138,32 @@ func readCursorBinding(p store.Principal, q SyntheticReadQuery, r readIntent, g 
 		q.State, q.Outcome, q.Limit, r.digest, g.ExpiresAt.UTC().UnixMicro()})
 }
 
-func (s *SyntheticProtectedReads) readCursor(projection, token string, binding []byte) (string, error) {
+func (s *SyntheticProtectedReads) readCursor(ctx context.Context, projection, token string, binding []byte) (string, error) {
 	if token == "" {
 		return "", nil
 	}
-	sealed, err := base64.RawURLEncoding.Strict().DecodeString(token)
-	if err != nil || base64.RawURLEncoding.EncodeToString(sealed) != token {
+	s.cursorEntries.Add(1)
+	structural := func() (string, error) {
+		s.cursorStructural.Add(1)
 		return "", ErrNotFound
 	}
+	sealed, err := base64.RawURLEncoding.Strict().DecodeString(token)
+	if err != nil || base64.RawURLEncoding.EncodeToString(sealed) != token {
+		return structural()
+	}
+	prefix, err := cursorHeadCommitment(ctx)
+	if err != nil {
+		return structural()
+	}
+	keyLen := 16
+	if projection == ProjectionAudit {
+		keyLen = 8
+	}
+	if len(sealed) != len(prefix)+keyLen+s.cursor.Overhead() || !bytes.Equal(sealed[:len(prefix)], prefix) {
+		return structural()
+	}
+	sealed = sealed[len(prefix):]
+	s.cursorOpens.Add(1)
 	key, err := s.cursor.Open(nil, nil, sealed, binding)
 	if err != nil {
 		return "", ErrNotFound
@@ -120,7 +180,7 @@ func (s *SyntheticProtectedReads) readCursor(projection, token string, binding [
 	return hex.EncodeToString(key), nil
 }
 
-func (s *SyntheticProtectedReads) nextCursor(projection, last string, binding []byte) (string, error) {
+func (s *SyntheticProtectedReads) nextCursor(ctx context.Context, projection, last string, binding []byte) (string, error) {
 	var key []byte
 	if projection == ProjectionAudit {
 		value, err := strconv.ParseInt(last, 10, 64)
@@ -135,7 +195,12 @@ func (s *SyntheticProtectedReads) nextCursor(projection, last string, binding []
 			return "", err
 		}
 	}
-	return base64.RawURLEncoding.EncodeToString(s.cursor.Seal(nil, nil, key, binding)), nil
+	prefix, err := cursorHeadCommitment(ctx)
+	if err != nil {
+		return "", err
+	}
+	s.cursorSeals.Add(1)
+	return base64.RawURLEncoding.EncodeToString(s.cursor.Seal(prefix, nil, key, binding)), nil
 }
 
 func readReleaseLive(ctx context.Context, tx pgx.Tx, expiry time.Time) error {
@@ -147,6 +212,7 @@ func readReleaseLive(ctx context.Context, tx pgx.Tx, expiry time.Time) error {
 }
 
 func (s *SyntheticProtectedReads) Read(ctx context.Context, p store.Principal, q SyntheticReadQuery) (SyntheticReadPage, error) {
+	s.readEntries.Add(1)
 	if !membershipIDs(&q.Grant, &q.Project, &q.Matter) || !q.valid() {
 		return SyntheticReadPage{}, ErrNotFound
 	}
@@ -168,6 +234,17 @@ func (s *SyntheticProtectedReads) Read(ctx context.Context, p store.Principal, q
 		}
 		if g.revoked {
 			return r.audit(ctx, tx, p, "read", "revoked", nil)
+		}
+		// A recovery invalidation is a durable negative authority decision:
+		// the gap-touched grant must not serve reads even while its row is
+		// otherwise live (D-3/D-9; the membership family enforces the same
+		// refusal at its read path).
+		var invalidated bool
+		if err := tx.QueryRow(ctx, `SELECT true FROM synthetic_grant_invalidations WHERE tenant_id=$1 AND grant_table='synthetic_read_grants' AND grant_id=$2`, p.TenantID, g.ID).Scan(&invalidated); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if invalidated {
+			return r.audit(ctx, tx, p, "read", "stale", nil)
 		}
 		stale, err := r.stale(ctx, tx, p.TenantID, scope)
 		if err != nil {
@@ -191,7 +268,11 @@ func (s *SyntheticProtectedReads) Read(ctx context.Context, p store.Principal, q
 		if err != nil {
 			return err
 		}
-		last, err := s.readCursor(q.Projection, q.Cursor, binding)
+		binding, err = cursorAuthorityBinding(ctx, binding)
+		if err != nil {
+			return err
+		}
+		last, err := s.readCursor(ctx, q.Projection, q.Cursor, binding)
 		if err != nil {
 			return r.audit(ctx, tx, p, "read", "cursor", nil)
 		}
@@ -233,7 +314,7 @@ func (s *SyntheticProtectedReads) page(ctx context.Context, tx pgx.Tx, tenant st
 	out := SyntheticReadPage{Rows: make([]SyntheticReadRow, 0, q.Limit)}
 	for rows.Next() {
 		if len(out.Rows) == q.Limit {
-			out.NextCursor, err = s.nextCursor(r.projection, last, binding)
+			out.NextCursor, err = s.nextCursor(ctx, r.projection, last, binding)
 			if err != nil {
 				return SyntheticReadPage{}, err
 			}

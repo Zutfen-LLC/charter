@@ -185,63 +185,42 @@ func (s *SyntheticProtectedReads) Approve(ctx context.Context, p store.Principal
 		return SyntheticReadGrant{}, ErrNotFound
 	}
 	var out SyntheticReadGrant
+	if s.fixture.inspection.gate != nil {
+		var boundID string
+		// Four-phase authority transition (§7.1). The grant populated by
+		// the inner approve op is the response: discarding it would return
+		// a zero-valued grant to the caller (the gated path must match the
+		// ordinary path's result contract).
+		if terr := s.fixture.inspection.transition(ctx, p, authorityPlan{
+			kind: "approve", grantTable: "synthetic_read_grants", actorID: p.UserID,
+			bindGrantID: func(ctx context.Context, tx pgx.Tx, p store.Principal) (string, error) {
+				err := tx.QueryRow(ctx, `SELECT COALESCE((SELECT id FROM synthetic_read_grants WHERE tenant_id=$1 AND request_id=$2), gen_random_uuid())::text`, p.TenantID, id).Scan(&boundID)
+				return boundID, err
+			},
+			op: func(ctx context.Context, tx pgx.Tx, p store.Principal) error {
+				if err := s.approveOp(ctx, tx, p, id, presented, boundID, &out); err != nil {
+					return err
+				}
+				if out.ID != boundID {
+					return ErrSyntheticUnavailable
+				}
+				return nil
+			},
+			afterRow: func(ctx context.Context, p store.Principal) (string, string) {
+				var grantID string
+				if err := s.fixture.inspection.service.Store.DB.QueryRow(ctx, `SELECT id::text FROM synthetic_read_grants WHERE tenant_id=$1 AND request_id=$2`,
+					p.TenantID, id).Scan(&grantID); err != nil {
+					return "synthetic_read_grants", ""
+				}
+				return "synthetic_read_grants", grantID
+			},
+		}); terr != nil {
+			return SyntheticReadGrant{}, terr
+		}
+		return out, nil
+	}
 	err = s.transaction(ctx, p, func(ctx context.Context, tx pgx.Tx, p store.Principal) error {
-		r, g, err := findReadIntent(ctx, tx, p.TenantID, id, false)
-		if err != nil {
-			return err
-		}
-		scope, err := loadReadPolicy(ctx, tx, p.TenantID, r.project, r.matter)
-		if err != nil {
-			return err
-		}
-		if r.sponsor == p.UserID || r.reader == p.UserID {
-			return r.audit(ctx, tx, p, "approve", "independence", nil)
-		}
-		if !slices.Contains(scope.owners, p.UserID) {
-			return ErrNotFound
-		}
-		if !bytes.Equal(presented, r.digest) {
-			return r.audit(ctx, tx, p, "approve", "intent", nil)
-		}
-		stale, err := r.stale(ctx, tx, p.TenantID, scope)
-		if err != nil {
-			return err
-		}
-		if stale {
-			return r.audit(ctx, tx, p, "approve", "stale", nil)
-		}
-		epoch, err := membershipEpoch(ctx, tx, p.TenantID, p.UserID)
-		if err != nil {
-			return err
-		}
-		if g.ID != "" {
-			if g.owner != p.UserID {
-				return r.audit(ctx, tx, p, "approve", "authority", nil)
-			}
-			if g.revoked || g.ownerEpoch != epoch {
-				return r.audit(ctx, tx, p, "approve", "revoked", nil)
-			}
-			live, err := membershipUnexpired(ctx, tx, g.ExpiresAt)
-			if err != nil {
-				return err
-			}
-			if !live {
-				return r.audit(ctx, tx, p, "approve", "expired", nil)
-			}
-			out = g.SyntheticReadGrant
-			return nil
-		}
-		err = tx.QueryRow(ctx, `WITH decision AS (SELECT clock_timestamp() AS at)
- INSERT INTO synthetic_read_grants(tenant_id,request_id,sponsor_id,reader_id,owner_id,owner_epoch,approved_at,expires_at)
- SELECT $1,$2,$3,$4,$5,$6,at,at+$7*interval '1 second' FROM decision RETURNING id::text,expires_at`, p.TenantID, r.id, r.sponsor, r.reader, p.UserID, epoch, r.lifetime).
-			Scan(&out.ID, &out.ExpiresAt)
-		if err != nil {
-			return err
-		}
-		if err = r.audit(ctx, tx, p, "approve", "", &out.ID); err != nil {
-			return err
-		}
-		return readReleaseLive(ctx, tx, out.ExpiresAt)
+		return s.approveOp(ctx, tx, p, id, presented, "", &out)
 	})
 	if err != nil {
 		return SyntheticReadGrant{}, err
@@ -249,39 +228,119 @@ func (s *SyntheticProtectedReads) Approve(ctx context.Context, p store.Principal
 	return out, nil
 }
 
+// approveOp is the shared approve body (governance checks, mutation and
+// audit) used by both the ordinary path and the gated transition.
+func (s *SyntheticProtectedReads) approveOp(ctx context.Context, tx pgx.Tx, p store.Principal, id string, presented []byte, boundID string, out *SyntheticReadGrant) error {
+	r, g, err := findReadIntent(ctx, tx, p.TenantID, id, false)
+	if err != nil {
+		return err
+	}
+	scope, err := loadReadPolicy(ctx, tx, p.TenantID, r.project, r.matter)
+	if err != nil {
+		return err
+	}
+	if r.sponsor == p.UserID || r.reader == p.UserID {
+		return r.audit(ctx, tx, p, "approve", "independence", nil)
+	}
+	if !slices.Contains(scope.owners, p.UserID) {
+		return ErrNotFound
+	}
+	if !bytes.Equal(presented, r.digest) {
+		return r.audit(ctx, tx, p, "approve", "intent", nil)
+	}
+	stale, err := r.stale(ctx, tx, p.TenantID, scope)
+	if err != nil {
+		return err
+	}
+	if stale {
+		return r.audit(ctx, tx, p, "approve", "stale", nil)
+	}
+	epoch, err := membershipEpoch(ctx, tx, p.TenantID, p.UserID)
+	if err != nil {
+		return err
+	}
+	if g.ID != "" {
+		if g.owner != p.UserID {
+			return r.audit(ctx, tx, p, "approve", "authority", nil)
+		}
+		if g.revoked || g.ownerEpoch != epoch {
+			return r.audit(ctx, tx, p, "approve", "revoked", nil)
+		}
+		live, err := membershipUnexpired(ctx, tx, g.ExpiresAt)
+		if err != nil {
+			return err
+		}
+		if !live {
+			return r.audit(ctx, tx, p, "approve", "expired", nil)
+		}
+		*out = g.SyntheticReadGrant
+		return nil
+	}
+	err = tx.QueryRow(ctx, `WITH decision AS (SELECT clock_timestamp() AS at)
+ INSERT INTO synthetic_read_grants(id,tenant_id,request_id,sponsor_id,reader_id,owner_id,owner_epoch,approved_at,expires_at)
+ SELECT COALESCE(NULLIF($8,'')::uuid,gen_random_uuid()),$1,$2,$3,$4,$5,$6,at,at+$7*interval '1 second' FROM decision RETURNING id::text,expires_at`, p.TenantID, r.id, r.sponsor, r.reader, p.UserID, epoch, r.lifetime, boundID).
+		Scan(&out.ID, &out.ExpiresAt)
+	if err != nil {
+		return err
+	}
+	if err = r.audit(ctx, tx, p, "approve", "", &out.ID); err != nil {
+		return err
+	}
+	return readReleaseLive(ctx, tx, out.ExpiresAt)
+}
+
 func (s *SyntheticProtectedReads) Revoke(ctx context.Context, p store.Principal, id string) error {
 	if !membershipIDs(&id) {
 		return ErrNotFound
 	}
+	if s.fixture.inspection.gate != nil {
+		return s.fixture.inspection.transition(ctx, p, authorityPlan{
+			kind: "revoke", grantTable: "synthetic_read_grants", grantID: id, actorID: p.UserID,
+			op: func(ctx context.Context, tx pgx.Tx, p store.Principal) error {
+				return s.revokeOp(ctx, tx, p, id)
+			},
+			beforeRow: func(ctx context.Context, tx pgx.Tx, p store.Principal) (string, string) {
+				return "synthetic_read_grants", id
+			},
+			afterRow: func(ctx context.Context, p store.Principal) (string, string) {
+				return "synthetic_read_grants", id
+			},
+		})
+	}
 	return s.transaction(ctx, p, func(ctx context.Context, tx pgx.Tx, p store.Principal) error {
-		r, g, err := findReadIntent(ctx, tx, p.TenantID, id, true)
-		if err != nil {
-			return err
-		}
-		scope, err := loadReadPolicy(ctx, tx, p.TenantID, r.project, r.matter)
-		if err != nil {
-			return err
-		}
-		owner := slices.Contains(scope.owners, p.UserID)
-		var admin bool
-		if !owner && slices.Contains(scope.revokers, p.UserID) {
-			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM tenant_roles WHERE tenant_id=$1 AND user_id=$2 AND role='tenant_admin')`, p.TenantID, p.UserID).Scan(&admin); err != nil {
-				return err
-			}
-		}
-		if !owner && !admin {
-			if r.sponsor == p.UserID || r.reader == p.UserID || slices.Contains(scope.revokers, p.UserID) {
-				return r.audit(ctx, tx, p, "revoke", "authority", nil)
-			}
-			return ErrNotFound
-		}
-		if g.revoked {
-			return nil
-		}
-		wrote, err := tx.Exec(ctx, `UPDATE synthetic_read_grants SET revoked_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2 AND revoked_at IS NULL`, p.TenantID, g.ID)
-		if err != nil || wrote.RowsAffected() != 1 {
-			return ErrSyntheticUnavailable
-		}
-		return r.audit(ctx, tx, p, "revoke", "", &g.ID)
+		return s.revokeOp(ctx, tx, p, id)
 	})
+}
+
+// revokeOp is the shared revoke body used by both paths.
+func (s *SyntheticProtectedReads) revokeOp(ctx context.Context, tx pgx.Tx, p store.Principal, id string) error {
+	r, g, err := findReadIntent(ctx, tx, p.TenantID, id, true)
+	if err != nil {
+		return err
+	}
+	scope, err := loadReadPolicy(ctx, tx, p.TenantID, r.project, r.matter)
+	if err != nil {
+		return err
+	}
+	owner := slices.Contains(scope.owners, p.UserID)
+	var admin bool
+	if !owner && slices.Contains(scope.revokers, p.UserID) {
+		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM tenant_roles WHERE tenant_id=$1 AND user_id=$2 AND role='tenant_admin')`, p.TenantID, p.UserID).Scan(&admin); err != nil {
+			return err
+		}
+	}
+	if !owner && !admin {
+		if r.sponsor == p.UserID || r.reader == p.UserID || slices.Contains(scope.revokers, p.UserID) {
+			return r.audit(ctx, tx, p, "revoke", "authority", nil)
+		}
+		return ErrNotFound
+	}
+	if g.revoked {
+		return nil
+	}
+	wrote, err := tx.Exec(ctx, `UPDATE synthetic_read_grants SET revoked_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2 AND revoked_at IS NULL`, p.TenantID, g.ID)
+	if err != nil || wrote.RowsAffected() != 1 {
+		return ErrSyntheticUnavailable
+	}
+	return r.audit(ctx, tx, p, "revoke", "", &g.ID)
 }

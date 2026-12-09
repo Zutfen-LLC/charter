@@ -38,6 +38,7 @@ type SyntheticEventSet struct {
 type SyntheticInspection struct {
 	service  *Service
 	readback SyntheticReadback
+	gate     *AuthorityGate
 }
 
 // A known selection whose coverage cannot be established. Preserve the
@@ -52,6 +53,23 @@ func NewSyntheticInspectionStore(service *Service, readback SyntheticReadback) (
 		return nil, ErrSyntheticUnavailable
 	}
 	return &SyntheticInspection{service: service, readback: readback}, nil
+}
+
+// NewGatedSyntheticInspectionStore additionally mounts the protected-read
+// continuity gate (I-3/I-5). The AC must be reachable with the pinned
+// genesis at construction or the composition refuses outright
+// (#71 composition-startup-refusal semantics); a per-tenant closure is
+// reported as closed, not as a startup failure (§10).
+func NewGatedSyntheticInspectionStore(ctx context.Context, service *Service, readback SyntheticReadback, gate *AuthorityGate) (*SyntheticInspection, error) {
+	store, err := NewSyntheticInspectionStore(service, readback)
+	if err != nil || gate == nil {
+		return nil, ErrSyntheticUnavailable
+	}
+	if err := gate.Startup(ctx); err != nil {
+		return nil, err
+	}
+	store.gate = gate
+	return store, nil
 }
 
 func (s *SyntheticInspection) transaction(ctx context.Context, p store.Principal, op func(context.Context, pgx.Tx, store.Principal) error) error {
@@ -74,12 +92,51 @@ func (s *SyntheticInspection) transaction(ctx context.Context, p store.Principal
 		}
 		return ErrSyntheticUnavailable
 	}
+	// The recheck advisory lock: taken INSIDE the tenant-locked transaction
+	// before the authority recheck, exactly as the resolver and the fresh
+	// transitions do. A control-owner fence that proceeded through the
+	// prepared-holder path (records.AcquireTenantBoundary) holds this
+	// advisory across its authority append, so this release window either
+	// waits for that append to land (and then refuses on the active fence)
+	// or the fence waits for this transaction's whole recheck-to-commit
+	// window. No release can commit an allow row under a fence that landed
+	// through the prepared-holder path (Q-24's ordering invariant).
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 7264))`, p.TenantID); err != nil {
+		return ErrSyntheticUnavailable
+	}
+	// The durable pending-fence marker (F03): while a control-owner fence
+	// append (recovery admission or handoff lineage fence) is in flight or
+	// unresolved, this window fails closed before its authority recheck —
+	// the marker is durable, so the refusal holds even if the controller
+	// cancelled, crashed, or lost its PostgreSQL lock-owning session while
+	// the signed append may still linearize.
+	if err := refuseUnderPendingFence(ctx, tx, p.TenantID); err != nil {
+		return err
+	}
 	active, err := syntheticActive(ctx, tx, p.TenantID, p.UserID)
 	if err != nil {
 		return ErrSyntheticUnavailable
 	}
 	if !active {
 		return ErrNotFound
+	}
+	if s.gate != nil {
+		snap, gerr := s.gate.evaluate(ctx, tx, p.TenantID)
+		if gerr != nil {
+			// Every closed gate state refuses with the sanitized body, no
+			// protected output and no allow row (§7.3); the tenant-scoped
+			// refusal is committed to the continuity ledger.
+			gateRefusalAudit(ctx, tx, p.TenantID, snap.state, snap.head)
+			if tx.Commit(ctx) != nil {
+				return ErrSyntheticUnavailable
+			}
+			// §6.1 step 5: the refused release itself triggers the §7.1.1
+			// auto-resolution pass, so the NEXT request finds the tenant
+			// resolved (Q-02 refuses, Q-03 serves).
+			s.resolveOutstanding(ctx, p.TenantID)
+			return ErrGateClosed
+		}
+		ctx = withCursorAuthority(ctx, snap.head)
 	}
 	var refusal syntheticAuditedRefusal
 	if err := op(ctx, tx, p); err != nil && !errors.As(err, &refusal) {

@@ -40,7 +40,14 @@ func Unmigrated(t *testing.T) *pgxpool.Pool {
 		t.Fatal(err)
 	}
 	schema := "charter_test_" + hex.EncodeToString(b[:])
-	admin, err := pgxpool.New(ctx, url)
+	adminCfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Harness housekeeping: the admin pool carries the drain census's
+	// test-only exclusion prefix on every pooled connection.
+	adminCfg.ConnConfig.RuntimeParams["application_name"] = "charter_test_admin"
+	admin, err := pgxpool.NewWithConfig(ctx, adminCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,8 +59,10 @@ func Unmigrated(t *testing.T) *pgxpool.Pool {
 		t.Fatal(err)
 	}
 	cfg.ConnConfig.RuntimeParams["search_path"] = schema
-	// Lets a test count ITS OWN lock waiters (pg_stat_activity.application_name)
-	// without seeing those of other tests running in parallel in the same database.
+	// The schema name itself carries the charter_test_ prefix, so this
+	// pool's application_name (used to count a test's OWN lock waiters
+	// without seeing those of other tests running in parallel in the same
+	// database) also matches the drain census's test-only exclusion prefix.
 	cfg.ConnConfig.RuntimeParams["application_name"] = schema
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {

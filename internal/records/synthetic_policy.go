@@ -134,8 +134,9 @@ func syntheticSponsor(ctx context.Context, tx pgx.Tx, tenant, matter, actor stri
 }
 
 func syntheticAudit(ctx context.Context, tx pgx.Tx, p store.Principal, matter, action, outcome string, requestID, grantID *string, priorRevision, revision *int64, digest []byte) error {
-	if _, err := tx.Exec(ctx, `INSERT INTO synthetic_inspection_audit(tenant_id,matter_id,actor_id,action,outcome,request_id,grant_id,prior_revision,policy_revision,selection_digest)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, p.TenantID, matter, p.UserID, action, outcome, requestID, grantID, priorRevision, revision, digest); err != nil {
+	written, err := tx.Exec(ctx, `INSERT INTO synthetic_inspection_audit(tenant_id,matter_id,actor_id,action,outcome,request_id,grant_id,prior_revision,policy_revision,selection_digest)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, p.TenantID, matter, p.UserID, action, outcome, requestID, grantID, priorRevision, revision, digest)
+	if err != nil || written.RowsAffected() != 1 {
 		return ErrSyntheticUnavailable
 	}
 	return nil
