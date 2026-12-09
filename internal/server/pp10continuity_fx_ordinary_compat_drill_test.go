@@ -406,8 +406,8 @@ func fxOrdinaryVerifiedHead(t *testing.T, fx *pp10ContinuityFixture, rig *drillR
 }
 
 func drillFXOrdinaryCompat(t *testing.T, rig *drillRig) string {
-	fx := newPP10DrillFixture(t, rig, rig.lineage)
-	fxReadyOwnGuardedRole(t, fx)
+	custody := fxStartCustody(t, rig, "Q-FX-ORDINARY-COMPAT")
+	fx := fxScopedDrillFixture(t, rig, rig.lineage, custody, "ordinary-target")
 	f, e := fx.http, fx.http.e
 	count := &pp10CountTransport{base: rig.transport}
 	fx.serving = authority.NewClient(rig.acURL, rig.genesis.DeploymentID, rig.genesis.GenesisDigest, rig.vk, count).WithLineage(fx.lineage)

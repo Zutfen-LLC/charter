@@ -196,7 +196,14 @@ func fxScopedGuardedPool(t *testing.T, f *membershipHTTP, c *fxCustody, scope st
 func fxScopedDrillFixture(t *testing.T, rig *drillRig, lineage *authority.LineageKey, c *fxCustody, scope string) *pp10ContinuityFixture {
 	t.Helper()
 	c.record(t, map[string]any{"event": "inherited-fixture-start", "scope": scope, "partial_setup_ownership": "controller-volume-boundary"})
+	inheritedReturned := false
+	t.Cleanup(func() {
+		if !inheritedReturned {
+			c.record(t, map[string]any{"event": "inherited-fixture-partial-unknown", "scope": scope, "cleanup_owner": "controller-disposable-database-and-volume"})
+		}
+	})
 	f := newReadsHTTP(t)
+	inheritedReturned = true
 	c.record(t, map[string]any{"event": "inherited-fixture-observed", "scope": scope, "schema": f.e.st.DB.Config().ConnConfig.RuntimeParams["search_path"], "serving_role": f.records.Config().ConnConfig.User, "identity_role": f.identity.Config().ConnConfig.User, "tenant": f.e.tenant, "other_tenant": f.e.otherTen})
 	var database, systemID string
 	if err := f.e.st.DB.QueryRow(f.ctx, `SELECT current_database(),system_identifier::text FROM pg_control_system()`).Scan(&database, &systemID); err != nil {
@@ -233,32 +240,6 @@ type fxReadyImage struct {
 type fxReadyChain struct {
 	head    authority.HeadInfo
 	records []authority.Record
-}
-
-// The existing guarded fixture creates a unique login but does not remove it.
-// Bind cleanup to this fixture's exact generated role while its owner pool is live.
-func fxReadyOwnGuardedRole(t *testing.T, fx *pp10ContinuityFixture) {
-	t.Helper()
-	role := fx.guarded.Config().ConnConfig.User
-	if role == "" || role == fx.http.records.Config().ConnConfig.User {
-		t.Fatal("guarded/serving role identity invalid")
-	}
-	t.Cleanup(func() {
-		fx.guarded.Close()
-		owner := fx.http.e.st.DB
-		if _, err := owner.Exec(context.Background(), "DROP OWNED BY "+pgx.Identifier{role}.Sanitize()); err != nil {
-			t.Errorf("guarded role owned-object cleanup: %v", err)
-			return
-		}
-		if _, err := owner.Exec(context.Background(), "DROP ROLE "+pgx.Identifier{role}.Sanitize()); err != nil {
-			t.Errorf("guarded role cleanup: %v", err)
-			return
-		}
-		var exists bool
-		if err := owner.QueryRow(context.Background(), `SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=$1)`, role).Scan(&exists); err != nil || exists {
-			t.Errorf("guarded role absence not verified: exists=%t error=%v", exists, err)
-		}
-	})
 }
 
 // Reads the same authenticated guarded pool whose transaction gate is tested.
