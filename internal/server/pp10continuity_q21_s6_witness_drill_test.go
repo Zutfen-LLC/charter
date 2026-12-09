@@ -129,8 +129,8 @@ func drillQ21S6Witness(t *testing.T, rig *drillRig) string {
 		return cp
 	}
 	expected := readPG()
-	if state := records.NewAuthorityGate(fx.serving).GateStateFor(ctx, fx.guarded, tenant); state == records.GateOpenCurrent {
-		t.Fatal("guarded readiness opened before completion")
+	if state := records.NewAuthorityGate(fx.serving).GateStateFor(ctx, fx.guarded, tenant); state != records.GateRecoveryPending {
+		t.Fatalf("guarded readiness at the S6 boundary: got %s, want %s", state, records.GateRecoveryPending)
 	}
 	replayClosedSurfaces(t, fx, surfaces)
 	t.Logf("Q21_S6_PREAPPEND attestation_position=%d slot=%d generation=%d exact_pg_tuple=true exact_audit=true active_owner=true completion_absent=true", att.Position, priorHead.SlotHead, gen)
