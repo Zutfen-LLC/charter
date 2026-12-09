@@ -224,6 +224,14 @@ func f8PreservationRow(t *testing.T, r *drillRig) string {
 	check("before source barrier")
 	sourceBarrier := pp10PositiveBarrier(t, source, id, generation)
 	check("after source barrier")
+	// The old identity login is excluded from pgA by the same recorded
+	// barrier treatment as the serving login — the v4 design requires
+	// neither old login reenabled, and pgB already gets this for both
+	// roles. Attempt 2 proved the enumeration's exclusion standard
+	// failed closed on the missing identity exclusion (CanLogin:true,
+	// Sessions:1 at enumerate time).
+	identityBarrier := f8PositiveBarrierRole(t, source, id, generation, source.http.identity)
+	check("after source identity barrier")
 	seenRoles := map[string]bool{}
 	copyBarriers := []f8CopyBarrier{}
 	for _, pool := range []*pgxpool.Pool{source.http.records, source.http.identity} {
@@ -234,7 +242,7 @@ func f8PreservationRow(t *testing.T, r *drillRig) string {
 			check("after copy barrier " + role)
 		}
 	}
-	t.Logf("F8_RECOVERY_BARRIERS %s", mustPP10JSON(t, map[string]any{"source": sourceBarrier, "copy": copyBarriers}))
+	t.Logf("F8_RECOVERY_BARRIERS %s", mustPP10JSON(t, map[string]any{"source": sourceBarrier, "source_identity": identityBarrier, "copy": copyBarriers}))
 	// Custody is separate from either database and the controller stores. The
 	// successor is not yet attached to any client or serving stack.
 	keyPath, next := q07Custody(t, r, source.lineage)
@@ -245,7 +253,7 @@ func f8PreservationRow(t *testing.T, r *drillRig) string {
 	// Close the Step-B gap first: every excluded old login is enumerated
 	// with its complete role membership on each image, and no excluded role
 	// reaches the image owner through any membership path.
-	f8EnumerateBarrierRoles(t, source, sourceBarrier, copyFx, copyBarriers)
+	f8EnumerateBarrierRoles(t, source, sourceBarrier, identityBarrier, copyFx, copyBarriers)
 
 	// Fresh target-only pgB credentials, created only now by the separate
 	// pgB owner pool. They did not exist at either checkpoint and never
@@ -1090,15 +1098,95 @@ func f8RequireExcludedInventory(t *testing.T, inv f8RoleInventory, label string)
 }
 
 // f8EnumerateBarrierRoles closes the Step-B gap: after both independently
-// observed barriers, both old logins are enumerated on each image with their
-// full membership and flags, and no excluded role can reach the image owner
-// through any membership path.
-func f8EnumerateBarrierRoles(t *testing.T, source *pp10ContinuityFixture, sourceBarrier pp10BarrierReceipt, copyFx *pp10ContinuityFixture, copyBarriers []f8CopyBarrier) {
+// f8PositiveBarrierRole is pp10PositiveBarrier generalized to an arbitrary
+// old-login pool (same receipt fields, NOLOGIN, termination, zero-backend/
+// zero-prepared accounting, reconnect 28000 and durable-NOLOGIN proofs), so
+// the old identity login gets the identical recorded exclusion on pgA that
+// pgB already applies to both roles.
+func f8PositiveBarrierRole(t *testing.T, fx *pp10ContinuityFixture, id string, generation uint64, pool *pgxpool.Pool) pp10BarrierReceipt {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(fx.http.ctx, 15*time.Second)
+	defer cancel()
+	start := time.Now()
+	head, err := fx.operator.Head(ctx, fx.http.e.tenant)
+	if err != nil || (head.ControlSlot.Kind != "recovery" && head.ControlSlot.Kind != "handoff") || head.ControlSlot.ID != id || head.ControlSlot.Generation != generation {
+		t.Fatal("positive barrier requires exact active recovery admission")
+	}
+	owner := fx.http.e.st.DB
+	receipt := pp10BarrierReceipt{ControlID: id, ControlKind: head.ControlSlot.Kind, Generation: generation, Lineage: fx.lineage.Digest(), ServingRole: pool.Config().ConnConfig.User, Schema: pool.Config().ConnConfig.RuntimeParams["search_path"], Backends: []pp10DrainedBackend{}}
+	if err := owner.QueryRow(ctx, `SELECT current_database(),system_identifier::text,pg_postmaster_start_time() FROM pg_control_system()`).Scan(&receipt.Database, &receipt.SystemID, &receipt.EngineStarted); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := owner.Query(ctx, `SELECT pid,backend_start,coalesce(state,'unknown') FROM pg_stat_activity WHERE datname=current_database() AND usename=$1 ORDER BY pid`, receipt.ServingRole)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var b pp10DrainedBackend
+		if err := rows.Scan(&b.PID, &b.Started, &b.State); err != nil {
+			t.Fatal(err)
+		}
+		receipt.Backends = append(receipt.Backends, b)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	rows.Close()
+	if _, err := owner.Exec(ctx, "ALTER ROLE "+pgx.Identifier{receipt.ServingRole}.Sanitize()+" NOLOGIN"); err != nil {
+		t.Fatal(err)
+	}
+	for i, b := range receipt.Backends {
+		var terminated bool
+		if err := owner.QueryRow(ctx, `SELECT pg_terminate_backend(pid,5000) FROM pg_stat_activity WHERE pid=$1 AND backend_start=$2 AND usename=$3`, b.PID, b.Started, receipt.ServingRole).Scan(&terminated); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatal(err)
+		}
+		if !terminated {
+			var still bool
+			if err := owner.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1 AND backend_start=$2)`, b.PID, b.Started).Scan(&still); err != nil || still {
+				t.Fatal("old backend termination unproven")
+			}
+		}
+		receipt.Backends[i].Outcome = "session terminated; any still-open unprepared transaction aborted by PostgreSQL"
+	}
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND usename=$1`, receipt.ServingRole).Scan(&receipt.RemainingBackends); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM pg_prepared_xacts WHERE database=current_database()`).Scan(&receipt.PreparedRemaining); err != nil {
+		t.Fatal(err)
+	}
+	if receipt.PreparedRemaining != 0 || receipt.RemainingBackends != 0 {
+		t.Fatal("positive barrier cannot account terminal DB/prepared outcomes")
+	}
+	cfg := pool.Config().ConnConfig.Copy()
+	cfg.ConnectTimeout = 2 * time.Second
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	if conn != nil {
+		_ = conn.Close(context.Background())
+	}
+	var auth *pgconn.PgError
+	if !errors.As(err, &auth) || auth.Code != "28000" {
+		t.Fatal("old login reconnect was not refused by NOLOGIN")
+	}
+	receipt.ReconnectSQLState = auth.Code
+	var noLogin bool
+	if err := owner.QueryRow(ctx, `SELECT NOT rolcanlogin FROM pg_roles WHERE rolname=$1`, receipt.ServingRole).Scan(&noLogin); err != nil || !noLogin {
+		t.Fatal("durable old login exclusion absent")
+	}
+	receipt.DurationMS = float64(time.Since(start).Nanoseconds()) / 1e6
+	t.Logf("F8_IDENTITY_BARRIER %s", mustPP10JSON(t, receipt))
+	return receipt
+}
+
+// f8EnumerateBarrierRoles closes the Step-B gap: for every role excluded by
+// the observed barriers, both old logins are enumerated on each image with
+// their full membership and flags, and no excluded role can reach the image
+// owner through any membership path.
+func f8EnumerateBarrierRoles(t *testing.T, source *pp10ContinuityFixture, sourceBarrier, identityBarrier pp10BarrierReceipt, copyFx *pp10ContinuityFixture, copyBarriers []f8CopyBarrier) {
 	t.Helper()
 	ctx := source.http.ctx
 	sourceOwner := source.http.e.st.DB
 	inventories := map[string]f8RoleInventory{}
-	for _, role := range []string{sourceBarrier.ServingRole, source.http.identity.Config().ConnConfig.User} {
+	for _, role := range []string{sourceBarrier.ServingRole, identityBarrier.ServingRole} {
 		inv := f8ReadRoleInventory(t, ctx, sourceOwner, role)
 		f8RequireExcludedInventory(t, inv, "pgA "+role)
 		var reachesOwner bool
