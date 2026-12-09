@@ -55,6 +55,24 @@ func drillQ21S6Witness(t *testing.T, rig *drillRig) string {
 		if err := fx.operator.VerifyChain(chain, head); err != nil {
 			t.Fatal(err)
 		}
+		// HeadInfo exposes the slot count and the positioned authority digest
+		// (not a separate digest for the last control slot). Bind both to a
+		// complete signed tenant chain, then test the exact prefix below.
+		if len(chain) == 0 || uint64(len(chain)) != head.SlotHead || chain[0].PrevDigest != head.GenesisDigest {
+			t.Fatal("AC chain does not span genesis to the reported slot head")
+		}
+		var authorityDigest authority.Digest
+		for i, rec := range chain {
+			if rec.Slot != uint64(i)+1 || rec.TenantID != tenant {
+				t.Fatal("AC chain slots are not contiguous for the fixture tenant")
+			}
+			if rec.Kind.IsAuthority() {
+				authorityDigest = rec.Digest
+			}
+		}
+		if authorityDigest != head.AuthorityHeadDigest {
+			t.Fatal("AC chain authority digest disagrees with the reported head")
+		}
 		return head, chain
 	}
 	priorHead, priorChain := readChain()
@@ -103,6 +121,7 @@ func drillQ21S6Witness(t *testing.T, rig *drillRig) string {
 	replayClosedSurfaces(t, fx, surfaces)
 	t.Logf("Q21_S6_PREAPPEND attestation_position=%d slot=%d generation=%d exact_pg_tuple=true exact_audit=true active_owner=true completion_absent=true", att.Position, priorHead.SlotHead, gen)
 
+	var firstTerminal authority.Digest
 	for i := 1; i <= 2; i++ {
 		if err := svc.Complete(ctx, tenant, rid, gen); err != nil {
 			t.Fatal(err)
@@ -112,9 +131,22 @@ func drillQ21S6Witness(t *testing.T, rig *drillRig) string {
 			t.Fatal("retry did not leave one exact terminal and cleared owner")
 		}
 		terminal := chain[len(chain)-1]
+		for j := range priorChain {
+			if chain[j].Digest != priorChain[j].Digest {
+				t.Fatal("completion changed the authenticated pre-append chain prefix")
+			}
+		}
+		if terminal.Slot != priorHead.SlotHead+1 || terminal.PrevDigest != priorChain[len(priorChain)-1].Digest {
+			t.Fatal("terminal did not extend the exact signed pre-append chain")
+		}
 		var got authority.RecoveryCompletePayload
 		if terminal.Kind != authority.KindRecoveryComplete || json.Unmarshal(terminal.Payload, &got) != nil || got != expected || readPG() != expected {
 			t.Fatal("terminal and durable PG tuple disagree")
+		}
+		if i == 1 {
+			firstTerminal = terminal.Digest
+		} else if terminal.Digest != firstTerminal {
+			t.Fatal("repeat completion changed the signed terminal record")
 		}
 		t.Logf("Q21_S6_RETRY retry=%d slot=%d exact_terminal=true exact_pg_tuple=true owner_cleared=true no_duplicates=true", i, head.SlotHead)
 	}
