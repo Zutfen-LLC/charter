@@ -510,7 +510,10 @@ func drillFXOrdinaryCompat(t *testing.T, rig *drillRig) string {
 		{"search-foreign-content", "alice", "/v1/search?q=secret-beta", 200, nil, []string{e.a2}},
 		{"held-dave", "dave", "/v1/retention/items/" + held + "/events", 200, nil, nil},
 		{"held-alice", "alice", "/v1/retention/items/" + held + "/events", 403, nil, nil},
-		{"unheld-dave", "dave", "/v1/retention/items/" + unheld + "/events", 403, nil, nil},
+		// An officer probing an item they do not hold is denied with 404
+		// ("same as nonexistent" — non-revelation semantics, internal/server/api.go),
+		// mirroring the artifact/content rows above; 403 is the role gate only.
+		{"unheld-dave", "dave", "/v1/retention/items/" + unheld + "/events", 404, nil, nil},
 	}
 	pp10RequireGateState(t, fx, records.GateOpenCurrent)
 	imageBefore := fxReadyReadImage(t, fx)
