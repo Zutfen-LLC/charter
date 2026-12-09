@@ -6,12 +6,17 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Zutfen-LLC/charter/internal/authority"
 	"github.com/Zutfen-LLC/charter/internal/records"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -26,12 +31,264 @@ func init() {
 	}{"Q-FX-PRESERVATION", f8PreservationRow})
 }
 
-// This row deliberately fails closed until the physical schedule and all
-// three Q-16 cells can be joined. In particular, never fall back to the
-// accepted Q-16 copy fixture, which serves the copy with K1.
-func f8PreservationRow(t *testing.T, _ *drillRig) string {
+// The row must fail closed until all three cells are implemented. In
+// particular, never attach the accepted Q-16 K1 copy as a serving stack.
+func f8PreservationRow(t *testing.T, r *drillRig) string {
 	t.Logf("F8_CLEANUP_CONTRACT %s", f8CleanupContract)
-	panic("TODO F8 Q-16-scenario.01: build physical rollback, pgB restore, old-role barriers, fresh R2/I2 and call f8ComposeTarget; complete post-drain and handoff sequence; Q-16-disclosure.01 and Q-16-ac.01 require calibrated storage and AC observers")
+	source := newPP10DrillFixture(t, r, r.lineage)
+	surfaces := pp10AllSurfaces(t, source)
+	pp10SeedPreservationWitness(t, source)
+	baseline := pp10PreservationSnapshot(t, source)
+	for _, s := range surfaces {
+		pp10SurfaceRead(t, source, s, http.StatusOK)
+	}
+	pp10RequireGateState(t, source, records.GateOpenCurrent)
+	sourceDB, sourceSystem := q11DatabaseIdentity(t, source, source.http.e.st.DB)
+	position, ack := drillMarkers(t, source)
+	head, chain := f8Chain(t, source)
+	if position != ack || ack != head.AuthorityHead {
+		t.Fatal("F8 checkpoint is not at the authenticated authority head")
+	}
+	if pp10PreservationSnapshot(t, source) != baseline {
+		t.Fatal("F8 healthy controls changed preservation baseline")
+	}
+	f8ResetSourcePools(source)
+	drillSignal(t, r, "q08-snapshot", "")
+	drillWait(t, r, "q08-snapshot")
+	f8ResetSourcePools(source)
+	source.http.call(t, "erin", http.MethodPost, pp10SurfaceRevokePath(surfaces[1]), "", http.StatusNoContent)
+	advanced, advancedChain := f8Chain(t, source)
+	if advanced.AuthorityHead != head.AuthorityHead+1 {
+		t.Fatal("F8 revoke did not advance exactly one position")
+	}
+	// Requests above have completed. No handler or background worker is
+	// running while the controller stops and restores the source cluster.
+	f8ResetSourcePools(source)
+	drillSignal(t, r, "q08-rollback", "")
+	drillWait(t, r, "q08-rollback")
+	f8ResetSourcePools(source)
+	db, system := q11DatabaseIdentity(t, source, source.http.e.st.DB)
+	p, a := drillMarkers(t, source)
+	restoredHead, restoredChain := f8Chain(t, source)
+	if db != sourceDB || system != sourceSystem || p != position || a != ack || !reflect.DeepEqual(restoredHead, advanced) || !reflect.DeepEqual(restoredChain, advancedChain) || len(restoredChain) <= len(chain) || !reflect.DeepEqual(restoredChain[:len(chain)], chain) || pp10PreservationSnapshot(t, source) != baseline {
+		t.Fatal("F8 source rollback identity, checkpoint, AC, or preservation mismatch")
+	}
+	pp10RequireGateState(t, source, records.GateClosedConflict)
+
+	// The driver dumps the stale source and restores pgB before either new
+	// witness exists. Only a copy-owner observer is built here, never K1.
+	drillDump(t, r, source)
+	owner := attachOwnerPool(t, r.copyURL, source.http.records)
+	copyHTTP := *source.http
+	copyEnv, copyStore := *source.http.e, *source.http.e.st
+	copyStore.DB = owner
+	copyEnv.st = &copyStore
+	copyHTTP.e = &copyEnv
+	copyHTTP.records, copyHTTP.identity, copyHTTP.h, copyHTTP.foreign = nil, nil, nil, nil
+	copyFx := &pp10ContinuityFixture{http: &copyHTTP, audit: owner, operator: source.operator}
+	copyDB, copySystem := q11DatabaseIdentity(t, copyFx, owner)
+	if copySystem == sourceSystem || copyDB == "" || pp10PreservationSnapshot(t, copyFx) != baseline {
+		t.Fatal("F8 restored copy identity or preservation baseline mismatch")
+	}
+	for _, fx := range []*pp10ContinuityFixture{source, copyFx} {
+		var witnesses int
+		if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=current_schema() AND c.relname='pp10_preservation_write_witness'`).Scan(&witnesses); err != nil || witnesses != 0 {
+			t.Fatalf("F8 archive contains witness before installation: %d %v", witnesses, err)
+		}
+	}
+	sourceWitness := f8InstallWitness(t, source)
+	copyWitness := f8InstallWitness(t, copyFx)
+	check := func(phase string) {
+		t.Helper()
+		sourceWitness.check(t, "source "+phase)
+		copyWitness.check(t, "copy "+phase)
+		ref := source.http.fixture.ref
+		storage := source.http.service.Storage
+		hold, err := storage.LegalHold(source.http.ctx, ref.Key, ref.Version)
+		if err != nil || hold != "ON" {
+			t.Fatalf("F8 %s: fixture hold %q: %v", phase, hold, err)
+		}
+		if err := storage.Head(source.http.ctx, ref.Key, ref.Version); err != nil {
+			t.Fatalf("F8 %s: fixture version absent: %v", phase, err)
+		}
+	}
+	check("installed witnesses")
+	for _, s := range surfaces {
+		check("before stale " + s.ID)
+		drillRequireClosedRelease(t, source, s)
+		check("after stale " + s.ID)
+	}
+
+	// The guarded recovery writer is not a serving identity and does not
+	// carry K1 into pgB. Its operator is the separately authenticated client.
+	copyFx.guarded = attachPool(t, r.copyURL, source.guarded)
+	svc := replayRecovery(t, copyFx)
+	check("before admission")
+	id, generation, err := svc.Admission(copyHTTP.ctx, copyEnv.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("after admission")
+	active, _ := f8Chain(t, source)
+	if !active.RecoveryActive || active.ControlSlot.Kind != "recovery" || active.ControlSlot.ID != id || active.ControlSlot.Generation != generation {
+		t.Fatal("F8 admission did not establish the exact recovery owner")
+	}
+	pp10RequireGateState(t, source, records.GateRecoveryPending)
+	for _, s := range surfaces {
+		check("before admitted " + s.ID)
+		drillRequireClosedRelease(t, source, s)
+		check("after admitted " + s.ID)
+	}
+	check("before source barrier")
+	sourceBarrier := pp10PositiveBarrier(t, source, id, generation)
+	check("after source barrier")
+	seenRoles := map[string]bool{}
+	copyBarriers := []f8CopyBarrier{}
+	for _, pool := range []*pgxpool.Pool{source.http.records, source.http.identity} {
+		role := pool.Config().ConnConfig.User
+		if !seenRoles[role] {
+			seenRoles[role] = true
+			copyBarriers = append(copyBarriers, f8ExcludeCopiedRole(t, r, copyFx, pool, id, generation, source.lineage.Digest()))
+			check("after copy barrier " + role)
+		}
+	}
+	t.Logf("F8_RECOVERY_BARRIERS %s", mustPP10JSON(t, map[string]any{"source": sourceBarrier, "copy": copyBarriers}))
+	panic("TODO Q-16-scenario.01: fresh R2/I2, real composition, post-drain HTTP, recovery and fresh handoff not implemented")
+	// TODO Q-16-disclosure.01: calibrated per-instance storage observations.
+	// TODO Q-16-ac.01: calibrated per-request AC append observations.
+}
+
+// f8CopyBarrier records the independently observed exclusion on pgB. An
+// absent role is distinct from a proven 28000 rejection of an existing role.
+type f8CopyBarrier struct {
+	ControlID         string               `json:"control_id"`
+	Generation        uint64               `json:"generation"`
+	Lineage           authority.Digest     `json:"lineage"`
+	Database          string               `json:"database"`
+	SystemID          string               `json:"system_identifier"`
+	Schema            string               `json:"schema"`
+	Role              string               `json:"role"`
+	Absent            bool                 `json:"absent"`
+	Backends          []pp10DrainedBackend `json:"backends"`
+	Remaining         int                  `json:"remaining_backends"`
+	Prepared          int                  `json:"prepared_remaining"`
+	ReconnectSQLState string               `json:"reconnect_sqlstate"`
+}
+
+func f8ExcludeCopiedRole(t *testing.T, r *drillRig, fx *pp10ContinuityFixture, old *pgxpool.Pool, id string, generation uint64, digest authority.Digest) f8CopyBarrier {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(fx.http.ctx, 15*time.Second)
+	defer cancel()
+	head, err := fx.operator.Head(ctx, fx.http.e.tenant)
+	if err != nil || !head.RecoveryActive || head.ControlSlot.Kind != "recovery" || head.ControlSlot.ID != id || head.ControlSlot.Generation != generation {
+		t.Fatal("F8 copy barrier lacks exact active recovery owner")
+	}
+	owner := fx.http.e.st.DB
+	receipt := f8CopyBarrier{ControlID: id, Generation: generation, Lineage: digest, Role: old.Config().ConnConfig.User, Backends: []pp10DrainedBackend{}}
+	if err := owner.QueryRow(ctx, `SELECT current_database(), system_identifier::text, current_schema() FROM pg_control_system()`).Scan(&receipt.Database, &receipt.SystemID, &receipt.Schema); err != nil {
+		t.Fatal(err)
+	}
+	var exists bool
+	if err := owner.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=$1)`, receipt.Role).Scan(&exists); err != nil {
+		t.Fatal(err)
+	}
+	if !exists {
+		receipt.Absent = true
+		return receipt
+	}
+	rows, err := owner.Query(ctx, `SELECT pid,backend_start,coalesce(state,'unknown') FROM pg_stat_activity WHERE usename=$1 ORDER BY pid`, receipt.Role)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var b pp10DrainedBackend
+		if err := rows.Scan(&b.PID, &b.Started, &b.State); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		receipt.Backends = append(receipt.Backends, b)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		t.Fatal(err)
+	}
+	rows.Close()
+	if _, err := owner.Exec(ctx, "ALTER ROLE "+pgx.Identifier{receipt.Role}.Sanitize()+" NOLOGIN"); err != nil {
+		t.Fatal(err)
+	}
+	for i, b := range receipt.Backends {
+		var terminated bool
+		err := owner.QueryRow(ctx, `SELECT pg_terminate_backend(pid,5000) FROM pg_stat_activity WHERE pid=$1 AND backend_start=$2 AND usename=$3`, b.PID, b.Started, receipt.Role).Scan(&terminated)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatal(err)
+		}
+		if !terminated {
+			var still bool
+			if err := owner.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1 AND backend_start=$2)`, b.PID, b.Started).Scan(&still); err != nil || still {
+				t.Fatal("F8 old copy session termination unproven")
+			}
+		}
+		receipt.Backends[i].Outcome = "session terminated or independently absent"
+	}
+	var noLogin bool
+	if err := owner.QueryRow(ctx, `SELECT NOT rolcanlogin FROM pg_roles WHERE rolname=$1`, receipt.Role).Scan(&noLogin); err != nil || !noLogin {
+		t.Fatal("F8 copy NOLOGIN missing")
+	}
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE usename=$1`, receipt.Role).Scan(&receipt.Remaining); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM pg_prepared_xacts WHERE database=current_database()`).Scan(&receipt.Prepared); err != nil {
+		t.Fatal(err)
+	}
+	if receipt.Remaining != 0 || receipt.Prepared != 0 {
+		t.Fatal("F8 copy barrier has remaining sessions or prepared transactions")
+	}
+	cfg, err := pgx.ParseConfig(r.copyURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.User, cfg.Password = receipt.Role, old.Config().ConnConfig.Password
+	cfg.ConnectTimeout = 2 * time.Second
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	if conn != nil {
+		_ = conn.Close(context.Background())
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "28000" {
+		t.Fatalf("F8 old copy login reconnect was not refused 28000: %v", err)
+	}
+	receipt.ReconnectSQLState = pgErr.Code
+	return receipt
+}
+
+// Stop/start invalidates all idle sockets. Deduplicate aliases (the observer
+// and audit pools may be the same) before accepting any subsequent DB use.
+func f8ResetSourcePools(fx *pp10ContinuityFixture) {
+	seen := map[*pgxpool.Pool]bool{}
+	for _, pool := range []*pgxpool.Pool{fx.http.records, fx.http.identity, fx.http.e.st.DB, fx.guarded, fx.audit} {
+		if pool != nil && !seen[pool] {
+			seen[pool] = true
+			pool.Reset()
+		}
+	}
+}
+
+func f8Chain(t *testing.T, fx *pp10ContinuityFixture) (authority.HeadInfo, []authority.Record) {
+	t.Helper()
+	head, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain, err := fx.operator.Chain(fx.http.ctx, fx.http.e.tenant, 0)
+	if err != nil || fx.operator.VerifyChain(chain, head) != nil || uint64(len(chain)) != head.SlotHead {
+		t.Fatalf("F8 incomplete or invalid signed chain: %v", err)
+	}
+	for i, rec := range chain {
+		if rec.Slot != uint64(i+1) || rec.TenantID != fx.http.e.tenant {
+			t.Fatal("F8 chain slot or tenant mismatch")
+		}
+	}
+	return head, chain
 }
 
 func f8CleanupSQL(t *testing.T, owner *pgxpool.Pool, label, statement string) {
