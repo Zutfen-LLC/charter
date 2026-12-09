@@ -1458,7 +1458,9 @@ func fxF5Census(t *testing.T, ctx context.Context, f *membershipHTTP, a, b, guar
 		fxF5Receipt(t, "live direct control authentication without role switch", live)
 	}
 	fxF5Must(t, fxF5RequireSQLDomain(ctx, admin, e))
-	for _, sess := range fxF5Sessions(t, ctx, admin, []string{adminRole.Name, guardRole.Name}, nil) {
+	sessions := fxF5Sessions(t, ctx, admin, []string{adminRole.Name, guardRole.Name}, nil)
+	fxF5Receipt(t, "control session census", sessions)
+	for _, sess := range sessions {
 		app := admin.Config().ConnConfig.RuntimeParams["application_name"]
 		permitted := sess.Role == adminRole.Name && (sess.App == app || sess.App == "charter_test_admin_"+strings.TrimPrefix(e.Schema, "charter_test_")) ||
 			sess.Role == guardRole.Name && sess.App == guard.Config().ConnConfig.RuntimeParams["application_name"]
