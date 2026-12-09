@@ -373,14 +373,25 @@ func drillQ30ImageRollback(t *testing.T, rig *drillRig) string {
 				bridgePrepares++
 				continue
 			}
-			// Required, nonzero and mutually consistent top-level and nested
-			// identities; any deviation is ambiguous evidence and counts.
-			if source.Position == 0 || source.Position != source.Bridge.AttestationPosition || source.Digest != source.Bridge.AttestationDigest {
+			// Fully populated, nonzero and mutually consistent top-level and
+			// nested identities are required; any zero or partial identity is
+			// ambiguous evidence for the old bridge and counts (fail closed).
+			if source.Position == 0 || source.Digest == authority.ZeroDigest ||
+				source.Bridge.AttestationPosition == 0 || source.Bridge.AttestationDigest == authority.ZeroDigest ||
+				source.Bridge.CompletionSlot == 0 || source.Bridge.CompletionDigest == authority.ZeroDigest ||
+				source.Bridge.RecoveryID == "" || source.Bridge.FenceID == "" ||
+				source.Position != source.Bridge.AttestationPosition ||
+				source.Digest != source.Bridge.AttestationDigest {
 				bridgePrepares++
 				continue
 			}
+			// Explicit bindings to the old completion via ANY identity surface
+			// (top-level or nested attestation, recovery/fence identity, or the
+			// old terminal slot/digest) count as superseding evidence.
 			if source.Position == oldAtt.Position || source.Digest == oldAtt.Digest ||
-				source.Bridge.AttestationPosition == oldAtt.Position || source.Bridge.AttestationDigest == oldAtt.Digest {
+				source.Bridge.AttestationPosition == oldAtt.Position || source.Bridge.AttestationDigest == oldAtt.Digest ||
+				source.Bridge.RecoveryID == rid || source.Bridge.CompletionSlot == oldTerminal.Slot ||
+				source.Bridge.CompletionDigest == oldTerminal.Digest {
 				bridgePrepares++
 			}
 		}
