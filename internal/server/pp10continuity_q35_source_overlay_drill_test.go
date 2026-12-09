@@ -111,7 +111,7 @@ func drillQ35SourceOverlay(t *testing.T, rig *drillRig) string {
 		t.Fatal("repeat retry changed terminal")
 	}
 	q35ReadTuple(t, fx, grant, gp, baseline+1)
-	newFx := drillRetarget(t, rig, fx, next)
+	newFx := q35RetargetServing(t, rig, fx, next)
 	for _, surface := range surfaces {
 		pp10SurfaceRead(t, newFx, surface, 200)
 	}

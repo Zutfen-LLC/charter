@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -90,6 +92,16 @@ func q35TerminalReadPG(t *testing.T, fx *pp10ContinuityFixture, position uint64)
 	return snapshot
 }
 
+// Reuse one lineage client for both the HTTP handler and readiness probes.
+// Independently constructed clients for the same lineage have separate nonce
+// counters: a probe from the newer client fences the older handler's proofs.
+func q35RetargetServing(t *testing.T, rig *drillRig, fx *pp10ContinuityFixture, next *authority.LineageKey) *pp10ContinuityFixture {
+	t.Helper()
+	fx.serving = rig.servingClient(next)
+	lineageDrillStart(t, fx, next)
+	return fx
+}
+
 // The initial injected error establishes an H-owned grant; the separate fault
 // under test drops only a successful terminal response after real PG commit.
 func drillQ35TerminalACK(t *testing.T, rig *drillRig) string {
@@ -99,6 +111,18 @@ func drillQ35TerminalACK(t *testing.T, rig *drillRig) string {
 	next, err := authority.GenerateLineageKey()
 	if err != nil {
 		t.Fatal(err)
+	}
+	keyPath := filepath.Join(t.TempDir(), "lineage.key")
+	if err := next.Save(keyPath); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(keyPath)
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("successor key custody mode: %v", err)
+	}
+	loaded, err := authority.LoadLineageKey(keyPath)
+	if err != nil || loaded.Digest() != next.Digest() || next.Digest() == fx.lineage.Digest() {
+		t.Fatal("successor lineage custody readback mismatch")
 	}
 	auditCount := func() int {
 		return pp10RowCount(t, fx, `SELECT count(*) FROM synthetic_recovery_audit WHERE tenant_id=$1 AND action='completion'`, tenant)
@@ -209,7 +233,7 @@ func drillQ35TerminalACK(t *testing.T, rig *drillRig) string {
 			t.Fatalf("retry %d changed committed acknowledgment/audit/marker snapshot", i+1)
 		}
 	}
-	newFx := drillRetarget(t, rig, fx, next)
+	newFx := q35RetargetServing(t, rig, fx, next)
 	for _, surface := range surfaces {
 		pp10SurfaceRead(t, newFx, surface, 200)
 	}
