@@ -165,19 +165,54 @@ func drillQ30MissingReceipt(t *testing.T, rig *drillRig) string {
 			t.Fatal("refusal changed signed chain")
 		}
 	}
+	// Hold and recheck the same pre-admission serving backend: post-admission
+	// HTTP refusals must not be explained by a disabled login or dead pool.
+	servingConn, err := fx.http.records.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire pre-admission serving session: %v", err)
+	}
+	t.Cleanup(servingConn.Release)
+	var servingPID int32
+	if err := servingConn.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&servingPID); err != nil {
+		t.Fatalf("pre-admission serving session: %v", err)
+	}
 	rid2, gen2, err := svc.Admission(ctx, tenant)
 	if err != nil {
 		t.Fatalf("fresh guarded admission: %v", err)
 	}
+	admitted, _ := readChain()
+	if rid2 == "" || rid2 == rid || gen2 == 0 || !admitted.RecoveryActive || admitted.ControlSlot.Kind != "recovery" || admitted.ControlSlot.ID != rid2 || admitted.ControlSlot.Generation != gen2 || admitted.ControlSlot.Stage != "admitted" {
+		t.Fatal("fresh admission did not retain the exact recovery owner and generation")
+	}
 	if state := records.NewAuthorityGate(fx.serving).GateStateFor(ctx, fx.guarded, tenant); state != records.GateRecoveryPending {
 		t.Fatalf("admitted recovery gate=%s, want RECOVERY_PENDING", state)
 	}
+	var afterPID int32
+	if err := servingConn.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&afterPID); err != nil || afterPID != servingPID {
+		t.Fatalf("pre-existing serving session unusable after admission: pid=%d want=%d err=%v", afterPID, servingPID, err)
+	}
+	replayClosedSurfaces(t, fx, surfaces)
+	if err := servingConn.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&afterPID); err != nil || afterPID != servingPID {
+		t.Fatalf("pre-existing serving session unusable after closed reads: pid=%d want=%d err=%v", afterPID, servingPID, err)
+	}
+	servingConn.Release()
 	var barrier pp10BarrierReceipt
 	cap2 := pp10CompleteEmptyRecovery(t, fx, svc, rid2, gen2, &barrier)
 	if len(cap2.Gap) != 0 || len(cap2.UnresolvedIntents) != 0 {
 		t.Fatal("fresh recovery is not the expected empty gap")
 	}
-	_, chain2, att2, cp2 := complete(rid2, gen2, cap2.FenceID)
+	completionAudits := func() int {
+		return pp10RowCount(t, fx, `SELECT count(*) FROM synthetic_recovery_audit WHERE tenant_id=$1 AND action='completion'`, tenant)
+	}
+	recoveryAcks := func() int {
+		return pp10RowCount(t, fx, `SELECT count(*) FROM synthetic_control_acknowledgments WHERE tenant_id=$1 AND kind='recovery_attestation'`, tenant)
+	}
+	beforeAudits, beforeAcks := completionAudits(), recoveryAcks()
+	head2, chain2, att2, cp2 := complete(rid2, gen2, cap2.FenceID)
+	afterAudits, afterAcks := completionAudits(), recoveryAcks()
+	if afterAudits != beforeAudits+1 || afterAcks != beforeAcks+1 {
+		t.Fatalf("second S6 counts: audits %d->%d, acknowledgments %d->%d; want one each", beforeAudits, afterAudits, beforeAcks, afterAcks)
+	}
 	for i := range oldChain {
 		if chain2[i].Digest != oldChain[i].Digest {
 			t.Fatal("new recovery altered historical prefix")
@@ -200,6 +235,42 @@ func drillQ30MissingReceipt(t *testing.T, rig *drillRig) string {
 	}
 	if n := pp10RowCount(t, fx, `SELECT count(*) FROM synthetic_control_acknowledgments WHERE tenant_id=$1 AND kind='recovery_attestation' AND position=$2`, tenant, oldAtt.Position); n != 0 {
 		t.Fatal("old receipt was recreated")
+	}
+	// Exact retry must be a readback, not another completion or mutation of
+	// the already committed terminal, receipt, markers, or matched audit.
+	readPayload := func() string {
+		var raw string
+		if err := fx.audit.QueryRow(ctx, `SELECT completion_payload::text FROM synthetic_control_acknowledgments WHERE tenant_id=$1 AND kind='recovery_attestation' AND position=$2`, tenant, att2.Position).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	payloadBefore := readPayload()
+	posBefore, ackBefore, digestBefore, rootBefore := pp10ImageMarkers(t, fx)
+	if err := svc.Complete(ctx, tenant, rid2, gen2); err != nil {
+		t.Fatalf("exact second completion retry: %v", err)
+	}
+	retryHead, retryChain := readChain()
+	if retryHead.RecoveryActive || retryHead.ControlSlot.Kind != "" || retryHead.SlotHead != head2.SlotHead || retryHead.AuthorityHead != head2.AuthorityHead || retryHead.AuthorityHeadDigest != head2.AuthorityHeadDigest || retryHead.CompletionCount != head2.CompletionCount || retryHead.CompletionRoot != head2.CompletionRoot || len(retryChain) != len(chain2) {
+		t.Fatal("exact retry changed the completion head or chain length")
+	}
+	for i := range chain2 {
+		if retryChain[i].Digest != chain2[i].Digest {
+			t.Fatal("exact retry changed the signed chain or terminal")
+		}
+	}
+	if readPG(att2, rid2, gen2, cap2.FenceID, cp2.PriorRoot) != cp2 || readPayload() != payloadBefore {
+		t.Fatal("exact retry changed the committed second S6 receipt/audit tuple")
+	}
+	posAfter, ackAfter, digestAfter, rootAfter := pp10ImageMarkers(t, fx)
+	if posAfter != posBefore || ackAfter != ackBefore || !bytes.Equal(digestAfter, digestBefore) || !bytes.Equal(rootAfter, rootBefore) {
+		t.Fatal("exact retry changed durable markers")
+	}
+	if finalAudits, finalAcks := completionAudits(), recoveryAcks(); finalAudits != afterAudits || finalAcks != afterAcks {
+		t.Fatalf("exact retry changed counts: audits %d->%d, acknowledgments %d->%d", afterAudits, finalAudits, afterAcks, finalAcks)
+	}
+	if n := pp10RowCount(t, fx, `SELECT count(*) FROM synthetic_control_acknowledgments WHERE tenant_id=$1 AND kind='recovery_attestation' AND position=$2`, tenant, oldAtt.Position); n != 0 {
+		t.Fatal("exact retry recreated the missing old receipt")
 	}
 	pp10ReopenAfterQualification(t, fx, barrier)
 	for _, s := range surfaces {
