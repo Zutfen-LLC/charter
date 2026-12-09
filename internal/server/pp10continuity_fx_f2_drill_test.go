@@ -350,6 +350,7 @@ type fxF2Transport struct {
 	arrived               chan struct{}
 	release               chan struct{}
 	once                  sync.Once
+	closeErr              error
 }
 
 func (w *fxF2Transport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -399,7 +400,11 @@ func (w *fxF2Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return resp, nil
 	case <-req.Context().Done():
 		if resp != nil && resp.Body != nil {
-			_ = resp.Body.Close()
+			if err := resp.Body.Close(); err != nil {
+				w.mu.Lock()
+				w.closeErr = err
+				w.mu.Unlock()
+			}
 		}
 		return nil, req.Context().Err()
 	}
@@ -552,6 +557,18 @@ func fxF2Case(t *testing.T, rig *drillRig, id string) {
 	local := *rig
 	wire := &fxF2Transport{base: rig.transport, arrived: make(chan struct{}), release: make(chan struct{})}
 	local.transport = wire
+	// Registered first so it runs last (LIFO), after all resource cleanups:
+	// the machine-readable inventory names the attempt-owned Go lifecycle,
+	// not Docker, and is consumed by the controller per execution/SOP-fx-run.md.
+	t.Cleanup(func() {
+		wire.mu.Lock()
+		closeErr := wire.closeErr
+		wire.mu.Unlock()
+		if closeErr != nil {
+			t.Errorf("F2 transport close error: %v", closeErr)
+		}
+		t.Logf(`F2_CLEANUP_CONTRACT {"surface":%q,"resources":["fixture-pools-and-schema","handler-a-pool","handler-b-pool","phase-trigger","phase-function","advisory-blocker","transport-response","transition-hook","worker-a","worker-b"],"docker_ownership":"controller","cleanup_proven":false,"test_failed":%t,"controller_obligations":["capture-exact-owned-acquisitions","preserve-and-hash-evidence","remove-only-exact-owned-resources","verify-each-runtime-absence","fail-closed-on-unknown"]}`, id, t.Failed())
+	})
 	t.Cleanup(wire.unblock)
 	fx := pp10SupplementFixture(t, &local)
 	s, table, target := fxF2Seed(t, fx, id)
@@ -613,8 +630,6 @@ func fxF2Case(t *testing.T, rig *drillRig, id string) {
 		}
 		records.TransitionFault = oldFault
 	})
-	// Machine-readable inventory names the attempt-owned Go lifecycle, not Docker.
-	t.Logf(`F2_CLEANUP_CONTRACT {"surface":%q,"resources":["fixture-pools-and-schema","handler-a-pool","handler-b-pool","phase-trigger","phase-function","advisory-blocker","transport-response","transition-hook","worker-a","worker-b"],"docker_ownership":"controller"}`, id)
 	astart = true
 	go func() { adone <- a.send(ctx, "erin", http.MethodPost, pp10SurfaceRevokePath(s), "") }()
 	parked, early := fxF2Wait(t, fx, adone, ap, blocker, "charter_test_fx_f2_a", "UPDATE synthetic_authority_position%", "advisory")
