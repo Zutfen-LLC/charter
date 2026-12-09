@@ -19,7 +19,7 @@ import subprocess
 import sys
 import time
 
-ROWS = {"Q-FX-RECOVERY-READY"}
+ROWS = {"Q-FX-RECOVERY-READY", "Q-FX-ORDINARY-COMPAT"}
 IMAGE = "sha256:700238531223c52ae1d664d7568dd343614e8cc9752a11520123519c636f85a8"
 RUN = re.compile(r"^[0-9]{8}T[0-9]{6}Z-[0-9]+-[0-9a-f]{16}$")
 NAMESPACE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")

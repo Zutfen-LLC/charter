@@ -312,7 +312,101 @@ func fxOrdinaryMatrix(t *testing.T, fx *pp10ContinuityFixture, c *pp10CountTrans
 	return out
 }
 
+// Bind each operator Head to an independently verified complete tenant chain.
+// Head/chain/Head are sequential same-operator observations, not an atomic
+// snapshot or a separately signed Head. This fresh fixture has exactly one
+// completed bootstrap handoff, no recovery history and no unresolved intent.
+func fxOrdinaryVerifiedHead(t *testing.T, fx *pp10ContinuityFixture, rig *drillRig) fxReadyChain {
+	t.Helper()
+	ctx, tenant := fx.http.ctx, fx.http.e.tenant
+	first, err := fx.operator.Head(ctx, tenant)
+	if err != nil {
+		t.Fatalf("ordinary operator first Head: %v", err)
+	}
+	chain, err := fx.operator.Chain(ctx, tenant, 0)
+	if err != nil {
+		t.Fatalf("ordinary operator chain: %v", err)
+	}
+	last, err := fx.operator.Head(ctx, tenant)
+	if err != nil {
+		t.Fatalf("ordinary operator second Head: %v", err)
+	}
+	first, last = fxReadyHead(first), fxReadyHead(last)
+	if !reflect.DeepEqual(first, last) || first.GenesisDigest != rig.genesis.GenesisDigest || fx.genesis.GenesisDigest != rig.genesis.GenesisDigest || fx.genesis.DeploymentID != rig.genesis.DeploymentID || len(chain) == 0 || uint64(len(chain)) != first.SlotHead {
+		t.Fatal("ordinary operator Head changed or signed-chain census/genesis mismatch")
+	}
+	if err := fx.operator.VerifyChain(chain, first); err != nil {
+		t.Fatalf("ordinary signed chain verification: %v", err)
+	}
+	previous := rig.genesis.GenesisDigest
+	var position uint64
+	var positioned authority.Digest
+	var fence authority.LineageFencePayload
+	var pendingControl authority.FencePendingPayload
+	var pendingSlot uint64
+	var grant authority.LineageGrantPayload
+	var grantRecord authority.Record
+	var completed bool
+	pending := map[string]bool{}
+	for i, rec := range chain {
+		if rec.Slot != uint64(i+1) || rec.TenantID != tenant || rec.DeploymentID != rig.genesis.DeploymentID || rec.PrevDigest != previous || rec.DigestOf() != rec.Digest || !rec.VerifySignature(rig.vk) {
+			t.Fatalf("ordinary chain record/link invalid at %d", i+1)
+		}
+		previous = rec.Digest
+		if rec.Kind.IsAuthority() {
+			position, positioned = rec.Position, rec.Digest
+		}
+		switch rec.Kind {
+		case authority.KindIntent:
+			var p authority.IntentPayload
+			if json.Unmarshal(rec.Payload, &p) != nil || p.IntentID == "" || pending[p.IntentID] {
+				t.Fatal("ordinary invalid signed intent")
+			}
+			pending[p.IntentID] = true
+		case authority.KindCancel:
+			var p authority.CancelPayload
+			if json.Unmarshal(rec.Payload, &p) != nil || !pending[p.IntentID] {
+				t.Fatal("ordinary invalid signed cancel")
+			}
+			delete(pending, p.IntentID)
+		case authority.KindApprove, authority.KindRevoke, authority.KindEpochAdvance:
+			var p authority.TransitionPayload
+			if json.Unmarshal(rec.Payload, &p) != nil || !pending[p.IntentID] {
+				t.Fatal("ordinary invalid signed terminal")
+			}
+			delete(pending, p.IntentID)
+		case authority.KindLineageFence:
+			if fence.HandoffID != "" || json.Unmarshal(rec.Payload, &fence) != nil || fence.HandoffID == "" || fence.Generation == 0 || fence.PriorLineage != authority.ZeroDigest || pendingSlot+1 != rec.Slot || pendingControl.OpID != fence.HandoffID || pendingControl.Generation != fence.Generation || pendingControl.Request.Kind != authority.KindLineageFence || pendingControl.Request.TenantID != tenant || pendingControl.Request.ExpectedSlot != rec.Slot || !bytes.Equal(pendingControl.Request.Payload, rec.Payload) {
+				t.Fatal("ordinary bootstrap fence mismatch")
+			}
+		case authority.KindLineageGrant:
+			if fence.HandoffID == "" || grant.HandoffID != "" || json.Unmarshal(rec.Payload, &grant) != nil || grant.HandoffID != fence.HandoffID || grant.Generation != fence.Generation || grant.NewLineage != fx.lineage.Digest() || grant.FencedLineage != authority.ZeroDigest {
+				t.Fatal("ordinary bootstrap grant mismatch")
+			}
+			grantRecord = rec
+		case authority.KindLineageHandoffComplete:
+			var p authority.LineageHandoffCompletePayload
+			if completed || grant.HandoffID == "" || json.Unmarshal(rec.Payload, &p) != nil || p.HandoffID != grant.HandoffID || p.Generation != grant.Generation || p.GrantPosition != grantRecord.Position || p.GrantDigest != grantRecord.Digest {
+				t.Fatal("ordinary bootstrap completion mismatch")
+			}
+			completed = true
+		case authority.KindRecoveryAdmission, authority.KindRecoveryFence, authority.KindReplayPrepare, authority.KindReplayProgress, authority.KindRecoveryAttestation, authority.KindRecoveryComplete, authority.KindFencePendingClear:
+			t.Fatal("unexpected recovery or pending-clear history in ordinary fixture")
+		case authority.KindFencePending:
+			if pendingSlot != 0 || completed || fence.HandoffID != "" || json.Unmarshal(rec.Payload, &pendingControl) != nil || pendingControl.ControlClass != "handoff" || pendingControl.OpID == "" || pendingControl.Generation == 0 {
+				t.Fatal("unexpected ordinary pending control")
+			}
+			pendingSlot = rec.Slot
+		}
+	}
+	if position == 0 || first.AuthorityHead != position || first.AuthorityHeadDigest != positioned || len(pending) != 0 || len(first.UnresolvedIntents) != 0 || !completed || first.ControlSlot != (authority.ControlSlot{}) || first.RecoveryActive || first.ActiveLineage != fx.lineage.Digest() || first.PendingLineage != authority.ZeroDigest || first.AttestationHead || first.PostRecoveryDigest != authority.ZeroDigest || first.CompletionCount != 0 || first.CompletionRoot != authority.ZeroDigest {
+		t.Fatal("ordinary authenticated Head is not bound to its signed chain")
+	}
+	return fxReadyChain{head: first, records: chain}
+}
+
 func drillFXOrdinaryCompat(t *testing.T, rig *drillRig) string {
+	fxRequireOwnedAttempt(t, rig, "Q-FX-ORDINARY-COMPAT")
 	fx := newPP10DrillFixture(t, rig, rig.lineage)
 	fxReadyOwnGuardedRole(t, fx)
 	f, e := fx.http, fx.http.e
@@ -421,8 +515,9 @@ func drillFXOrdinaryCompat(t *testing.T, rig *drillRig) string {
 	}
 	pp10RequireGateState(t, fx, records.GateOpenCurrent)
 	imageBefore := fxReadyReadImage(t, fx)
-	headBefore, err := fx.operator.Head(f.ctx, e.tenant)
-	if err != nil || len(headBefore.UnresolvedIntents) != 0 {
+	verifiedBefore := fxOrdinaryVerifiedHead(t, fx, rig)
+	headBefore := verifiedBefore.head
+	if len(headBefore.UnresolvedIntents) != 0 {
 		t.Fatal("open head/intent state")
 	}
 	readyCode, readyBody := e.do("GET", "/readyz", "")
@@ -448,8 +543,8 @@ func drillFXOrdinaryCompat(t *testing.T, rig *drillRig) string {
 	profilesOpen := fxProfileControls(t, count)
 	f.exec(t, `UPDATE synthetic_authority_position SET position=position+1,acked_position=acked_position+1 WHERE tenant_id=$1`, e.tenant)
 	imageClosed := fxReadyReadImage(t, fx)
-	headClosed, err := fx.operator.Head(f.ctx, e.tenant)
-	if err != nil || !reflect.DeepEqual(headBefore, headClosed) || imageClosed.position != imageBefore.position+1 || imageClosed.acked != imageBefore.acked+1 || !bytes.Equal(imageClosed.digest, imageBefore.digest) {
+	verifiedClosed := fxOrdinaryVerifiedHead(t, fx, rig)
+	if !reflect.DeepEqual(verifiedBefore, verifiedClosed) || !reflect.DeepEqual(headBefore, verifiedClosed.head) || imageClosed.position != imageBefore.position+1 || imageClosed.acked != imageBefore.acked+1 || !bytes.Equal(imageClosed.digest, imageBefore.digest) {
 		t.Fatal("fixture conflict image not independently established")
 	}
 	pp10RequireGateState(t, fx, records.GateClosedConflict)
