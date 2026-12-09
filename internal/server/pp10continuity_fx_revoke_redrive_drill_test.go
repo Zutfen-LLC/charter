@@ -435,10 +435,40 @@ func f9Resolve(t *testing.T, fx *pp10ContinuityFixture, w *f9Wire, ins *records.
 	}
 }
 
-// Physical execution additionally requires the exact-attempt ownership and
-// teardown procedure in pp10continuity_fx_revoke_redrive_teardown.md. Its
-// separate controller receipt is mandatory; this row cannot verify host paths.
+// f9TeardownContract is a machine-readable controller prerequisite, not an
+// executable cleanup or a receipt. A separate controller must perform and
+// record it; the row cannot verify host paths or Docker resource absence.
+var f9TeardownContract = struct {
+	Scope        string `json:"scope"`
+	Preflight    string `json:"preflight"`
+	Launch       string `json:"launch"`
+	Discovery    string `json:"discovery"`
+	Evidence     string `json:"evidence"`
+	Resources    string `json:"resources"`
+	Paths        string `json:"paths"`
+	Verification string `json:"verification"`
+	Recovery     string `json:"recovery"`
+}{
+	Scope:        "This is a **pre-run prerequisite**, not a run receipt or execution authorization. Use it only for `Q-FX-REVOKE-REDRIVE`; do not run the driver directly without this controller procedure. The existing driver owns Docker acquisition and its normal cleanup; this procedure supplements it for its four retained attempt paths and failures before its EXIT trap is installed. Never use pruning, wildcard removal, or another attempt's paths.",
+	Preflight:    "1. A single controller creates a new, empty `0700`, invoking-UID-owned parent `BASE` by exclusive `mkdir` under an existing private, invoking-UID-owned non-symlink directory. Create a separate new empty `0700` `EVIDENCE` outside `BASE`, and a private controller log there. Record absolute paths, uid/gid, directory device/inode, exact candidate `HEAD`, and a fresh `NS` matching `^[a-z0-9][a-z0-9-]{0,31}$` in an immutable preflight receipt. Verify no symlink component or nested mount, the source worktree is clean and `HEAD` matches the approved commit, and `BASE` is empty. Refuse collisions; do not reuse old directories. The exact namespace names are `$NS-net`, `$NS-pgA`, `$NS-pgB`, `$NS-ac`, `$NS-go`; inventory all containers and networks and refuse if any name already exists. Retain these inventories and do not remove colliding resources.",
+	Launch:       "2. Launch precisely one driver, in the foreground under a supervising controller which remains alive until its children have exited, recording its raw stdout/stderr and exit without exposing credentials:\n\n   ```sh\n   PP10_EXPECT_HEAD=\"$HEAD\" PP10_DRILL_NAMESPACE=\"$NS\" \\\n   PP10_DRILL_WORK=\"$BASE\" PP10_DRILL_EVIDENCE=\"$EVIDENCE\" \\\n   scripts/pp10_drill.sh Q-FX-REVOKE-REDRIVE\n   ```\n\n   No other process may write `BASE` or use `NS`. The parent is unique to this single invocation, even on retries. Preserve an interrupted driver and its child PID/start-time identity; never launch a duplicate against its resources.",
+	Discovery:    "3. Once preparation starts, discover the **literal** `RUN_ID` from the direct children `attempt-$RUN_ID`, `private-$RUN_ID`, `acstore-$RUN_ID`, `source-$RUN_ID` in the previously empty owned parent, and cross-check the driver's printed preparation/cleanup log, `W/out/source-manifest.json` producer SHA and any `volume-ownership.txt` or cleanup readback that exist. Require a single suffix matching the driver's `YYYYMMDDTHHMMSSZ-<pid>-<16 hex>` construction and record each existing direct child's path, owner, device/inode and type before taking action. `W`, `PRIVATE`, `ACSTORE`, `SOURCE` mean those exact four names. A subset is legitimate on partial preparation failure; unknown children, multiple suffixes, symlinks, changed base identity or inconsistent observations mean **STOP without deletion** for human disposition. If `BASE` is still empty and no preparation identifier exists, record that outcome; the driver creates Docker resources only after successful preparation. Do not infer ownership of pre-existing Docker resources from names alone.",
+	Evidence:     "4. Record the driver's primary exit, whether its own cleanup/trap and evidence-preservation marker completed, and the separate cleanup result. Before removing paths, preserve `W/out` regular evidence (source manifest, producer stamp if present, result JSON, driver/test logs, database identities, volume ownership and cleanup readback) plus `W/markers` marker evidence and the controller log under the unique `EVIDENCE`, with private permissions. Reject symlinked or non-regular evidence entries; copy without following links, hash source and copy and compare them. Preserve partial logs without inventing missing results. Do **not** copy `PRIVATE`, `$W/client-tls`, `$W/test.env`, `ACSTORE`, source tree, or database snapshots into retained evidence. If evidence copy/hash fails, retain all paths, record failure and stop; do not claim cleanup success.",
+	Resources:    "5. Inventory exact container/network names and volumes `pp10-$RUN_ID-pga` and `pp10-$RUN_ID-pgb`. The fixture schemas and roles belong only to these disposable clusters; preserve their known identifiers from test/driver logs, and prove their backing clusters and volumes absent rather than touching a resident PostgreSQL. For each present resource, inspect its `pp10-run` label and remove **only** if it equals the recorded `RUN_ID` (containers first, then exact volumes, then network). A mismatched or missing label is unowned: leave it alone, mark cleanup blocked and stop before path deletion. A Docker inventory/inspect error is unknown, never absence. Verify by fresh successful full container, network and volume inventories that all four named containers, the network and both exact volume names are absent. This supplements the driver's own readback and covers partial setup. A surviving owned process, mount or container means stop and do not remove its paths.",
+	Paths:        "6. Recheck the original `BASE` device/inode, invoking-UID ownership, `0700` mode and no symlink/nested mount, the exact recorded direct-child device/inode/type, and that the only children are the recorded subset of the four names for this `RUN_ID`. Confirm no live process has a working directory or open file under them; if uncertain, stop. Since PostgreSQL snapshot and AC-store contents may be root-owned, remove only these already-bound literal direct-child paths using a bounded root helper with `--network none`, `BASE` as its **sole writable bind mount**, and no Docker socket; pass each exact child name as a separate argument and refuse `/`, `.`, `..`, slashes, links or unexpected names. Never recursively operate on `BASE` itself or an unverified child. Do not change permissions on retained evidence or foreign paths.",
+	Verification: "7. Verify fresh `lstat`/directory listing proves each of the four exact paths absent and the original `BASE` empty, then remove that empty owned directory with `rmdir` and verify its absence. Retain the separate evidence directory. Save before/after inventories, exact removal targets and labels, path absence results, evidence checksums, the primary exit and an independent teardown exit in `EVIDENCE`. Fail closed if any inventory, deletion, verification or evidence retention failed; report both exits even if the primary failed. Do not represent a partial or missing readback as successful teardown.",
+	Recovery:     "If the supervising controller is killed, a later human may resume only from the private preflight and acquisition records after verifying controller/driver termination and the same base inode; a stale timestamp or matching basename alone is not ownership. If `RUN_ID` or provenance cannot be uniquely established, retain the material and escalate rather than deleting it. No physical attempt or absence result is asserted by this document.",
+}
+
 func drillFXRevokeRedrive(t *testing.T, rig *drillRig) string {
+	t.Cleanup(func() {
+		contract, err := json.Marshal(f9TeardownContract)
+		if err != nil {
+			t.Errorf("F9 teardown contract encoding: %v", err)
+			return
+		}
+		t.Logf("F9_TEARDOWN_PREREQUISITE %s", contract)
+	})
 	// A third, isolated tenant calibrates the very same audit observer before
 	// any failure interceptor is armed in either physical-image case.
 	if !t.Run("unarmed-refusal-audit-calibration", func(t *testing.T) {
