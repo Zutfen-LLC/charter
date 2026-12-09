@@ -783,7 +783,7 @@ func fxF5RoleInfo(ctx context.Context, db *pgxpool.Pool, role string) (fxF5Role,
 	)
 	SELECT r.rolname,r.oid,r.rolconnlimit,r.rolvaliduntil,r.rolcanlogin,has_database_privilege(r.oid,current_database(),'CONNECT'),r.rolinherit,
 		r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls,
-		(SELECT coalesce(jsonb_agg(jsonb_build_object('member',u.rolname,'role',p.rolname,'role_oid',p.oid,
+		(SELECT coalesce(jsonb_agg(jsonb_build_object('member',u.rolname,'role',p.rolname,'role_oid',(p.oid)::bigint,
 			'login',p.rolcanlogin,'connect',has_database_privilege(p.oid,current_database(),'CONNECT'),
 			'admin',m.admin_option,'inherit',m.inherit_option,'set',m.set_option) ORDER BY u.rolname,p.rolname),'[]')
 			FROM pg_auth_members m JOIN pg_roles p ON p.oid=m.roleid JOIN pg_roles u ON u.oid=m.member
