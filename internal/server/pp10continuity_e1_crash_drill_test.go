@@ -418,6 +418,22 @@ func e1AncestryTrackFixture(t *testing.T, fx *pp10ContinuityFixture, label strin
 			return
 		}
 		for _, role := range []string{recordsLogin, identityLogin} {
+			// PostgreSQL has no CREATE ROLE IF NOT EXISTS (42710 on
+			// re-creation). A role that still exists in the restored
+			// cluster needs nothing — the harness DROP ROLE cleanup
+			// targets exactly that surviving name — so only create
+			// genuinely absent roles. (crashB2: the unconditional
+			// CREATE ROLE logged a benign 42710 for each surviving
+			// charter_syn_rec_*/charter_syn_id_* role; t.Logf only,
+			// never a test failure, but it masked real failures.)
+			var exists bool
+			if err := owner.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=$1)`, role).Scan(&exists); err != nil {
+				t.Logf("E1 ancestry %s post-restore role existence check failed (%s): %v", label, role, err)
+				continue
+			}
+			if exists {
+				continue
+			}
 			if _, err := owner.Exec(ctx, `CREATE ROLE `+pgx.Identifier{role}.Sanitize()+` NOLOGIN`); err != nil {
 				t.Logf("E1 ancestry %s post-restore role re-creation failed (%s): %v", label, role, err)
 			}
@@ -800,13 +816,18 @@ func e1DecodeHex(t *testing.T, s string) []byte {
 // cursor refusal, so invocation B executes the protocol semantics the
 // restored bytes were recorded under:
 //
-//   - a real behind-head gap is replayed as a prepared step; the step
-//     receipt and the grant invalidation are then deleted exactly as
-//     TestRecoveryProgressDoesNotAcceptRestoredEarlierCursor models the
-//     restore to the authenticated pre-step cursor
-//     (internal/recovery/recovery_protocol_test.go:277-303) — the protocol
-//     must refuse the rolled-back cursor as final and re-apply the same
-//     authenticated plan to the exact after-state
+//   - a real behind-head gap is replayed as a prepared step built in
+//     the replayEarlierCursorCases shape (replayStepPlan uncertain
+//     membership invalidation + wrapped read-grant revoke + cursor
+//     CAS); the step receipt and the grant invalidation are then
+//     deleted, and the revoked grant row and cursor restored, exactly
+//     modelling the restore to the authenticated pre-step cursor
+//     (TestRecoveryProgressDoesNotAcceptRestoredEarlierCursor models
+//     the receipt/invalidation deletion,
+//     internal/recovery/recovery_protocol_test.go:277-303;
+//     pp10RecoveryBoundaryCase models the grant/cursor restore) — the
+//     protocol must refuse the rolled-back cursor as final and
+//     re-apply the same authenticated plan to the exact after-state
 //     (recovery_protocol_test.go:305-321);
 //   - the completion is faulted at the S6 seam (CompleteFault) leaving the
 //     committed receipt with the terminal absent, and the exact retry
@@ -820,13 +841,87 @@ func e1CrashProtocolRedrive(t *testing.T, r *drillRig, producer string) {
 	ctx, tenant := fx.http.ctx, fx.http.e.tenant
 	surfaces := pp10AllSurfaces(t, fx)
 	target := pp10SurfaceByID(t, surfaces, "L")
+	member := pp10SurfaceByID(t, surfaces, "M")
 	source := replayAppendTransition(t, fx, "e1-ancestry-source", "revoke", target.Grant)
 	svc := replayRecovery(t, fx)
 	rid, generation, cap, barrier := replayBarrierStart(t, r, fx, svc, surfaces)
 	if len(cap.Gap) != 1 || cap.Gap[0].Digest != source.Digest || cap.ImagePosition+1 != source.Position {
 		t.Fatalf("E1 ancestry re-drive did not capture the exact one-record earlier cursor: gap=%d image=%d source=%d", len(cap.Gap), cap.ImagePosition, source.Position)
 	}
-	step := pp10ReplayExactRevoke(t, fx, cap.Gap[0], "e1-ancestry-step", "", 0)
+	// Authenticated pre-step cursor (the replayEarlierCursorCases
+	// pre-step readback): position/acked are exactly the captured
+	// image position. Captured before any step apply so the
+	// earlier-cursor restore simulation below can return the grant
+	// row and cursor to this exact tuple.
+	prePos, preAck, preDigest, preRoot := pp10ImageMarkers(t, fx)
+	if prePos != cap.ImagePosition || preAck != cap.ImagePosition {
+		t.Fatalf("E1 ancestry re-drive pre-step cursor is not the authenticated captured image: position=%d acked=%d image=%d", prePos, preAck, cap.ImagePosition)
+	}
+	// Step shape: replayEarlierCursorCases verbatim
+	// (pp10continuity_replay_drill_test.go:738-776). The source here
+	// is replayAppendTransition's AC-only revoke record, whose
+	// TransitionPayload carries NO Applied after-image, so
+	// pp10ReplayExactRevoke cannot be used: it reads the exact
+	// revoked_at from Applied, a field only real product revokes
+	// carry (captureRowState/rowStateQueries,
+	// internal/records/synthetic_transition.go:75-78,99-100; the
+	// Q-25/Q-11 callers create their sources through the revoke
+	// endpoints and restore grant+cursor). That pairing was the
+	// crashB2 failure ("source revoke 6 has no exact applied
+	// timestamp"): neither a wrong column nor deletion order — the
+	// timestamp is read at step construction, before any deletion,
+	// from a source shape that never had one. The accepted
+	// earlier-cursor machinery therefore never reads Applied: it
+	// starts from replayStepPlan's uncertain membership
+	// invalidation (one fixed created_at, previewed AfterDigest;
+	// this is also what makes the exactly-one invalidation
+	// observable real — pp10ReplayExactRevoke's Apply inserts no
+	// invalidation) and wraps its Apply with the exact read-grant
+	// revoke at one fixed timestamp plus the cursor CAS
+	// prePos -> source.Position, previewing AfterDigest in a
+	// rolled-back transaction. First apply and resume share the
+	// same closure values, so both land byte-exact.
+	step := replayStepPlan(t, fx, rid, "e1-ancestry-step", member.Grant, 0)
+	originalApply := step.Apply
+	revokedAt := time.Now().UTC().Truncate(time.Microsecond)
+	step.Operation = "apply_narrowing"
+	step.Affected = replayJSON(t, map[string]any{"source_position": source.Position, "source_digest": source.Digest, "grant_table": "synthetic_read_grants", "grant_id": target.Grant, "invalidated_membership": member.Grant})
+	step.Rationale = "recorded revoke and uncertain membership narrowing"
+	step.Apply = func(ctx context.Context, tx pgx.Tx) error {
+		if err := originalApply(ctx, tx); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `UPDATE synthetic_read_grants SET revoked_at=$3 WHERE tenant_id=$1 AND id=$2 AND revoked_at IS NULL`, tenant, target.Grant, revokedAt)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return fmt.Errorf("E1 ancestry revoke changed %d rows", tag.RowsAffected())
+		}
+		tag, err = tx.Exec(ctx, `UPDATE synthetic_authority_position SET position=$3 WHERE tenant_id=$1 AND position=$2`, tenant, prePos, source.Position)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return fmt.Errorf("E1 ancestry cursor changed %d rows", tag.RowsAffected())
+		}
+		return nil
+	}
+	{
+		tx, err := fx.http.e.st.DB.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := step.Apply(ctx, tx); err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatal(err)
+		}
+		step.AfterDigest, err = records.GoverningDigest(ctx, tx, tenant)
+		_ = tx.Rollback(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := svc.Step(ctx, tenant, rid, cap.FenceID, step); err != nil {
 		t.Fatalf("E1 ancestry re-drive prepared step: %v", err)
 	}
@@ -834,6 +929,14 @@ func e1CrashProtocolRedrive(t *testing.T, r *drillRig, producer string) {
 	// Anchor mechanics: model the restore to the authenticated pre-step
 	// cursor (test-only trigger disable + delete, exactly
 	// recovery_protocol_test.go:279-303) on this rig's own image.
+	// That protocol shape's Apply is only the invalidation insert, so
+	// deleting receipt+invalidation restores its before-state; this
+	// step's wrapped Apply additionally revoked target and advanced
+	// the cursor, so those two effects must be restored too —
+	// pp10RestoreGrantAndCursor, exactly as pp10RecoveryBoundaryCase
+	// restores grant+cursor before its exact retry — otherwise live
+	// governing digest != step.BeforeDigest and the cursor CAS in
+	// the wrapped Apply cannot re-fire on resume.
 	for _, q := range []string{
 		`ALTER TABLE synthetic_recovery_steps DISABLE TRIGGER recovery_step_immutable`,
 		fmt.Sprintf(`DELETE FROM synthetic_recovery_steps WHERE tenant_id='%s' AND recovery_id='%s' AND step_id='%s'`, tenant, rid, step.ID),
@@ -846,6 +949,7 @@ func e1CrashProtocolRedrive(t *testing.T, r *drillRig, producer string) {
 			t.Fatalf("E1 ancestry earlier-cursor restore simulation: %v", err)
 		}
 	}
+	pp10RestoreGrantAndCursor(t, fx, "synthetic_read_grants", target.Grant, prePos, preAck, preDigest, preRoot)
 	before, err := records.GoverningDigest(ctx, fx.http.e.st.DB, tenant)
 	if err != nil || before != step.BeforeDigest {
 		t.Fatalf("E1 ancestry restore simulation did not recover the exact before-state: got=%s want=%s err=%v", before, step.BeforeDigest, err)
