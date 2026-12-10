@@ -122,11 +122,15 @@ func (o *q21w2Obs) head(t *testing.T) authority.HeadInfo {
 
 // assertClosed is the five-column closed observation at one interruption:
 // readiness (guarded GateRecoveryPending), disclosure (sanitized 503
-// exact body via pp10SurfaceRead, zero allow delta, exactly +1 refusal
-// unknown per surface), audit (completion-audit census exact), AC (exact
-// active owner/stage, completion frontier unchanged, attestation/terminal
-// record counts for this recovery exact in the verified signed chain).
-func (o *q21w2Obs) assertClosed(t *testing.T, label, stage string, wantAtt, wantTerm, wantCompletionAudits int) {
+// exact body via pp10SurfaceRead, zero allow delta, refusal-unknown
+// delta exact per phase: +1 pre-barrier at admission; post-barrier the
+// serving login is NOLOGIN/terminated so the refusal path cannot ledger
+// an unknown row and the exact delta is 0 — the witness row asserts the
+// same post-barrier shape), audit (completion-audit census exact), AC
+// (exact active owner/stage, completion frontier unchanged,
+// attestation/terminal record counts for this recovery exact in the
+// verified signed chain).
+func (o *q21w2Obs) assertClosed(t *testing.T, label, stage string, wantAtt, wantTerm, wantCompletionAudits, wantUnknown int) {
 	t.Helper()
 	ctx, tenant := o.fx.http.ctx, o.fx.http.e.tenant
 	for _, s := range o.surfaces {
@@ -145,8 +149,8 @@ func (o *q21w2Obs) assertClosed(t *testing.T, label, stage string, wantAtt, want
 		unknownBefore := unknowns()
 		allowBefore := pp10SurfaceAllows(t, o.fx, s)
 		pp10SurfaceRead(t, o.fx, s, http.StatusServiceUnavailable)
-		if unknowns() != unknownBefore+1 || pp10SurfaceAllows(t, o.fx, s) != allowBefore {
-			t.Fatalf("Q21W2 %s surface %s: closed refusal must add exactly one unknown and zero allow", label, s.ID)
+		if unknowns() != unknownBefore+wantUnknown || pp10SurfaceAllows(t, o.fx, s) != allowBefore {
+			t.Fatalf("Q21W2 %s surface %s: closed refusal must add exactly %d unknown(s) and zero allow", label, s.ID, wantUnknown)
 		}
 	}
 	if state := records.NewAuthorityGate(o.fx.serving).GateStateFor(ctx, o.fx.guarded, tenant); state != records.GateRecoveryPending {
@@ -187,7 +191,7 @@ func (o *q21w2Obs) assertClosed(t *testing.T, label, stage string, wantAtt, want
 	if got := o.completionAudits(t); got != wantCompletionAudits {
 		t.Fatalf("Q21W2 %s completion audits=%d want %d", label, got, wantCompletionAudits)
 	}
-	t.Logf("Q21W2_CLOSED label=%s stage=%s att=%d term=%d completion_audits=%d owner_exact=true", label, stage, atts, terms, wantCompletionAudits)
+	t.Logf("Q21W2_CLOSED label=%s stage=%s att=%d term=%d completion_audits=%d unknown_delta=%d owner_exact=true", label, stage, atts, terms, wantCompletionAudits, wantUnknown)
 }
 
 func q21w2Attestation(t *testing.T, fx *pp10ContinuityFixture, rid string) (authority.Record, authority.RecoveryAttestationPayload, authority.HeadInfo, []authority.Record) {
@@ -299,15 +303,15 @@ func q21w2MainRecovery(t *testing.T, rig *drillRig) {
 		t.Fatalf("Q21W2 main completion frontier baseline=%d want 0 (first-completion shape)", o.compBase)
 	}
 	// (a) admission.
-	o.assertClosed(t, "a-admission", "admitted", 0, 0, o.auditBase)
+	o.assertClosed(t, "a-admission", "admitted", 0, 0, o.auditBase, 1)
 	// (a) drain (physical positive barrier), then (a) capture/fence.
 	barrier := replayBarrier(t, fx, svc, rid, gen)
-	o.assertClosed(t, "a-drain", "admitted", 0, 0, o.auditBase)
+	o.assertClosed(t, "a-drain", "admitted", 0, 0, o.auditBase, 0)
 	cap, err := svc.CaptureAndFence(ctx, tenant, rid, gen)
 	if err != nil {
 		t.Fatal(err)
 	}
-	o.assertClosed(t, "a-capture", "fenced", 0, 0, o.auditBase)
+	o.assertClosed(t, "a-capture", "fenced", 0, 0, o.auditBase, 0)
 	// (a) mid-replay: one exact prepared step, faulted once at each
 	// durable Step boundary in order, prepared progress read back exact
 	// after every interruption, gate closed throughout.
@@ -350,7 +354,7 @@ func q21w2MainRecovery(t *testing.T, rig *drillRig) {
 		}
 		recovery.StepFault = nil
 		replayIdentity(t, fx, svc, rid, gen, cap.FenceID, step, b.wantRec, b.wantProg)
-		o.assertClosed(t, "a-mid-replay-"+b.name, "replaying", 0, 0, o.auditBase)
+		o.assertClosed(t, "a-mid-replay-"+b.name, "replaying", 0, 0, o.auditBase, 0)
 		if n := replayAudits(); n != 0 {
 			t.Fatalf("Q21W2 mid-replay %s replay audits=%d want exact 0 (audit insert sits after the progress_ack fault point)", b.name, n)
 		}
@@ -360,7 +364,7 @@ func q21w2MainRecovery(t *testing.T, rig *drillRig) {
 		t.Fatalf("Q21W2 exact clean retry after mid-replay interruptions: %v", err)
 	}
 	replayIdentity(t, fx, svc, rid, gen, cap.FenceID, step, true, true)
-	o.assertClosed(t, "a-mid-replay-complete", "replaying", 0, 0, o.auditBase)
+	o.assertClosed(t, "a-mid-replay-complete", "replaying", 0, 0, o.auditBase, 0)
 	if n := replayAudits(); n != 0 {
 		t.Fatalf("Q21W2 progress-resume retry replay audits=%d want exact 0", n)
 	}
@@ -368,7 +372,7 @@ func q21w2MainRecovery(t *testing.T, rig *drillRig) {
 	if err := svc.Attest(ctx, tenant, rid, gen); err != nil {
 		t.Fatal(err)
 	}
-	o.assertClosed(t, "b-attestation-pre-s6", "attested", 1, 0, o.auditBase)
+	o.assertClosed(t, "b-attestation-pre-s6", "attested", 1, 0, o.auditBase, 0)
 	// (c) S6 committed, recovery_complete append omitted (CompleteFault).
 	att, ap, priorHead, priorChain := q21w2Attestation(t, fx, rid)
 	if ap.Generation != gen || ap.FenceID != cap.FenceID || priorHead.AuthorityHead != att.Position || priorHead.AuthorityHeadDigest != att.Digest {
@@ -386,7 +390,7 @@ func q21w2MainRecovery(t *testing.T, rig *drillRig) {
 	if got := o.completionAudits(t); got != auditBeforeS6+1 {
 		t.Fatalf("Q21W2 (c) completion audits before=%d after=%d want exactly +1", auditBeforeS6, got)
 	}
-	o.assertClosed(t, "c-s6-omitted-append", "attested", 1, 0, auditBeforeS6+1)
+	o.assertClosed(t, "c-s6-omitted-append", "attested", 1, 0, auditBeforeS6+1, 0)
 	t.Logf("Q21W2_C_S6 attestation_position=%d slot=%d exact_pg_tuple=true exact_audit=true active_owner=true completion_absent=true", att.Position, priorHead.SlotHead)
 	// (d) same-owner retry appends exactly one terminal from the durable
 	// receipt; the repeat is the read-only exact readback. No surface
@@ -489,14 +493,14 @@ func q21w2LostTerminalACK(t *testing.T, rig *drillRig) {
 	if o.compBase != 0 {
 		t.Fatalf("Q21W2 lost-ACK completion frontier baseline=%d want 0", o.compBase)
 	}
-	o.assertClosed(t, "lostack-a-admission", "admitted", 0, 0, o.auditBase)
+	o.assertClosed(t, "lostack-a-admission", "admitted", 0, 0, o.auditBase, 1)
 	var barrier pp10BarrierReceipt
 	cap := pp10CompleteEmptyRecovery(t, fx, svc, rid, gen, &barrier)
-	o.assertClosed(t, "lostack-a-capture", "fenced", 0, 0, o.auditBase)
+	o.assertClosed(t, "lostack-a-capture", "fenced", 0, 0, o.auditBase, 0)
 	if err := svc.Attest(ctx, tenant, rid, gen); err != nil {
 		t.Fatal(err)
 	}
-	o.assertClosed(t, "lostack-b-attestation-pre-s6", "attested", 1, 0, o.auditBase)
+	o.assertClosed(t, "lostack-b-attestation-pre-s6", "attested", 1, 0, o.auditBase, 0)
 	att, ap, preHead, preChain := q21w2Attestation(t, fx, rid)
 	if ap.Generation != gen || ap.FenceID != cap.FenceID || preHead.AuthorityHead != att.Position || preHead.AuthorityHeadDigest != att.Digest {
 		t.Fatal("Q21W2 lost-ACK attestation tuple not exact")
