@@ -533,10 +533,20 @@ func pp10Q24W2Row(t *testing.T, r *drillRig) string {
 	for _, s := range queued {
 		resp := q24w2Collect(t, "Q-24.4 queued release "+s.ID, readChans[s.ID+s.Grant])
 		if s.Grant == second.ID {
-			if resp.Code != http.StatusNotFound {
-				t.Fatalf("q24w2 Q-24.4 queued revoked-grant release status=%d want=404 body=%s", resp.Code, resp.Body.String())
+			// The queued revoked-grant release either acquires the
+			// fence inside the transition window (gate
+			// CLOSED_TRANSITION, exact 503) or after resolution
+			// (live revoked check, exact 404). Both are sanitized,
+			// byte-free and zero-allow; the census below pins the
+			// zero M delta either way.
+			switch resp.Code {
+			case http.StatusNotFound:
+				q24w2RequireExactBody(t, "Q-24.4 queued revoked-grant release", resp.Body.String(), q24w2NotFoundBody)
+			case http.StatusServiceUnavailable:
+				q24w2RequireExactBody(t, "Q-24.4 queued revoked-grant release (transition window)", resp.Body.String(), q24w2UnavailableBody)
+			default:
+				t.Fatalf("q24w2 Q-24.4 queued revoked-grant release status=%d want exact 404 or transition-window 503 body=%s", resp.Code, resp.Body.String())
 			}
-			q24w2RequireExactBody(t, "Q-24.4 queued revoked-grant release", resp.Body.String(), q24w2NotFoundBody)
 			continue
 		}
 		// Unrelated queued releases share the bounded fenced runner
@@ -617,7 +627,7 @@ func pp10Q24W2Row(t *testing.T, r *drillRig) string {
 	if err := target.operator.VerifyChain(mustChain(t, target), q24w2Head(t, target)); err != nil {
 		t.Fatalf("q24w2 final chain verification: %v", err)
 	}
-	return fmt.Sprintf("Q-24-W2: (a) non-granted M/I/L/A release+revoke exact sanitized 503, heads+census unchanged; (b) post-gate paused release terminated by positive drain exact 503 zero tenant delta, pre-drain target O1 x4 exact 503 slot unchanged, delayed intent 403 absent from chain; granted copy served M/I/L/A +1 each; reverse release-first: parked allow committed bound to pre-O1 head %d before revoke position %d; O1-first intent %s at slot %d queued M/I/L/A zero census while ACK held, revoked grant exact 404 zero allow, unrelated queued windows exact-503-zero or post-resolution commits bound to revoke position %d (census=committed %+v); (d) recovery %s/%d window exact 503 zero delta, S6 completion cleared owner, post-reopen revoked exact 404 and retained M/I/L/A +1/+1/+2; drain=%+v", headBeforeRev.AuthorityHead, revRevokePos, admittedIntent.IntentID, admitted.ExpectedSlot, o1RevokePos, committed, rid, generation, proof)
+	return fmt.Sprintf("Q-24-W2: (a) non-granted M/I/L/A release+revoke exact sanitized 503, heads+census unchanged; (b) post-gate paused release terminated by positive drain exact 503 zero tenant delta, pre-drain target O1 x4 exact 503 slot unchanged, delayed intent 403 absent from chain; granted copy served M/I/L/A +1 each; reverse release-first: parked allow committed bound to pre-O1 head %d before revoke position %d; O1-first intent %s at slot %d queued M/I/L/A zero census while ACK held, revoked grant exact 404-or-transition-503 zero allow, unrelated queued windows exact-503-zero or post-resolution commits bound to revoke position %d (census=committed %+v); (d) recovery %s/%d window exact 503 zero delta, S6 completion cleared owner, post-reopen revoked exact 404 and retained M/I/L/A +1/+1/+2; drain=%+v", headBeforeRev.AuthorityHead, revRevokePos, admittedIntent.IntentID, admitted.ExpectedSlot, o1RevokePos, committed, rid, generation, proof)
 }
 
 func mustChain(t *testing.T, fx *pp10ContinuityFixture) []authority.Record {
