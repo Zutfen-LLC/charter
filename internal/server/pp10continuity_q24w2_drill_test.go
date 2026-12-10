@@ -389,7 +389,9 @@ func pp10Q24W2Row(t *testing.T, r *drillRig) string {
 	if relResp.Code != http.StatusOK {
 		t.Fatalf("q24w2 Q-24.4 reverse release status=%d want 200 (benign commit before O1) body=%s", relResp.Code, relResp.Body.String())
 	}
-	q24w2RequireExactBody(t, "Q-24.4 reverse release projection", relResp.Body.String(), "{\"title\":\"fixture title\",\"body\":\"protected fixture body\"}\n")
+	if relResp.Body.String() != "{\"title\":\"fixture title\",\"body\":\"protected fixture body\"}\n" {
+		t.Fatalf("q24w2 Q-24.4 reverse release projection=%q want exact membership projection", relResp.Body.String())
+	}
 	q24w2RequireAllowBinding(t, target, revMember, headBeforeRev.AuthorityHead, headBeforeRev.AuthorityHeadDigest)
 	revResp := q24w2Collect(t, "Q-24.4 reverse revoke", revokeDone)
 	if revResp.Code != http.StatusNoContent {
