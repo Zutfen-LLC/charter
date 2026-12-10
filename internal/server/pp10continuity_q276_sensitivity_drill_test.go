@@ -315,16 +315,32 @@ func pp10Q276SensitivityRow(t *testing.T, r *drillRig) string {
 	// census detects via the instrument, not the fault). The removal itself
 	// is a registry-evented census-owner write, so it explains only its own
 	// commit and cannot mask the injected one.
+	// Baseline-order note (r4 attempt-2 correction, sensitivity arm):
+	// probeBaseline — whose WindowLSN is the census WAL floor — is captured
+	// BEFORE the mutation's COMMIT, mirroring variant (a)'s held-open
+	// construction and the variant-(b) window lesson (q276PeekSlot drops
+	// records with LSN <= floor). The prior placement captured the baseline
+	// after the commit: the floor then excluded the injected COMMIT record
+	// from the census window, the deleted marker sat inside that same
+	// post-commit baseline, and the census could only report the tamper as
+	// a removed-baseline-marker violation — a real fail-closed detection
+	// (that class is fatal in the qualifying predicate too), but not the
+	// WAL cross-check class this probe exists to prove, leaving the
+	// WalUnexplained expectation structurally unsatisfiable (attempt-2:
+	// violations=[baseline markers removed in-window (1)] wal_unexplained=[]).
+	// With the floor preceding the COMMIT, the commit decodes in-window,
+	// its destroyed marker pairs with nothing, and detection flows through
+	// the WAL cross-check exactly as asserted.
 	if _, err := actor.Exec(ctx, `BEGIN`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := actor.Exec(ctx, mutation, fx.http.e.tenant, gT.ID); err != nil {
 		t.Fatal(err)
 	}
+	probeBaseline := baselineRead()
 	if _, err := actor.Exec(ctx, `COMMIT`); err != nil {
 		t.Fatal(err)
 	}
-	probeBaseline := baselineRead()
 	var markerXID string
 	if err := owner.QueryRow(ctx,
 		`SELECT top_level_xid8 FROM `+q276Qualified(schema, "q276_census_markers")+
