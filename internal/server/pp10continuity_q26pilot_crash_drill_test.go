@@ -475,7 +475,10 @@ func drillRowQ26PilotCrashResume(t *testing.T, r *drillRig) string {
 		t.Fatalf("Q26 crash resume requires the staged bridge receipt out/%s (controller obligation: copy invocation A's out/%s into this invocation's out/): %v", q26pilotBridgeFile, q26pilotBridgeFile, err)
 	}
 	var bridge q26pilotBridge
-	if json.Unmarshal(rawBridge, &bridge) != nil || bridge.Version != "pp10-q26pilot-crash-boundary-v1" || bridge.Producer != os.Getenv("PP10_PRODUCER_SHA") || bridge.Kind != "revoke" || bridge.StepID != q26pilotStepID || bridge.BoundarySnapshot != "q08" || bridge.PreStepSnapshot != "q07" || bridge.RecoveryID == "" || bridge.SystemID == "" || bridge.SourcePosition == 0 || bridge.PreparePosition == 0 || !bridge.PreparePresent || !bridge.ProgressAbsent {
+	// Replay-prepare records are slot-addressed authority-chain records
+	// with Position 0 (like intent records); the exact identity is the
+	// slot (dev1-a live evidence: prepare_slot=18, prepare_position=0).
+	if json.Unmarshal(rawBridge, &bridge) != nil || bridge.Version != "pp10-q26pilot-crash-boundary-v1" || bridge.Producer != os.Getenv("PP10_PRODUCER_SHA") || bridge.Kind != "revoke" || bridge.StepID != q26pilotStepID || bridge.BoundarySnapshot != "q08" || bridge.PreStepSnapshot != "q07" || bridge.RecoveryID == "" || bridge.SystemID == "" || bridge.SourcePosition == 0 || bridge.PrepareSlot == 0 || !bridge.PreparePresent || !bridge.ProgressAbsent {
 		t.Fatalf("Q26 crash resume bridge receipt malformed or foreign: version=%s producer_match=%t kind=%s step=%s boundary=%s prepare_present=%t progress_absent=%t", bridge.Version, bridge.Producer == os.Getenv("PP10_PRODUCER_SHA"), bridge.Kind, bridge.StepID, bridge.BoundarySnapshot, bridge.PreparePresent, bridge.ProgressAbsent)
 	}
 	var prepPayload authority.ReplayPreparePayload
