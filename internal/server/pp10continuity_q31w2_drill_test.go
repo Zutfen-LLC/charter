@@ -178,6 +178,11 @@ func replayDrillQ31W2(t *testing.T, r *drillRig) string {
 			progressedAtFault := boundary == recovery.StepBoundaryProgressAck
 			replayIdentityCursor(t, fx, svc, rid, generation, cap.FenceID, step, committedAtFault, progressedAtFault, &pre)
 			chainAtFault := q31w2ChainSignature(t, fx)
+			// expectedChain tracks the AC chain the product may legitimately
+			// hold after each retry: cycle 1's retry appends the missing
+			// progress record, so cycle 2's restore must preserve THAT
+			// chain, not the fault-time chain.
+			expectedChain := chainAtFault
 			// Physical restore cycles: PG returns to the pre-step image
 			// while the AC chain (prepare, and progress when durable)
 			// stays byte-identical. Repeat restore at the same earlier
@@ -185,7 +190,7 @@ func replayDrillQ31W2(t *testing.T, r *drillRig) string {
 			for cycle := 0; cycle < restoreCycles; cycle++ {
 				drillSignal(t, r, "q08-rollback", "")
 				drillWait(t, r, "q08-rollback")
-				if got := q31w2ChainSignature(t, fx); got != chainAtFault {
+				if got := q31w2ChainSignature(t, fx); got != expectedChain {
 					t.Fatalf("AC chain changed across physical PG restore (boundary %s cycle %d)", boundary, cycle+1)
 				}
 				// Receipt is gone in the restored image; progress, if it
@@ -202,12 +207,13 @@ func replayDrillQ31W2(t *testing.T, r *drillRig) string {
 				// Retry may append ONLY the missing progress record.
 				got := q31w2ChainSignature(t, fx)
 				if progressedAtFault {
-					if got != chainAtFault {
+					if got != expectedChain {
 						t.Fatalf("exact retry rewrote already-progressed AC chain at %s cycle %d", boundary, cycle+1)
 					}
-				} else if !strings.HasPrefix(got, chainAtFault) || strings.Count(got, ";") != strings.Count(chainAtFault, ";")+1 {
+				} else if !strings.HasPrefix(got, expectedChain) || strings.Count(got, ";") != strings.Count(expectedChain, ";")+1 {
 					t.Fatalf("retry chain growth is not exactly one progress record at %s cycle %d", boundary, cycle+1)
 				}
+				expectedChain = got
 				replayClosedSurfaces(t, fx, surfaces)
 			}
 			if restoreCycles == 0 {
