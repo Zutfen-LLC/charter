@@ -130,10 +130,22 @@ func (o *q21w2Obs) assertClosed(t *testing.T, label, stage string, wantAtt, want
 	t.Helper()
 	ctx, tenant := o.fx.http.ctx, o.fx.http.e.tenant
 	for _, s := range o.surfaces {
-		unknownBefore := pp10RefusalUnknowns(t, o.fx)
+		// Census via the owner pool, never fx.http.records: after the
+		// positive barrier the serving login is NOLOGIN with terminated
+		// backends (pp10RefusalUnknowns rides that pool and fatals 57P01
+		// post-barrier, observed dev2). The surface reads themselves are
+		// the witness-proven post-barrier gate refusals.
+		unknowns := func() int {
+			var n int
+			if err := o.fx.http.e.st.DB.QueryRow(o.fx.http.ctx, `SELECT count(*) FROM synthetic_recovery_audit WHERE tenant_id=$1 AND action='refusal' AND outcome='unknown'`, o.fx.http.e.tenant).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+		unknownBefore := unknowns()
 		allowBefore := pp10SurfaceAllows(t, o.fx, s)
 		pp10SurfaceRead(t, o.fx, s, http.StatusServiceUnavailable)
-		if pp10RefusalUnknowns(t, o.fx) != unknownBefore+1 || pp10SurfaceAllows(t, o.fx, s) != allowBefore {
+		if unknowns() != unknownBefore+1 || pp10SurfaceAllows(t, o.fx, s) != allowBefore {
 			t.Fatalf("Q21W2 %s surface %s: closed refusal must add exactly one unknown and zero allow", label, s.ID)
 		}
 	}
