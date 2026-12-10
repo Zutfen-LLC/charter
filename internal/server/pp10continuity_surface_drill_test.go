@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/Zutfen-LLC/charter/internal/authority"
+	"github.com/Zutfen-LLC/charter/internal/oidc"
 	"github.com/Zutfen-LLC/charter/internal/records"
 )
 
@@ -419,6 +420,31 @@ func pp10SurfaceRowQ15(t *testing.T, r *drillRig) string {
 	for _, pathID := range []string{"M", "I", "L", "A"} {
 		t.Run(pathID, func(t *testing.T) {
 			fx := pp10SupplementFixture(t, r)
+			// The drill fixture rebinds foreign onto the gated stack,
+			// whose verifier is pinned to the fixture's tenant-a, and a
+			// verifier refuses any token whose tenant claim differs from
+			// its configured tenant — so this row's B:-prefixed actors
+			// would be denied 401 unauthenticated before reaching the
+			// protected-reads flow (the same r2 cf5ea94 rebind seam the
+			// TWO-ORG correction restored). Restore the dedicated
+			// tenant-b serving stack: the ungated composition newReadsHTTP
+			// built before the drill rebind. The ungated form is required,
+			// not a second gate client on this row's lineage: the
+			// historical read below must keep serving while the AC is
+			// partitioned, and a second authority client on the same
+			// lineage key would fork per-key nonce state and 503 granted
+			// reads. The fixture instance is per-subtest, so the
+			// restoration is scoped to this row; every other row keeps the
+			// shared rebind.
+			bVerifier, err := oidc.NewVerifier(oidc.Config{Issuer: fx.http.e.idp.Issuer, Audience: audience, TenantID: "tenant-b", RequiredScope: fx.http.e.idp.Scope,
+				Keys: &oidc.JWKSFetcher{URL: fx.http.e.idp.JWKSURL(), AllowLoopbackHTTP: true}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fx.http.foreign, err = NewSyntheticProtectedReads(fx.http.ctx, bVerifier, fx.http.identity, fx.http.service, fx.http.fixture.readback)
+			if err != nil {
+				t.Fatal(err)
+			}
 			surfaces := pp10AllSurfaces(t, fx)
 			ordinaryReq := readRequest(t, fx.http, "B:zed", fx.http.foreignProject, fx.http.foreignMatter, fx.http.foreignSubject, "audit", 20)
 			ordinaryGrant := readApprove(t, fx.http, "B:owner", ordinaryReq)

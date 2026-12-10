@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Zutfen-LLC/charter/internal/authority"
 
@@ -123,6 +124,95 @@ func TestPP10TwoOrganizationPolicyConfigurations(t *testing.T) {
 	f.exec(t, `UPDATE synthetic_authority_position SET position=position+1,acked_position=acked_position+1 WHERE tenant_id=$1`, f.e.tenant)
 	f.call(t, "alice", http.MethodGet, readPagePath(gA, "lifecycle", f.e.p1, f.matter, ""), "", http.StatusServiceUnavailable)
 	f.call(t, "B:subject", http.MethodGet, readPagePath(gB, "audit", f.foreignProject, f.foreignMatter, ""), "", http.StatusOK)
+}
+
+// POL-3.01 cell 2 (stricter selected recovery / no hard-coded recovery
+// choice): the organization, not the binary, selects how a protected read
+// recovers evidence. The protected-read policy vocabulary the product
+// consumes is exactly sponsors/owners/revokers/max_seconds
+// (loadReadPolicy, synthetic_read_authority.go); it has no separate
+// escalation-route column on this path, so honoring these selected values is
+// the whole recovery choice here. Every asserted field below is bound to an
+// organization value that differs from every hard-coded candidate a fallback
+// implementation would reuse: the fixture default row (synthetic_reads_test:
+// max_seconds=90, sponsors=[dave], owners=[dave,alice,erin]), the neighboring
+// policy values (60/30 two-org grant lifetimes, 30 stale-variant cap, 120
+// inspection lifetime with records_desk), the 604800 validation ceiling, and
+// invented constants (300/3600). With defaults so substituted the assertions
+// fail: a cap of 90/60/30/120/300/3600/604800 admits the over-cap request
+// and keeps the read alive past expiry; sponsors=[dave] admits dave's
+// request; owners=[dave,alice,erin] lets default owner dave approve; a
+// blanket refusal or cap below one refuses the at-cap admission.
+func TestPP10StricterOrganizationRecoveryPolicyHonored(t *testing.T) {
+	f := newReadsHTTP(t)
+	// The organization tightens its recovery envelope before the authority
+	// image binds (fixture input, not a policy editing interface): sole
+	// sponsor erin, sole approver alice, schema-minimum one-second grant
+	// lifetime, retained revoker bob.
+	pp10SeedPolicyVariant(t, f, `UPDATE synthetic_read_policies
+		SET sponsors=ARRAY[$3::uuid],owners=ARRAY[$4::uuid],revokers=ARRAY[$5::uuid],max_seconds=1
+		WHERE tenant_id=$1 AND project_id=$2 AND matter_id=$6`,
+		f.e.tenant, f.e.p1, f.e.users["erin"], f.e.users["alice"], f.e.users["bob"], f.matter)
+	var sponsors, owners, revokers []string
+	var maxSeconds int64
+	if err := f.e.st.DB.QueryRow(f.ctx, `SELECT sponsors::text[],owners::text[],revokers::text[],max_seconds
+		FROM synthetic_read_policies WHERE tenant_id=$1 AND project_id=$2 AND matter_id=$3`,
+		f.e.tenant, f.e.p1, f.matter).Scan(&sponsors, &owners, &revokers, &maxSeconds); err != nil {
+		t.Fatal(err)
+	}
+	if maxSeconds != 1 || len(sponsors) != 1 || sponsors[0] != f.e.users["erin"] ||
+		len(owners) != 1 || owners[0] != f.e.users["alice"] || len(revokers) != 1 || revokers[0] != f.e.users["bob"] {
+		t.Fatalf("stricter organization selection not stored verbatim: sponsors=%v owners=%v revokers=%v max_seconds=%d", sponsors, owners, revokers, maxSeconds)
+	}
+	fx := newPP10ContinuityFixtureFromReads(t, f)
+	pp10RequireGateState(t, fx, records.GateOpenCurrent)
+	head, err := fx.serving.Head(f.ctx, f.e.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := pp10Count(t, fx, `SELECT count(*) FROM synthetic_read_requests WHERE tenant_id=$1`, f.e.tenant)
+	// One second past the organization cap: refusal with no synthesized
+	// request or fallback appointment; every hard-coded default above would
+	// admit this intent and move the count.
+	f.call(t, "erin", http.MethodPost, protectedReadsBase+"requests", readProjectionIntent(f.e.p1, f.matter, f.e.users["carol"], "lifecycle", 2), http.StatusNotFound)
+	if got := pp10Count(t, fx, `SELECT count(*) FROM synthetic_read_requests WHERE tenant_id=$1`, f.e.tenant); got != before {
+		t.Fatal("request past the organization-selected stricter lifetime recovered through a hard-coded cap")
+	}
+	pp10AssertUnchangedAuthorityHead(t, fx, head)
+	// dave is the fixture-default sponsor but the organization did not
+	// appoint him; the default sponsor set would admit this request.
+	f.call(t, "dave", http.MethodPost, protectedReadsBase+"requests", readProjectionIntent(f.e.p1, f.matter, f.e.users["carol"], "lifecycle", 1), http.StatusNotFound)
+	if got := pp10Count(t, fx, `SELECT count(*) FROM synthetic_read_requests WHERE tenant_id=$1`, f.e.tenant); got != before {
+		t.Fatal("unappointed default sponsor recovered a request outside the organization's selection")
+	}
+	// Exactly at the organization cap the stricter policy admits: the cap is
+	// the organization's one-second value, not a refusal default.
+	r := readRequest(t, f, "erin", f.e.p1, f.matter, f.e.users["carol"], "lifecycle", 1)
+	// dave is an owner of the fixture-default row only; the default owner set
+	// would let this approval succeed and issue a grant.
+	path, body := readApprovePath(r)
+	f.call(t, "dave", http.MethodPost, path, body, http.StatusNotFound)
+	if grants := pp10Count(t, fx, `SELECT count(*) FROM synthetic_read_grants WHERE tenant_id=$1 AND request_id=$2`, f.e.tenant, r.ID); grants != 0 {
+		t.Fatal("unappointed default owner produced a grant outside the organization's selection")
+	}
+	g := readApprove(t, f, "alice", r)
+	// The org-selected reader recovers the protected page while the
+	// organization-selected second is live. The in-window GET runs
+	// immediately after approval; the grant-lifetime readback below it is
+	// persistence-only and was moved after the GET (QUALITY r4 correction)
+	// so no database round trip sits inside the one-second window on a
+	// loaded rig.
+	page := readPagePath(g, "lifecycle", f.e.p1, f.matter, "")
+	f.call(t, "carol", http.MethodGet, page, "", http.StatusOK)
+	var seconds int
+	if err := f.e.st.DB.QueryRow(f.ctx, `SELECT extract(epoch FROM expires_at-approved_at)::int FROM synthetic_read_grants WHERE tenant_id=$1 AND id=$2`, f.e.tenant, g.ID).Scan(&seconds); err != nil || seconds != 1 {
+		t.Fatalf("executed grant lifetime differs from the organization-selected second: expected=1 observed=%d query_error=%t", seconds, err != nil)
+	}
+	// Past the one-second organization lifetime the same reader is refused:
+	// the org-selected expiry executes on the read path, and any hard-coded
+	// longer lifetime would still serve the page here.
+	time.Sleep(1500 * time.Millisecond)
+	f.call(t, "carol", http.MethodGet, page, "", http.StatusNotFound)
 }
 
 type pp10CountTransport struct {
