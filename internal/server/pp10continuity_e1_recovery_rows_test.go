@@ -478,12 +478,43 @@ func e1ComposeQ11(t *testing.T, r *drillRig, opts e1Q11Options) *e1Q11 {
 	comp.custody = q06q11GuardedCustody(t, r, source, events, src, comp.surfaces, dump)
 	comp.cpy = comp.custody.copy
 	q06q11ServingPoolBinding(t, comp.cpy, comp.custody.copyDB)
+	// Checkpoint census phase (round-4 correction): the checkpoint census
+	// is taken HERE, on the just-restored image BEFORE any copy-side
+	// serving read, and the checkpoint archive below is captured at this
+	// same phase. Custody itself wrote no decision rows on the copy: the
+	// closed-phase refusals commit only synthetic_recovery_audit
+	// refusal/unknown rows (gateRefusalAudit,
+	// internal/records/synthetic_gate.go:239-248, committed by the
+	// transaction wrapper before the operation ever runs,
+	// internal/records/synthetic_selection.go:123-137; q06q11ClosedPhaseCall
+	// pins allow_delta=0 on the protected tables,
+	// pp10continuity_q06_q11_custody_test.go:235-253) and the handoff grant
+	// appends no membership/inspection/read decision row. The five
+	// copy-side positive serving reads below legitimately append allow
+	// rows in-window (membership use x2, inspection x1, read x2); they
+	// previously sat between the dump census and the checkpoint census,
+	// so dump-vs-checkpoint differed by exactly those created rows
+	// (observed inv1e at D-04). Taking the census and the archive at the
+	// restored phase makes dump == checkpoint == post-replacement ==
+	// post-recovery byte-exact again — no assertion is re-scoped away:
+	// the in-composition dump-vs-restored equality below pins the same
+	// byte-exact pair at the phase where it must hold, and the
+	// checkpoint-vs-post-replacement / post-recovery equalities are
+	// unchanged. GREEN sibling phase placement: Q-30's decision census
+	// brackets only same-image snapshot/restore/replay phases with no
+	// intervening serving read (e1Q30Cycle above).
+	comp.decisionsCheckpoint = e1DecisionCensus(t, comp.cpy)
+	e1RequireDecisionCensusEqual(t, "dump-vs-restored", comp.decisionsDump, comp.decisionsCheckpoint)
+	// Pre-revocation checkpoint of the sole serving image (Q-11:341-344),
+	// captured at the checkpoint-census phase above.
+	comp.cp = q06q11CaptureCheckpoint(t, r, comp.cpy, witness)
+	// Copy-side positive serving proof (surfaces[1..3] + retained extras),
+	// read AFTER the checkpoint capture: the rows these reads append are
+	// post-checkpoint live-image rows, destroyed by the replacement like
+	// the gap-window rows, and absent from every census phase.
 	for _, s := range []pp10Surface{comp.surfaces[1], comp.surfaces[2], comp.surfaces[3], comp.uncertainM, comp.freshM} {
 		pp10SurfaceRead(t, comp.cpy, s, http.StatusOK)
 	}
-	// Pre-revocation checkpoint of the sole serving image (Q-11:341-344).
-	comp.cp = q06q11CaptureCheckpoint(t, r, comp.cpy, witness)
-	comp.decisionsCheckpoint = e1DecisionCensus(t, comp.cpy)
 	// Gap window on the copy (the only image authorized to append).
 	if opts.approveGap {
 		// The audit-gap identity case: a real approval whose durable rows
@@ -794,11 +825,68 @@ func drillRowE1FullCensusAndPolicy(t *testing.T, r *drillRig) string {
 	// configured value with exact readback. This closes the stricter-policy
 	// cell on the recovered image — the org's new selection governs every
 	// later mint/read decision.
+	//
+	// Round-4 window correction: the direct UPDATE alone does NOT make the
+	// tightened limit governable on the recovered image. synthetic_read_policies
+	// is a §5.1 governing row (synthetic_gate.go governingQueries,
+	// 'read_policy:'), and the gate's C5 check (synthetic_gate.go evaluate)
+	// requires the live governing digest to equal the digest bound at the
+	// acknowledged head; a post-completion direct UPDATE diverges it, so
+	// every later release is refused fail-closed BEFORE the operation runs
+	// (ErrGateClosed -> 503 {"error":"unavailable"} with one
+	// synthetic_recovery_audit refusal/unknown ledger row per request;
+	// observed inv1e at the over-limit request below). That 503 is correct
+	// product fail-closed behavior, not a scope denial — the request never
+	// reached loadReadPolicy. The E4 GREEN pattern seeds its variant BEFORE
+	// the authority image binds ("fixture input, not a policy editing
+	// interface", pp10continuity_policy_compatibility_test.go
+	// TestPP10StricterOrganizationRecoveryPolicyHonored) and then binds the
+	// image (newPP10ContinuityFixtureFromReads, GateOpenCurrent). The
+	// recovered-image equivalent of "before the image binds" is INSIDE a
+	// guarded recovery window, between CaptureAndFence and Attest: capture
+	// must still see the untampered acknowledged image (R3,
+	// internal/recovery/recovery.go CaptureAndFence: live governing digest
+	// must equal the acknowledged record's), while Attest computes
+	// PostRecoveryDigest from the LIVE governing rows (recovery.go Attest)
+	// and Complete binds exactly that image — so a policy row seeded in
+	// that window is attested, and the reopened gate (C5 against the
+	// attested post-recovery digest) serves under the tightened limit.
+	// Seeding between capture and attest of a second, empty guarded
+	// recovery (pp10CompleteEmptyRecovery — drain+capture seam, Q-30 cycle
+	// precedent in e1Q30Cycle above) therefore applies the stricter policy
+	// to the recovered image through the product's own binding path, with
+	// every assertion below unchanged (uniform not-found scope denial,
+	// no request row, exact tightened lifetime).
 	tightened := configured - 1
+	// Second guarded EMPTY recovery on the recovered copy, solely to bind
+	// the tightened policy row into a new attestation: admission, drain
+	// and capture run on the still-untampered acknowledged image, the
+	// seed lands between capture and attest (above), and attestation/
+	// completion/reopen re-qualifies the gate under the tightened limit
+	// (pp10AssertCompletedRecovery pins GateOpenCurrent;
+	// pp10ReopenAfterQualification re-checks it on the guarded pool
+	// before readmitting the serving login). No gap record may appear.
+	rid2, generation2, err := comp.svc.Admission(comp.cpy.http.ctx, comp.cpy.http.e.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var barrier2 pp10BarrierReceipt
+	cap2 := pp10CompleteEmptyRecovery(t, comp.cpy, comp.svc, rid2, generation2, &barrier2)
+	if len(cap2.Gap) != 0 || len(cap2.UnresolvedIntents) != 0 {
+		t.Fatalf("E1 stricter-policy rebinding recovery was not empty: gap=%d unresolved=%d", len(cap2.Gap), len(cap2.UnresolvedIntents))
+	}
 	pp10SeedPolicyVariant(t, comp.cpy.http, `UPDATE synthetic_read_policies SET max_seconds=$3 WHERE tenant_id=$1 AND project_id=$2 AND matter_id=$4`, comp.cpy.http.e.tenant, comp.cpy.http.e.p1, tightened, comp.cpy.http.matter)
 	if got := q11ReadPolicyLimit(t, comp.cpy); got != tightened {
 		t.Fatalf("E1 stricter policy seed readback: got=%d want=%d", got, tightened)
 	}
+	if err := comp.svc.Attest(comp.cpy.http.ctx, comp.cpy.http.e.tenant, rid2, generation2); err != nil {
+		t.Fatal(err)
+	}
+	if err := comp.svc.Complete(comp.cpy.http.ctx, comp.cpy.http.e.tenant, rid2, generation2); err != nil {
+		t.Fatal(err)
+	}
+	pp10AssertCompletedRecovery(t, comp.cpy, rid2, generation2, cap2.Gap)
+	pp10ReopenAfterQualification(t, comp.cpy, barrier2)
 	f := comp.cpy.http
 	// Over-cap NEW mint (the pre-tighten configured lifetime): uniform
 	// not-found, one attributable scope deny, no persisted request row

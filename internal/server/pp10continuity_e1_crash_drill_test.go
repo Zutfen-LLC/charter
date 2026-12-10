@@ -621,8 +621,22 @@ func drillRowE1CrashAncestry(t *testing.T, r *drillRig) string {
 		t.Fatalf("E1 crash ancestry bridge receipt malformed, foreign or completion-absence evidence missing: version=%s producer_match=%t boundary=%s preS6=%s completion_absent=%t owner_stage=%s", bridge.Version, bridge.Producer == os.Getenv("PP10_PRODUCER_SHA"), bridge.BoundarySnapshot, bridge.PreS6Snapshot, bridge.ACEvidence.CompletionAbsent, bridge.ACEvidence.OwnerStage)
 	}
 	var boundaryPayload authority.RecoveryCompletePayload
-	if json.Unmarshal(bridge.S6Payload, &boundaryPayload) != nil || boundaryPayload.RecoveryID != bridge.RecoveryID || boundaryPayload.CompletionID == "" || boundaryPayload.PriorRoot == authority.ZeroDigest || boundaryPayload.NewRoot == authority.ZeroDigest {
+	// PriorRoot is NOT required non-zero (round-4 correction): the bridged
+	// S6 payload is the FIRST completion on this chain (completion_count=0
+	// at Complete, so prior = h.CompletionRoot = ZeroDigest;
+	// internal/recovery/recovery.go Complete), and FoldRoot(ZeroDigest,
+	// tuple) still rebinds to the non-zero NewRoot — observed live in
+	// crashB (PriorRoot 0x00..0, NewRoot 0434efef...). A zero PriorRoot is
+	// therefore legitimate ancestry, proven — not assumed — by the exact
+	// recomputation guard immediately below: the receipt digest and the
+	// folded root must rebind from the payload's own tuple (built exactly
+	// as in e1CrashRequireBoundaryImage). NewRoot non-zero stays required.
+	if json.Unmarshal(bridge.S6Payload, &boundaryPayload) != nil || boundaryPayload.RecoveryID != bridge.RecoveryID || boundaryPayload.CompletionID == "" || boundaryPayload.NewRoot == authority.ZeroDigest {
 		t.Fatalf("E1 crash ancestry bridge S6 payload unusable: %+v", boundaryPayload)
+	}
+	boundaryTuple := authority.CompletionTuple{RecoveryID: boundaryPayload.RecoveryID, FenceID: boundaryPayload.FenceID, ImageGeneration: boundaryPayload.ImageGeneration, AttestationPosition: boundaryPayload.AttestationPosition, AttestationDigest: boundaryPayload.AttestationDigest, CompletionID: boundaryPayload.CompletionID, ReceiptDigest: boundaryPayload.ReceiptDigest, AuditID: boundaryPayload.AuditID}
+	if authority.CompletionReceiptDigest(boundaryTuple) != boundaryPayload.ReceiptDigest || authority.FoldRoot(boundaryPayload.PriorRoot, boundaryTuple) != boundaryPayload.NewRoot {
+		t.Fatalf("E1 crash ancestry bridge S6 payload does not rebind its receipt digest and folded root: %+v", boundaryPayload)
 	}
 	attDigest, err := hex.DecodeString(bridge.AttestationDigest)
 	if err != nil || len(attDigest) != len(authority.Digest{}) || bridge.AttestationPosition == 0 {
