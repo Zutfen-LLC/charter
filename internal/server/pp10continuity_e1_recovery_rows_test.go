@@ -75,16 +75,19 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Zutfen-LLC/charter/internal/authority"
 	"github.com/Zutfen-LLC/charter/internal/records"
 	"github.com/Zutfen-LLC/charter/internal/recovery"
+	"github.com/jackc/pgx/v5"
 )
 
 func init() {
@@ -320,6 +323,104 @@ type e1Q11 struct {
 	gapRevokeStep         recovery.StepPlan
 }
 
+// e1ReplayExactRevokeAfterNoOp is the exact-revoke step for the D-04 gap
+// shape [approve, revoke], where the approve was consumed by a projected
+// no-op step. A no-op step carries Apply==nil by product construction
+// (internal/recovery/recovery.go:550 verifyProjectedNoOp refusal), and
+// Service.Step advances the PG authority cursor only inside a step's Apply
+// or the historical_bridge branch (recovery.go:808-814) — so after the
+// no-op the PG cursor still sits at the captured image position, NOT at
+// source.Position-1. pp10ReplayExactRevoke's prepared CAS targets
+// source.Position-1 (pp10continuity_recovery_replay_rows_test.go:243) and
+// therefore changes 0 rows on this shape (observed inv1d). The correct
+// prepared target is the authenticated captured image position the cursor
+// actually occupies (comp.capture.ImagePosition, read back and pinned
+// below); the step advances it atomically to the revoke's source position
+// in the same transaction as the exact revoke — the GREEN sibling shape
+// at pp10continuity_replay_drill_test.go:755 (pre.position ->
+// source.Position) and the explicit post-no-op cursor advance of Q-32
+// (pp10continuity_recovery_replay_rows_test.go:929). Assertion strength is
+// unchanged: the revoke must change exactly one row, the cursor CAS must
+// change exactly one row from the pinned image position, and the
+// before/after governing digests are probed in a rolled-back transaction
+// exactly as in pp10ReplayExactRevoke.
+func e1ReplayExactRevokeAfterNoOp(t *testing.T, fx *pp10ContinuityFixture, source authority.Record, stepID, predecessor string, index uint64, cursorBefore uint64) recovery.StepPlan {
+	t.Helper()
+	var transition authority.TransitionPayload
+	if source.Kind != authority.KindRevoke || json.Unmarshal(source.Payload, &transition) != nil || transition.Kind != "revoke" {
+		t.Fatalf("record %d is not an authenticated revoke transition", source.Position)
+	}
+	allowed := map[string]bool{"synthetic_membership_grants": true, "synthetic_inspection_requests": true, "synthetic_read_grants": true}
+	if !allowed[transition.GrantTable] {
+		t.Fatalf("unexpected replay table %q", transition.GrantTable)
+	}
+	var applied struct {
+		GrantID   string  `json:"grant_id"`
+		RevokedAt float64 `json:"revoked_at"`
+	}
+	if json.Unmarshal(transition.Applied, &applied) != nil || applied.RevokedAt == 0 {
+		t.Fatalf("source revoke %d has no exact applied timestamp", source.Position)
+	}
+	grantID := transition.GrantID
+	keyColumn := "id"
+	if grantID == "" {
+		if transition.GrantTable != "synthetic_inspection_requests" || applied.GrantID == "" {
+			t.Fatalf("record %d has no authenticated grant identity", source.Position)
+		}
+		grantID, keyColumn = applied.GrantID, "grant_id"
+	}
+	// Pin the prepared CAS source to the cursor the image actually carries:
+	// after the consumed no-op it must still equal the captured image
+	// position. Any other occupancy is a different gap shape and fails closed.
+	var livePosition uint64
+	if err := fx.http.e.st.DB.QueryRow(fx.http.ctx, `SELECT position FROM synthetic_authority_position WHERE tenant_id=$1`, fx.http.e.tenant).Scan(&livePosition); err != nil {
+		t.Fatal(err)
+	}
+	if livePosition != cursorBefore {
+		t.Fatalf("E1 post-no-op PG cursor=%d want the captured image position %d (prepared target of the revoke CAS)", livePosition, cursorBefore)
+	}
+	at := time.UnixMicro(int64(applied.RevokedAt * 1e6)).UTC()
+	apply := func(ctx context.Context, tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE `+pgx.Identifier{transition.GrantTable}.Sanitize()+` SET revoked_at=$3 WHERE tenant_id=$1 AND `+pgx.Identifier{keyColumn}.Sanitize()+`=$2 AND revoked_at IS NULL`, fx.http.e.tenant, grantID, at)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return fmt.Errorf("prepared exact revoke changed %d rows", tag.RowsAffected())
+		}
+		tag, err = tx.Exec(ctx, `UPDATE synthetic_authority_position SET position=$2 WHERE tenant_id=$1 AND position=$3`, fx.http.e.tenant, source.Position, cursorBefore)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return fmt.Errorf("prepared authenticated cursor advance from %d changed %d rows", cursorBefore, tag.RowsAffected())
+		}
+		return nil
+	}
+	before, err := records.GoverningDigest(fx.http.ctx, fx.http.e.st.DB, fx.http.e.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := fx.http.e.st.DB.Begin(fx.http.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = apply(fx.http.ctx, tx); err != nil {
+		_ = tx.Rollback(context.Background())
+		t.Fatal(err)
+	}
+	after, err := records.GoverningDigest(fx.http.ctx, tx, fx.http.e.tenant)
+	_ = tx.Rollback(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	affected, err := json.Marshal(map[string]any{"source_position": source.Position, "source_digest": source.Digest, "grant_table": transition.GrantTable, "grant_id": grantID, "applied": transition.Applied})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return recovery.StepPlan{ID: stepID, Index: index, Predecessor: predecessor, Operation: "apply_narrowing", BeforeDigest: before, AfterDigest: after, Affected: affected, Rationale: "recorded revoke exact before/after", Apply: apply}
+}
+
 // e1ComposeQ11 composes the accepted Q-11 custody-complete physical-copy
 // sequence read-only (pp10continuity_q11_copy_drill_test.go:279-481 +
 // pp10continuity_q06_q11_custody_test.go machinery) and its guarded
@@ -518,7 +619,19 @@ func e1ComposeQ11(t *testing.T, r *drillRig, opts e1Q11Options) *e1Q11 {
 	if revokeRec.Kind != authority.KindRevoke || revokeRec.Position != comp.cp.acked+uint64(gapLen) {
 		t.Fatalf("E1 revoke gap record mismatch: kind=%s position=%d", revokeRec.Kind, revokeRec.Position)
 	}
-	comp.gapRevokeStep = pp10ReplayExactRevoke(t, comp.cpy, revokeRec, "e1-copy-revoke", predecessor, stepIndex)
+	if opts.approveGap {
+		// The approve ahead of this revoke was consumed as a projected
+		// no-op, which by product construction (recovery.go:550) carries
+		// no Apply and never advances the PG cursor; the revoke's prepared
+		// CAS must therefore target the captured image position the
+		// cursor still occupies, not source.Position-1 (see
+		// e1ReplayExactRevokeAfterNoOp). The single-revoke D-03 shape
+		// keeps the shared pp10ReplayExactRevoke target, where
+		// source.Position-1 IS the image position.
+		comp.gapRevokeStep = e1ReplayExactRevokeAfterNoOp(t, comp.cpy, revokeRec, "e1-copy-revoke", predecessor, stepIndex, comp.capture.ImagePosition)
+	} else {
+		comp.gapRevokeStep = pp10ReplayExactRevoke(t, comp.cpy, revokeRec, "e1-copy-revoke", predecessor, stepIndex)
+	}
 	if err := comp.svc.Step(comp.cpy.http.ctx, comp.cpy.http.e.tenant, comp.rid, comp.capture.FenceID, comp.gapRevokeStep); err != nil {
 		t.Fatal(err)
 	}
@@ -625,13 +738,34 @@ func drillRowE1FullCensusAndPolicy(t *testing.T, r *drillRig) string {
 	if reason := comp.e1InvalidationReason(comp.uncertainM.Grant, "synthetic_membership_grants"); reason != "uncertain" {
 		t.Fatalf("E1 non-gap_touched claim was not conservatively downgraded to 'uncertain': reason=%q", reason)
 	}
+	staleDenials := func() int {
+		return pp10Count(t, comp.cpy, `SELECT count(*) FROM synthetic_membership_audit WHERE tenant_id=$1 AND actor_id=$2 AND action='use' AND outcome='deny' AND reason='stale' AND grant_id IS NULL`, comp.cpy.http.e.tenant, comp.cpy.http.e.users["alice"])
+	}
+	staleDenialsBefore := staleDenials()
 	body := comp.cpy.http.call(t, "alice", http.MethodGet, membershipReadPath(comp.cpy.http.e.p1, comp.uncertainM.Grant), "", http.StatusNotFound)
 	if body != "{\"error\":\"not found\"}\n" || strings.Contains(body, "protected fixture body") {
 		t.Fatalf("E1 conservatively invalidated membership release was not the exact sanitized refusal: %q", body)
 	}
-	var denied int
-	if err := comp.cpy.http.e.st.DB.QueryRow(comp.cpy.http.ctx, `SELECT count(*) FROM synthetic_membership_audit WHERE tenant_id=$1 AND grant_id=$2 AND action='use' AND outcome='deny' AND reason='stale'`, comp.cpy.http.e.tenant, comp.uncertainM.Grant).Scan(&denied); err != nil || denied != 1 {
-		t.Fatalf("E1 conservative invalidation denial not attributable: rows=%d err=%v", denied, err)
+	// Attribution is a before/after WINDOW delta keyed by actor, not a
+	// grant-scoped row: membershipRefuse records NO target identifiers on
+	// refusal (internal/records/synthetic_membership.go:205-210 —
+	// "No target identifiers or request fields are recorded on refusal";
+	// membershipAudit is called with grant=nil), so the stale-denial row
+	// carries grant_id IS NULL by product design and a grant_id=$2
+	// predicate can never match it (observed inv1d: rows=0 err=<nil>).
+	// The GREEN siblings attribute membership denials the same way
+	// (f10Denial, pp10continuity_fx_gov_refusal_drill_test.go:354;
+	// Q-19 matchingDenials, pp10continuity_rows_test.go:354):
+	// actor+action+outcome+reason. The window here contains exactly one
+	// request — the GET above, serialized on this fixture — so a delta of
+	// exactly 1 with grant_id IS NULL is exact attribution, and the
+	// grant_id IS NULL predicate additionally pins the non-revelation
+	// shape. No assertion is weakened: the same GET, the same sanitized
+	// body, and exactly one stale denial must appear; the census above
+	// and below still binds the refusal to the uncertain grant's own
+	// {revoked=false, invalidated=true} governing state.
+	if delta := staleDenials() - staleDenialsBefore; delta != 1 {
+		t.Fatalf("E1 conservative invalidation denial not attributable in its request window: stale_deny_delta=%d (actor-window attribution; refusal rows carry no grant_id by design, synthetic_membership.go:205-210)", delta)
 	}
 	// Positive control re-read after the invalidation: the gap_touched claim
 	// stayed verbatim on the I grant (only non-gap_touched claims downgrade).
@@ -1074,40 +1208,58 @@ func drillRowE1CursorBoundaryMatrix(t *testing.T, r *drillRig) string {
 	drillSeedHolds(t, fx, 3)
 	pp10SeedAudit(t, fx, 3)
 	L, A := surfaces[2], surfaces[3]
-	// Every L read below needs a FULL page WITH an overflow row: the seal
-	// class increments ONLY inside nextCursor
+	// Page-fill is scoped PER CELL, not pinned on the shared L surface
+	// (round-3 correction; replaces the round-2 shared &limit=1 pin).
+	// The seal class increments ONLY inside nextCursor
 	// (internal/records/synthetic_read_projection.go:202), which the page
-	// loop reaches only when the (limit+1)-th row streams in while the page
-	// is full (:313-316) — a page that is full but TERMINAL (no
-	// (limit+1)-th row) never reaches nextCursor and never seals. The
-	// handler's default limit is 20 (synthetic_reads.go:70), so the
-	// un-parameterized surface path served a TERMINAL page over the seeded
-	// population (empty continuation, nextCursor never reached) and stopped
-	// BEFORE its seal stage (observed inv1b: read=1 decoder=0 structural=0
-	// open=0 seal=0 against q07StageMint read=1 seal=1). The population here
-	// is the fixture hold plus 3 seeded holds (4 rows; drillSeedHolds exists
-	// precisely so the lifecycle projection paginates,
-	// pp10continuity_drill_test.go:430-431). limit=2 filled the MINT page
-	// (rows 1-2 + row 3 as the overflow) but left every continuation page
-	// full-and-TERMINAL: exactly the 2 remaining holds == limit, no overflow
-	// row, so the USE leg served its holds without sealing (observed inv1c:
-	// use read=1 decoder=1 structural=0 open=1 seal=0 against q07StageUse
-	// ... seal=1). limit=1 on the shared read path gives BOTH legs an
-	// overflow row — the mint page streams rows 1-2 and seals at the 2nd,
-	// the continuation page streams rows 2-3 and seals at the 3rd — keeping
-	// every cell's q07StageMint/q07StageUse expectation reachable. The GREEN
-	// Q-07 sibling pins the same explicit page-fill limits on its minted
-	// surfaces (pp10continuity_q07_restored_drill_test.go:849+851:
-	// "&limit=2&state=failed" / "&limit=1") over a population sized so both
-	// legs overflow. The mint/use stage contracts themselves are unchanged
-	// (q07StageMint, q07StageUse); the row invocation, not the product
-	// expectation, was stopping before the use leg's seal.
-	L.Path += "&limit=1"
+	// loop reaches only when the (limit+1)-th row streams in while the
+	// page is full (:316) — a full-but-terminal page never seals. Only
+	// the mint/use legs carry a Seals:1 stage expectation
+	// (q07StageMint/q07StageUse), so only those legs need an explicit
+	// page-fill limit, with the GREEN Q-07 sibling's per-surface
+	// parameters (pp10continuity_q07_restored_drill_test.go:849-852:
+	// a dedicated lifecycle surface at "&limit=2&state=failed" and the
+	// audit surface at "&limit=1"). Refusal legs never seal; they keep
+	// the plain surface path (default limit 20,
+	// synthetic_reads.go:70) EXCEPT that a refusal presenting a minted
+	// cursor must use the SAME limit-parameterized path as its mint,
+	// because q.Limit rides the cursor binding
+	// (synthetic_read_projection.go:136-139) — cells 3-4 below present
+	// the cell-2 cursor on the same L1 copy that minted it. The
+	// population is the fixture hold plus 3 seeded holds (4 rows;
+	// drillSeedHolds exists precisely so the lifecycle projection
+	// paginates, pp10continuity_drill_test.go:430-431), so &limit=1
+	// overflows on both the mint page (rows 1-2) and the continuation
+	// page (rows 2-3).
+	L1 := L
+	L1.Path += "&limit=1"
+	// Cells 6-8 (post-restore) ride a dedicated SURVIVOR lifecycle grant,
+	// minted here — before the snapshot — and never revoked in the gap
+	// window. The shared L surface cannot serve those cells: the gap
+	// replay below (replayGapRevokes over the four-record gap) re-applies
+	// L's revoke, and Read refuses a revoked grant BEFORE the cursor
+	// decoder (synthetic_read_projection.go:235 `if g.revoked` precedes
+	// readCursor at :275), so the earlier-head cell observed
+	// read=1 decoder=0 structural=0 (inv1d @ 8ed30f7) and no limit
+	// scoping on L can reach the decoder. The GREEN siblings never put
+	// the cursor surface inside the replayed revoke gap: Q-07's restored
+	// row mints a dedicated `life` grant outside pp10AllSurfaces
+	// (:848-852), and Q-11's saved-continuation cell rides the retained
+	// L surface while its gap holds only the I revoke
+	// (pp10continuity_q11_copy_drill_test.go:544-558). Cellular
+	// expectations are unchanged (q07StagePreKey / q07StageMint /
+	// q07StageUse / q07StageKey); only the surface carrying cells 6-8
+	// moves to a grant the replay does not revoke, at the sibling's
+	// explicit page-fill limit.
+	survivorReq := readRequest(t, fx.http, "dave", fx.http.e.p1, fx.http.matter, fx.http.e.users["alice"], "lifecycle", 90)
+	survivorGrant := readApprove(t, fx.http, "erin", survivorReq)
+	survivor := pp10Surface{ID: "L", Path: readPagePath(survivorGrant, "lifecycle", fx.http.e.p1, fx.http.matter, "&limit=1"), Grant: survivorGrant.ID, AuditTable: "synthetic_read_decisions", Action: "read", Order: "id"}
 	// Cell 1: open-gate calibration (measured absence is live).
 	q07OpenRefusal(t, fx, sight, L, "corrupted", "malformed-calibration", q07StagePreKey)
-	// Cell 2: same-head mint/use positive control.
-	cursor := q07Mint(t, fx, sight, L)
-	q07Use(t, fx, sight, L, cursor)
+	// Cell 2: same-head mint/use positive control (page-fill on L1: the
+	// seal increment site).
+	cursor := q07Mint(t, fx, sight, L1)
+	q07Use(t, fx, sight, L1, cursor)
 	// Cell 3: N→N+1 positioned authority advance while the gate stays open —
 	// the old-head cursor is refused before the key (anchor:
 	// TestPP10CursorRefusedBeforeKeyOnCurrentHeadAdvance,
@@ -1117,10 +1269,11 @@ func drillRowE1CursorBoundaryMatrix(t *testing.T, r *drillRig) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	q07OpenRefusal(t, fx, sight, L, cursor, "post-advance", q07StagePreKey)
+	q07OpenRefusal(t, fx, sight, L1, cursor, "post-advance", q07StagePreKey)
 	// A fresh cursor at the now-current head binds the image the snapshot
-	// will capture.
-	cursor = q07Mint(t, fx, sight, L)
+	// will capture. It is minted on the survivor surface (cells 6-8):
+	// the replayed gap revokes L but not the survivor grant.
+	cursor = q07Mint(t, fx, sight, survivor)
 	// Snapshot: the image carries the cursor-era state.
 	drillSignal(t, r, "q08-snapshot", "")
 	drillWait(t, r, "q08-snapshot")
@@ -1140,7 +1293,7 @@ func drillRowE1CursorBoundaryMatrix(t *testing.T, r *drillRig) string {
 	if err != nil || headUnpositionedAfter.AuthorityHead != headUnpositionedBefore.AuthorityHead || headUnpositionedAfter.AuthorityHeadDigest != headUnpositionedBefore.AuthorityHeadDigest || headUnpositionedAfter.SlotHead <= headUnpositionedBefore.SlotHead {
 		t.Fatalf("E1 cursor matrix unpositioned append did not isolate slot-only advance: err=%v", err)
 	}
-	q07OpenRefusal(t, fx, sight, L, cursor, "post-unpositioned-append", q07StagePreKey)
+	q07OpenRefusal(t, fx, sight, survivor, cursor, "post-unpositioned-append", q07StagePreKey)
 	// Position the four-surface gap (Q-25 shape) behind the snapshot image.
 	fx.http.call(t, "erin", http.MethodPost, membershipRevokePath(surfaces[0].Grant), "", http.StatusNoContent)
 	fx.http.call(t, "erin", http.MethodPost, "/v1/synthetic/inspection/grants/"+surfaces[1].Grant+"/revoke", "", http.StatusNoContent)
@@ -1180,13 +1333,16 @@ func drillRowE1CursorBoundaryMatrix(t *testing.T, r *drillRig) string {
 		t.Fatal(err)
 	}
 	pp10ReopenAfterQualification(t, fx, barrier)
-	// Cell 6: the pre-restore cursor against the re-driven head.
-	q07OpenRefusal(t, fx, sight, L, cursor, "post-restore-earlier-head", q07StagePreKey)
+	// Cell 6: the pre-restore cursor against the re-driven head. The
+	// survivor grant is not revoked by the replayed gap (L is), so the
+	// request reaches the decoder and stops at the structural
+	// head-binding check, exactly as the cell requires.
+	q07OpenRefusal(t, fx, sight, survivor, cursor, "post-restore-earlier-head", q07StagePreKey)
 	// Cell 7: fresh current-head mint/use after recovery.
-	fresh := q07Mint(t, fx, sight, L)
-	q07Use(t, fx, sight, L, fresh)
+	fresh := q07Mint(t, fx, sight, survivor)
+	q07Use(t, fx, sight, survivor, fresh)
 	// Cell 8: tampered token refused at the key stage.
-	q07OpenRefusal(t, fx, sight, L, q07Tamper(t, fresh), "tampered-key-stage", q07StageKey)
+	q07OpenRefusal(t, fx, sight, survivor, q07Tamper(t, fresh), "tampered-key-stage", q07StageKey)
 	t.Logf("E1_CURSOR_MATRIX PASS row=D-12-CURSOR-BOUNDARY-MATRIX cells=8 surfaces=L,A gate_window=CLOSED_CONFLICT gap_records=%d pre_key_refusals=3 key_stage_refusals=1", len(cap.Gap))
 	return "cursor boundary matrix beyond the N→N+1 window, every cell on the exact serving store instance: the open-gate calibration refused a malformed token at the decoder's structural stage (pre-key) proving the stage counters live; the same-head mint/use control sealed and opened exactly once per shape with its allow; the unpositioned intent/cancel append advanced only the slot while position and digest stayed fixed and the live cursor was refused structurally before any key; the positioned four-surface gap was physically restored behind the snapshot image through the existing q08 markers, where the closed window proved gate-first order on both read surfaces (store entered once, decoder never entered, gate refusal attributed to CLOSED_CONFLICT); the Q-25 recovery replay re-drove the multi-record behind-head gap exactly and the gate stayed closed until exact completion, after which the pre-restore minted cursor was refused at the head-binding check (decoder entered, structural refusal, zero allow), a fresh current-head mint/use served exactly, and the tampered variant of that fresh token — canonical encoding, untouched head commitment — was refused at the key stage; every refusal kept its allow count fixed; Q-07 stage observation and Q-25 real-restore machinery composed read-only"
 }
