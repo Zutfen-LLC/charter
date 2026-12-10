@@ -327,7 +327,13 @@ func drillQ30PilotCurrentAncestry(t *testing.T, rig *drillRig) string {
 	if err := svc.Step(ctx, tenant, rid2, cap2.FenceID, noOp); err != nil {
 		t.Fatalf("Q30PILOT omitted-approval disposition: %v", err)
 	}
-	notCarried := recovery.StepPlan{ID: "q30pilot-reenable-not-carried-forward", Index: 2, Predecessor: noOp.ID, Operation: "resolve_intent", BeforeDigest: govNow, AfterDigest: govNow, Affected: mustPP10JSON(t, map[string]any{"intent_id": reenableIntent, "source_position": cap2.Gap[2].Position, "source_digest": cap2.Gap[2].Digest, "grant_table": "users", "grant_id": target, "sub_kind": "re-enable"}), Rationale: "widening re-enable is not carried forward on the rolled-back current record", IntentID: reenableIntent, Disposition: "not_carried_forward"}
+	// The A+2 re-enable intent is already resolved by its terminal record,
+	// so the AC progress validator forbids resolving it again (observed
+	// "progress resolves no unresolved intent"): the disposition is a
+	// generic step with no IntentID, binding the intent identity in
+	// Affected. Applying nothing is the point — widening transitions are
+	// never carried forward onto a rolled-back image.
+	notCarried := recovery.StepPlan{ID: "q30pilot-reenable-not-carried-forward", Index: 2, Predecessor: noOp.ID, Operation: "not_carried_forward", BeforeDigest: govNow, AfterDigest: govNow, Affected: mustPP10JSON(t, map[string]any{"intent_id": reenableIntent, "source_position": cap2.Gap[2].Position, "source_digest": cap2.Gap[2].Digest, "grant_table": "users", "grant_id": target, "sub_kind": "re-enable"}), Rationale: "widening re-enable is not carried forward on the rolled-back current record"}
 	if err := svc.Step(ctx, tenant, rid2, cap2.FenceID, notCarried); err != nil {
 		t.Fatalf("Q30PILOT re-enable not-carried-forward disposition: %v", err)
 	}
