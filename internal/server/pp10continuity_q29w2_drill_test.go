@@ -137,6 +137,29 @@ func q29w2dCountCancelReason(t *testing.T, fx *pp10ContinuityFixture, intent, re
 	return n
 }
 
+// q29w2dCompleteEmptyAndReopen captures+fences via the positive barrier
+// (which leaves the serving login NOLOGIN by design), then attests and
+// completes; the caller optionally resolves intents between capture and
+// attest. Reopen (guarded requalification + LOGIN + pool reset) is a
+// separate step because it is only legal after exact terminal completion.
+func q29w2dCaptureEmpty(t *testing.T, fx *pp10ContinuityFixture, svc *recovery.Service, id string, gen uint64) (*recovery.Capture, pp10BarrierReceipt) {
+	t.Helper()
+	var proof pp10BarrierReceipt
+	capture := pp10CompleteEmptyRecovery(t, fx, svc, id, gen, &proof)
+	return capture, proof
+}
+
+func q29w2dAttestCompleteReopen(t *testing.T, fx *pp10ContinuityFixture, svc *recovery.Service, id string, gen uint64, proof pp10BarrierReceipt) {
+	t.Helper()
+	if err := svc.Attest(fx.http.ctx, fx.http.e.tenant, id, gen); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Complete(fx.http.ctx, fx.http.e.tenant, id, gen); err != nil {
+		t.Fatal(err)
+	}
+	pp10ReopenAfterQualification(t, fx, proof)
+}
+
 // --- transport barrier (native Arm A/C mechanism, q29w2d-renamed) ------
 
 type q29w2dBarrier struct {
@@ -356,7 +379,7 @@ func q29w2dArmAResolutionFirst(t *testing.T, r *drillRig) {
 	// Successor gate: while the fresh owner holds the slot every surface
 	// refuses with its allow delta exactly 0 (pp10SurfaceRead asserts).
 	lineageDrillSurfaces(t, fx, surfaces, http.StatusServiceUnavailable)
-	capture := pp10CompleteEmptyRecovery(t, fx, svc, freshID, freshGen)
+	capture, proof := q29w2dCaptureEmpty(t, fx, svc, freshID, freshGen)
 	captured := 0
 	for _, record := range capture.Chain {
 		if record.Kind == authority.KindCancel && record.Slot > intentRecord.Slot {
@@ -366,12 +389,7 @@ func q29w2dArmAResolutionFirst(t *testing.T, r *drillRig) {
 	if captured != 1 {
 		t.Fatalf("Q29W2D immutable capture contains raced cancel %d times, want exactly 1", captured)
 	}
-	if err := svc.Attest(ctx, fx.http.e.tenant, freshID, freshGen); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.Complete(ctx, fx.http.e.tenant, freshID, freshGen); err != nil {
-		t.Fatal(err)
-	}
+	q29w2dAttestCompleteReopen(t, fx, svc, freshID, freshGen, proof)
 	if n := q29w2dCountKindID(t, fx, authority.KindRecoveryComplete, "recovery_id", freshID); n != 1 {
 		t.Fatalf("Q29W2D fresh recovery_complete count=%d want exactly 1", n)
 	}
@@ -467,14 +485,9 @@ func q29w2dArmARecoveryFirst(t *testing.T, r *drillRig) {
 	// All-surfaces successor gate while recovery owns the slot.
 	lineageDrillSurfaces(t, fx, surfaces, http.StatusServiceUnavailable)
 	fx.operatorTransport.Use(r.transport)
-	capture := pp10CompleteEmptyRecovery(t, fx, svc, res.id, res.gen)
+	capture, proof := q29w2dCaptureEmpty(t, fx, svc, res.id, res.gen)
 	pp10ResolveByRecovery(t, fx, svc, intent, res.gen, capture)
-	if err := svc.Attest(ctx, fx.http.e.tenant, res.id, res.gen); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.Complete(ctx, fx.http.e.tenant, res.id, res.gen); err != nil {
-		t.Fatal(err)
-	}
+	q29w2dAttestCompleteReopen(t, fx, svc, res.id, res.gen, proof)
 	if n := q29w2dCountCancelReason(t, fx, intent, "subject_absent"); n != 0 {
 		t.Fatalf("Q29W2D recovery-first final cancel count=%d want exactly 0", n)
 	}
@@ -769,13 +782,8 @@ func q29w2dArmBParkedWinner(t *testing.T, r *drillRig, winner string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		pp10CompleteEmptyRecovery(t, fx, svc, wres.id, wres.gen)
-		if err := svc.Attest(ctx, tenant, wres.id, wres.gen); err != nil {
-			t.Fatal(err)
-		}
-		if err := svc.Complete(ctx, tenant, wres.id, wres.gen); err != nil {
-			t.Fatal(err)
-		}
+		_, proof := q29w2dCaptureEmpty(t, fx, svc, wres.id, wres.gen)
+		q29w2dAttestCompleteReopen(t, fx, svc, wres.id, wres.gen, proof)
 		lineageDrillSurfaces(t, fx, surfaces, http.StatusOK)
 		t.Logf("Q29W2D armB recovery-wins GREEN (waiter+precheck ordering; gate+reopen)")
 		return
@@ -946,13 +954,8 @@ func q29w2dArmCRawRecoveryWins(t *testing.T, r *drillRig) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pp10CompleteEmptyRecovery(t, fx, svc, winID, winGen)
-	if err := svc.Attest(ctx, tenant, winID, winGen); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.Complete(ctx, tenant, winID, winGen); err != nil {
-		t.Fatal(err)
-	}
+	_, proof := q29w2dCaptureEmpty(t, fx, svc, winID, winGen)
+	q29w2dAttestCompleteReopen(t, fx, svc, winID, winGen, proof)
 	head, err := fx.operator.Head(ctx, tenant)
 	if err != nil || head.ControlSlot != (authority.ControlSlot{}) {
 		t.Fatalf("Q29W2D raw recovery winner did not clear its slot on completion: %+v err=%v", head.ControlSlot, err)
@@ -1071,13 +1074,8 @@ func q29w2dArmCRawHandoffWinsAndStaleTerminals(t *testing.T, r *drillRig) {
 	if n := q29w2dCountKindID(t, fx, authority.KindLineageHandoffComplete, "handoff_id", oldID); n != 1 {
 		t.Fatalf("Q29W2D old lineage_handoff_complete count=%d want exactly 1", n)
 	}
-	pp10CompleteEmptyRecovery(t, target, freshSvc, freshID, freshGen)
-	if err := freshSvc.Attest(ctx, tenant, freshID, freshGen); err != nil {
-		t.Fatal(err)
-	}
-	if err := freshSvc.Complete(ctx, tenant, freshID, freshGen); err != nil {
-		t.Fatal(err)
-	}
+	_, freshProof := q29w2dCaptureEmpty(t, target, freshSvc, freshID, freshGen)
+	q29w2dAttestCompleteReopen(t, target, freshSvc, freshID, freshGen, freshProof)
 	lineageDrillSurfaces(t, target, surfaces, http.StatusOK)
 	staleGrant("handoff", oldID, oldGen, "old lineage_grant retry after fresh clearance (refreshed head)")
 	staleGrant("handoff", oldID, oldGen, "old lineage_grant duplicate retry after fresh clearance")
@@ -1119,13 +1117,8 @@ func q29w2dArmDRecoveryComplete(t *testing.T, r *drillRig) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pp10CompleteEmptyRecovery(t, fx, svc, id1, gen1)
-	if err := svc.Attest(ctx, tenant, id1, gen1); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.Complete(ctx, tenant, id1, gen1); err != nil {
-		t.Fatal(err)
-	}
+	_, proof1 := q29w2dCaptureEmpty(t, fx, svc, id1, gen1)
+	q29w2dAttestCompleteReopen(t, fx, svc, id1, gen1, proof1)
 	head, err := fx.operator.Head(ctx, tenant)
 	if err != nil || head.ControlSlot != (authority.ControlSlot{}) || head.CompletionCount != baseHead.CompletionCount+1 {
 		t.Fatalf("Q29W2D first completion did not clear the slot exactly once: %+v err=%v", head.ControlSlot, err)
@@ -1160,13 +1153,8 @@ func q29w2dArmDRecoveryComplete(t *testing.T, r *drillRig) {
 	if n := q29w2dCountKindID(t, fx, authority.KindRecoveryComplete, "recovery_id", id1); n != 1 {
 		t.Fatalf("Q29W2D old recovery_complete count after stale retries=%d want exactly 1", n)
 	}
-	pp10CompleteEmptyRecovery(t, fx, svc, id2, gen2)
-	if err := svc.Attest(ctx, tenant, id2, gen2); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.Complete(ctx, tenant, id2, gen2); err != nil {
-		t.Fatal(err)
-	}
+	_, proof2 := q29w2dCaptureEmpty(t, fx, svc, id2, gen2)
+	q29w2dAttestCompleteReopen(t, fx, svc, id2, gen2, proof2)
 	head, err = fx.operator.Head(ctx, tenant)
 	if err != nil || head.ControlSlot != (authority.ControlSlot{}) || head.CompletionCount != baseHead.CompletionCount+2 {
 		t.Fatalf("Q29W2D second completion did not clear the slot exactly once: %+v err=%v", head.ControlSlot, err)
