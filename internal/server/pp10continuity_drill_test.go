@@ -39,6 +39,7 @@ import (
 
 	"github.com/Zutfen-LLC/charter/internal/authority"
 	"github.com/Zutfen-LLC/charter/internal/handoff"
+	"github.com/Zutfen-LLC/charter/internal/oidc"
 	"github.com/Zutfen-LLC/charter/internal/records"
 	"github.com/Zutfen-LLC/charter/internal/recovery"
 	"github.com/Zutfen-LLC/charter/internal/store"
@@ -1500,6 +1501,27 @@ func drillRowTwoOrg(t *testing.T, r *drillRig) string {
 		t.Fatal(err)
 	}
 	orgB := newPP10DrillFixture(t, r, lineageB)
+	// The drill fixture rebinds foreign onto org A's gated stack, whose
+	// verifier is pinned to org A's tenant, and a verifier refuses any
+	// token whose tenant claim differs from its configured tenant — so
+	// org B's tokens would be denied 401 unauthenticated before reaching
+	// the policy flow. Restore org B's serving stack: the tenant-B
+	// verifier construction newReadsHTTP built before the drill rebind
+	// (and the composition this row ran under at its last-green producer
+	// 2000742, where the drill fixture left newReadsHTTP's stack in
+	// place). This row is the only drill row that serves B-prefixed
+	// actors, and the fixture instance is per-row, so the restoration is
+	// scoped to TWO-ORG; the gate-independence proof itself stays on
+	// orgB's separately gated fixture below.
+	bVerifier, err := oidc.NewVerifier(oidc.Config{Issuer: orgA.http.e.idp.Issuer, Audience: audience, TenantID: "tenant-b", RequiredScope: orgA.http.e.idp.Scope,
+		Keys: &oidc.JWKSFetcher{URL: orgA.http.e.idp.JWKSURL(), AllowLoopbackHTTP: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	orgA.http.foreign, err = NewSyntheticProtectedReads(orgA.http.ctx, bVerifier, orgA.http.identity, orgA.http.service, orgA.http.fixture.readback)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ra := orgA.http.propose(t)
 	ga := orgA.http.grant(t, ra)
 	rb := orgB.http.propose(t)

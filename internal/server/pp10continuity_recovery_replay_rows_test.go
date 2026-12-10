@@ -275,6 +275,19 @@ func pp10ReplayExactRevoke(t *testing.T, fx *pp10ContinuityFixture, source autho
 
 func pp10AssertCompletedRecovery(t *testing.T, fx *pp10ContinuityFixture, recoveryID string, generation uint64, expectedGap []authority.Record) authority.RecoveryCompletePayload {
 	t.Helper()
+	return pp10AssertCompletedRecoveryAtGate(t, fx, recoveryID, generation, expectedGap, records.GateOpenCurrent)
+}
+
+// pp10AssertCompletedRecoveryAtGate is the stage-parameterized form of
+// pp10AssertCompletedRecovery: identical completed-recovery assertions
+// (signed chain, attestation/completion identity, S6 durable
+// acknowledgement) with a caller-chosen final gate expectation. Rows
+// whose target key is granted by completion pass GateOpenCurrent; the
+// F8 preservation row is still ungranted at S6/completion per the v4
+// stage-5 contract and passes GateClosedLineage there, deferring the
+// OPEN_CURRENT admission check to its post-handoff-grant stage.
+func pp10AssertCompletedRecoveryAtGate(t *testing.T, fx *pp10ContinuityFixture, recoveryID string, generation uint64, expectedGap []authority.Record, wantGate records.GateState) authority.RecoveryCompletePayload {
+	t.Helper()
 	head, err := fx.operator.Head(fx.http.ctx, fx.http.e.tenant)
 	if err != nil {
 		t.Fatal(err)
@@ -336,7 +349,7 @@ func pp10AssertCompletedRecovery(t *testing.T, fx *pp10ContinuityFixture, recove
 	if err := json.Unmarshal(completionPayload, &stored); err != nil || stored != *complete {
 		t.Fatal("S6 durable completion payload differs from AC recovery_complete")
 	}
-	pp10RequireGateState(t, fx, records.GateOpenCurrent)
+	pp10RequireGateState(t, fx, wantGate)
 	return *complete
 }
 
