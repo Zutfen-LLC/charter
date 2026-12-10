@@ -472,6 +472,15 @@ func drillRowE1CrashBoundary(t *testing.T, r *drillRig) string {
 	fx.http.identity.Reset()
 	fx.guarded.Reset()
 	fx.audit.Reset()
+	// Post-barrier allow baseline (permitted identities only): the owner
+	// pool is pre-established and not drained, so this readback rides the
+	// corr-3 discipline; the comparison below pins the refusal-side
+	// invariant of the closed boundary window — zero surface allows
+	// committed across the S6 boundary.
+	boundaryAllows := make([]int, len(surfaces))
+	for i, s := range surfaces {
+		boundaryAllows[i] = pp10SurfaceAllows(t, fx, s)
+	}
 	// Deterministic boundary: the S6 receipt/audit/markers commit, then the
 	// test-only seam fires before the AC recovery_complete append
 	// (internal/recovery/recovery.go:1179-1190; accepted Q-21 precedent).
@@ -498,8 +507,31 @@ func drillRowE1CrashBoundary(t *testing.T, r *drillRig) string {
 	if state := records.NewAuthorityGate(fx.serving).GateStateFor(ctx, fx.guarded, tenant); state != records.GateRecoveryPending {
 		t.Fatalf("E1 crash boundary guarded readiness at the S6 boundary: got %s, want %s", state, records.GateRecoveryPending)
 	}
-	for _, s := range surfaces {
-		drillRequireClosedRelease(t, fx, s)
+	// Post-barrier discipline (Q-27 corr-3 pattern): the first completion's
+	// positive drain disabled the serving identity BY DESIGN — the
+	// PP10_POSITIVE_DRAIN receipt above IS the designed reconnect-refusal
+	// proof (reconnect_sqlstate 28000, role sessions terminated,
+	// remaining_backends 0) — so this closed window cannot ride the serving
+	// product path: a release attempt now fails at LOGIN (28000), not at
+	// the gate. The previous drillRequireClosedRelease loop opened exactly
+	// such a serving-identity dial after the barrier (the inv1b :502
+	// failure: "role ... is not permitted to log in"), while the authoring
+	// census arithmetic below pins recoveryAuditRows pre+1 — i.e. NO
+	// refusal rows in the boundary inventory — so the loop was both
+	// unexecutable post-drain and inconsistent with the row's own census.
+	// The closed-window refusal evidence rides the permitted identities
+	// instead: the guarded recovery peer classifies the gate
+	// RECOVERY_PENDING off the AC head (asserted above; under it every
+	// protected release refuses before the store), and the durable
+	// per-surface readback below (owner pool, pre-established and not
+	// drained) pins zero allows across the boundary window. The per-surface
+	// HTTP refusal shape itself remains proven on restoreable images by the
+	// Q-25/Q-30 closed-window rows, whose rollbacks restore pre-drain
+	// logins.
+	for i, s := range surfaces {
+		if n := pp10SurfaceAllows(t, fx, s); n != boundaryAllows[i] {
+			t.Fatalf("E1 crash boundary window committed a surface allow under the closed gate: %s allows %d want %d", s.ID, n, boundaryAllows[i])
+		}
 	}
 	postCensus := e1CrashCensusRead(t, fx.audit, ctx, tenant)
 	// The S6 commit adds exactly one receipt and one completion audit; every

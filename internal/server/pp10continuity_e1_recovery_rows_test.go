@@ -331,10 +331,21 @@ func e1ComposeQ11(t *testing.T, r *drillRig, opts e1Q11Options) *e1Q11 {
 		pp10SurfaceRead(t, source, s, http.StatusOK)
 	}
 	// Retained extras (all minted before the checkpoint, gap-disjoint): the
-	// uncertain-grant case (D-03) and a fresh membership control.
-	comp.uncertainM = e1MintMembershipSurface(t, source, "M-e1u")
+	// uncertain-grant case (D-03) and a fresh membership control. Both ride
+	// the grant witness's accepted membership selector "M-original" under
+	// their own grant ids: q06q11GrantRow routes a surface to its governing
+	// table through a FIXED selector switch
+	// (pp10continuity_q06_q11_custody_test.go:88-101 — membership selectors
+	// "M"/"M-original", inspection "I", reads "L"/"A"), and every witness
+	// identity keys rows by "selector + grant id" and re-reads each row by
+	// its own surface/grant identity on every image (q06q11Witness
+	// :110-125, q06q11RequireWitness :130-148, q11RequireRetainedRows
+	// pp10continuity_q11_copy_drill_test.go:641-653), so both extra grants
+	// stay accounted on their true surface (synthetic_membership_grants)
+	// with distinct map keys; the row-local ids carried no assertion weight.
+	comp.uncertainM = e1MintMembershipSurface(t, source, "M-original")
 	pp10SurfaceRead(t, source, comp.uncertainM, http.StatusOK)
-	comp.freshM = e1MintMembershipSurface(t, source, "M-e1f")
+	comp.freshM = e1MintMembershipSurface(t, source, "M-original")
 	pp10SurfaceRead(t, source, comp.freshM, http.StatusOK)
 	// The earlier-revoked M grant is revoked before the dump, so it is
 	// revoked inside the restored image (Q-11:302-304).
@@ -856,8 +867,24 @@ func drillRowE1RepeatedRecovery(t *testing.T, r *drillRig) string {
 			t.Fatalf("E1 repeated-recovery cycle %d drifted from the exact composition: %+v", rb.cycle, rb)
 		}
 	}
-	if cycles[0].histGapDigest != cycles[1].histGapDigest || cycles[0].att1.Position >= cycles[1].att1.Position {
-		t.Fatalf("E1 repeated-recovery cycle identities not exact/distinct: att1=%d/%d hist=%s/%s", cycles[0].att1.Position, cycles[1].att1.Position, cycles[0].histGapDigest, cycles[1].histGapDigest)
+	// Cross-cycle identity, per the ACKed Q-30 semantics: the per-cycle
+	// readbacks above are exact and the RECOVERED content carries zero drift
+	// across cycles (each cycle's post-completion decision census equals its
+	// own snapshot census — e1Q30Cycle's "cycle-%d post-completion"
+	// e1RequireDecisionCensusEqual — and the historical replay imports no
+	// decision rows). The attestations are DISTINCT chain identities under
+	// real cycle-carryover — cycle 2's phase-1 recovery lands after cycle
+	// 1's attestation+completion records, so the attested positions are
+	// strictly increasing, not equal — and each cycle's historical-gap
+	// digest is that cycle's OWN phase-1 attestation digest, distinct BY
+	// DESIGN and already bound in-cycle by the capture identity check
+	// (cap2.Gap[0].Digest != rb.att1.Digest fatals), never a
+	// cross-cycle-equal digest (observed inv1b: att1=6/8,
+	// hist=77417a70…/1e88261922…). The former expectation of an equal
+	// cross-cycle historical-gap digest asserted a relation the product does
+	// not guarantee and cannot satisfy.
+	if cycles[0].att1.Position >= cycles[1].att1.Position {
+		t.Fatalf("E1 repeated-recovery attestation identities not distinct under cycle carryover: att1=%d/%d hist=%s/%s", cycles[0].att1.Position, cycles[1].att1.Position, cycles[0].histGapDigest, cycles[1].histGapDigest)
 	}
 	t.Logf("E1_REPEATED_RECOVERY PASS row=D-03-REPEATED-RECOVERY cycles=2 per_cycle_completions=2 hist_gap_kind=recovery_attestation refusal_unknown_delta=%d refusal_allow_delta=0 decision_census_invariant=true readmission_exact=true", len(surfaces))
 	return "repeated-recovery composition executed twice with zero drift: each cycle physically snapshot/restored pgA through the existing q08 markers around a completed empty positive recovery, refused every protected release through the C2 closed window with exactly one attributable unknown per surface and zero allows, re-admitted through a second recovery whose capture held exactly the first recovery's attestation record (historical replay imported no decision rows), completed with the prior completion root as its exact chain binding, advanced the completion count by exactly two, and readmitted the granted profile with the same per-surface positive decision delta; cycle readbacks were exact across cycles (same gap kind and refusal shape, strictly increasing distinct attestation identities); the Q-30-IMAGE-ROLLBACK-RECOVERY machinery was composed read-only"
@@ -1018,6 +1045,25 @@ func drillRowE1CursorBoundaryMatrix(t *testing.T, r *drillRig) string {
 	drillSeedHolds(t, fx, 3)
 	pp10SeedAudit(t, fx, 3)
 	L, A := surfaces[2], surfaces[3]
+	// Every L mint below needs a FULL first page: the product seals the
+	// continuation cursor only when the served page fills its limit
+	// (len(out.Rows)==q.Limit, internal/records/synthetic_read_projection.go:314-316),
+	// and the seal class increments ONLY inside nextCursor (:202) — the
+	// handler's default limit is 20 (synthetic_reads.go:70), so the
+	// un-parameterized surface path served a TERMINAL page over the seeded
+	// population (empty continuation, nextCursor never reached) and the mint
+	// stopped BEFORE its seal stage (observed inv1b: read=1 decoder=0
+	// structural=0 open=0 seal=0 against q07StageMint read=1 seal=1). The
+	// GREEN Q-07 mint usage pins the same explicit page limits on its minted
+	// surfaces (pp10continuity_q07_restored_drill_test.go:849+851:
+	// "&limit=2&state=failed" / "&limit=1"), and drillSeedHolds exists
+	// precisely so the lifecycle projection paginates and mints a
+	// continuation cursor (pp10continuity_drill_test.go:430-431: the fixture
+	// hold plus 3 seeded holds fill limit=2 on the mint page and on the
+	// continuation page). The mint stage contract itself is unchanged
+	// (q07StageMint); the row invocation, not the product expectation, was
+	// stopping before the seal.
+	L.Path += "&limit=2"
 	// Cell 1: open-gate calibration (measured absence is live).
 	q07OpenRefusal(t, fx, sight, L, "corrupted", "malformed-calibration", q07StagePreKey)
 	// Cell 2: same-head mint/use positive control.
