@@ -91,7 +91,13 @@ func f8PreservationRow(t *testing.T, r *drillRig) string {
 	observer := f8ObserveACAppends(t, r)
 	acObserver = observer
 	source := newPP10DrillFixture(t, r, r.lineage)
+	// Fixture-setup approval window for the final AC census: pp10AllSurfaces
+	// performs one KindApprove transition per seeded surface (M/I/L/A) on the
+	// open source stack. The census binds approvals to exactly this window
+	// (observer seqs in (setupStart, setupEnd]) and count; no hard-coded seq.
+	setupStart := observer.total()
 	surfaces := pp10AllSurfaces(t, source)
+	setupEnd := observer.total()
 	pp10SeedPreservationWitness(t, source)
 	baseline := pp10PreservationSnapshot(t, source)
 	for _, s := range surfaces {
@@ -452,7 +458,7 @@ func f8PreservationRow(t *testing.T, r *drillRig) string {
 	}
 	pp10SurfaceRead(t, target, surfaces[1], http.StatusNotFound)
 	check("revoked surface stays closed")
-	f8RequireACCensus(t, observer, target.http.e.tenant)
+	f8RequireACCensus(t, observer, target.http.e.tenant, setupStart, setupEnd, len(surfaces))
 	return fmt.Sprintf("F8 scenario: R2=%s I2=%s target-only composition refused stale/admitted/pre-drain/post-drain windows; real drain, single-gap replay, attestation, S6 completion and fresh handoff owner %s/%d granted K2 on %s/%s", r2.Role, i2.Role, handoffOwner.ControlSlot.ID, handoffOwner.ControlSlot.Generation, copyDB, copySystem)
 }
 
@@ -554,30 +560,52 @@ func f8RequireNoAppendAttempts(t *testing.T, o *f8ACObserver, phase string, fn f
 // f8RequireACCensus audits the complete observed append census for the
 // fixture tenant: every authorized protocol append carries its admission
 // binding and succeeded; the only unbound fixture-tenant appends are the
-// authenticated serving transition and the ownership-taking control appends;
+// authenticated serving transition, the ownership-taking control appends,
+// and one KindApprove phase-2 record per pp10AllSurfaces seeded surface
+// inside the setup window (setupStart, setupEnd] (see f8ACCensusFatal);
 // the recorded serving transition and recovery admission prove observer
 // sensitivity and the chain movement is independently verified around them.
 // The full kind census is retained in the test log.
-func f8RequireACCensus(t *testing.T, o *f8ACObserver, tenant string) {
+func f8RequireACCensus(t *testing.T, o *f8ACObserver, tenant string, setupStart, setupEnd, wantSetupApprovals int) {
 	t.Helper()
 	o.mu.Lock()
 	attempts := append([]f8ACAttempt(nil), o.attempts...)
 	o.mu.Unlock()
+	if msg := f8ACCensusFatal(attempts, tenant, setupStart, setupEnd, wantSetupApprovals); msg != "" {
+		t.Fatalf("%s", msg)
+	}
+	t.Logf("F8_AC_ATTEMPT_CENSUS %s", mustPP10JSON(t, attempts))
+}
+
+// f8ACCensusFatal is the pure census core of f8RequireACCensus (same checks,
+// same messages; returns "" when the census passes). Separation from
+// *testing.T exists so non-physical unit checks can pin the expected-event
+// and rejection behavior without a drill fixture.
+//
+// Setup approvals: pp10AllSurfaces emits exactly one unbound KindApprove
+// phase-2 record per seeded surface, all inside the setup window
+// (setupStart, setupEnd] captured around that call, on the open source
+// stack (the sealed F8 v4 attempt's Seq:7 KindApprove is the first of
+// these; its identity is derived from that window, never a hard-coded seq).
+// An approve outside the window, a missing or extra setup approval, or a
+// non-200 approve still fails. Every other check is unchanged.
+func f8ACCensusFatal(attempts []f8ACAttempt, tenant string, setupStart, setupEnd, wantSetupApprovals int) string {
 	servingIntent, servingRevoke, admissionObserved := false, false, false
 	authorized := 0
+	setupApprovals := 0
 	for _, a := range attempts {
 		if a.Tenant != tenant {
 			continue
 		}
 		if a.Class == "authorized" {
 			if a.Admission == "" || a.Status != http.StatusOK {
-				t.Fatalf("F8 authorized append lacks its binding or did not succeed: %+v", a)
+				return fmt.Sprintf("F8 authorized append lacks its binding or did not succeed: %+v", a)
 			}
 			authorized++
 			continue
 		}
 		if a.Status != http.StatusOK {
-			t.Fatalf("F8 unbound fixture append did not succeed: %+v", a)
+			return fmt.Sprintf("F8 unbound fixture append did not succeed: %+v", a)
 		}
 		switch authority.Kind(a.Kind) {
 		case authority.KindIntent:
@@ -586,15 +614,86 @@ func f8RequireACCensus(t *testing.T, o *f8ACObserver, tenant string) {
 			servingRevoke = true
 		case authority.KindRecoveryAdmission:
 			admissionObserved = true
+		case authority.KindApprove:
+			if a.Seq <= setupStart || a.Seq > setupEnd {
+				return fmt.Sprintf("F8 unbound approve append outside the fixture-setup approval window (%d,%d]: %+v", setupStart, setupEnd, a)
+			}
+			setupApprovals++
 		case authority.KindFencePending, authority.KindLineageFence:
 		default:
-			t.Fatalf("F8 unbound append of unexpected kind on the held tenant: %+v", a)
+			return fmt.Sprintf("F8 unbound append of unexpected kind on the held tenant: %+v", a)
 		}
 	}
 	if !admissionObserved || !servingIntent || !servingRevoke || authorized == 0 {
-		t.Fatalf("F8 AC observer sensitivity incomplete: admission=%t serving_intent=%t serving_revoke=%t authorized=%d", admissionObserved, servingIntent, servingRevoke, authorized)
+		return fmt.Sprintf("F8 AC observer sensitivity incomplete: admission=%t serving_intent=%t serving_revoke=%t authorized=%d", admissionObserved, servingIntent, servingRevoke, authorized)
 	}
-	t.Logf("F8_AC_ATTEMPT_CENSUS %s", mustPP10JSON(t, attempts))
+	if setupApprovals != wantSetupApprovals {
+		return fmt.Sprintf("F8 setup approval census mismatch: got %d want %d (one per pp10AllSurfaces surface, setup window (%d,%d])", setupApprovals, wantSetupApprovals, setupStart, setupEnd)
+	}
+	return ""
+}
+
+// TestF8ACCensusBinding pins the F8 census setup-approval binding without a
+// drill fixture: the expected event passes; missing, duplicate, unrelated,
+// out-of-phase, and non-200 approvals are each rejected. Setup window here
+// is (10,20]; wantSetupApprovals=4 mirrors len(pp10AllSurfaces(...)) surfaces
+// M/I/L/A (one approve phase-2 record each).
+func TestF8ACCensusBinding(t *testing.T) {
+	const tenant = "fixture-tenant"
+	base := func() []f8ACAttempt {
+		return []f8ACAttempt{
+			{Seq: 1, Path: "/append", Kind: string(authority.KindIntent), Tenant: tenant, Class: "gate", Status: 200},
+			{Seq: 2, Path: "/append", Kind: string(authority.KindRevoke), Tenant: tenant, Class: "gate", Status: 200},
+			{Seq: 3, Path: "/append", Kind: string(authority.KindRecoveryAdmission), Tenant: tenant, Class: "gate", Status: 200},
+			{Seq: 4, Path: "/append", Kind: string(authority.KindLineageGrant), Tenant: tenant, Class: "authorized", Admission: "handoff/op/1", Status: 200},
+			{Seq: 11, Path: "/append", Kind: string(authority.KindApprove), Tenant: tenant, Class: "gate", Status: 200},
+			{Seq: 12, Path: "/append", Kind: string(authority.KindApprove), Tenant: tenant, Class: "gate", Status: 200},
+			{Seq: 13, Path: "/append", Kind: string(authority.KindApprove), Tenant: tenant, Class: "gate", Status: 200},
+			{Seq: 14, Path: "/append", Kind: string(authority.KindApprove), Tenant: tenant, Class: "gate", Status: 200},
+		}
+	}
+	cases := []struct {
+		name   string
+		mutate func([]f8ACAttempt) []f8ACAttempt
+		want   string // substring of the fatal message; "" means pass
+	}{
+		{"expected_setup_approvals_pass", func(a []f8ACAttempt) []f8ACAttempt { return a }, ""},
+		{"setup_window_edges_pass", func(a []f8ACAttempt) []f8ACAttempt { a[4].Seq = 11; a[7].Seq = 20; return a }, ""},
+		{"missing_setup_approval_rejected", func(a []f8ACAttempt) []f8ACAttempt { return a[:len(a)-1] },
+			"F8 setup approval census mismatch: got 3 want 4"},
+		{"duplicate_setup_approval_rejected", func(a []f8ACAttempt) []f8ACAttempt {
+			return append(a, f8ACAttempt{Seq: 15, Path: "/append", Kind: string(authority.KindApprove), Tenant: tenant, Class: "gate", Status: 200})
+		}, "F8 setup approval census mismatch: got 5 want 4"},
+		{"out_of_phase_after_setup_rejected", func(a []f8ACAttempt) []f8ACAttempt { a[7].Seq = 21; return a },
+			"F8 unbound approve append outside the fixture-setup approval window (10,20]"},
+		{"out_of_phase_before_setup_rejected", func(a []f8ACAttempt) []f8ACAttempt { a[4].Seq = 10; return a },
+			"F8 unbound approve append outside the fixture-setup approval window (10,20]"},
+		{"unrelated_tenant_approval_not_counted", func(a []f8ACAttempt) []f8ACAttempt {
+			a = a[:len(a)-1]
+			return append(a, f8ACAttempt{Seq: 15, Path: "/append", Kind: string(authority.KindApprove), Tenant: "other-tenant", Class: "gate", Status: 200})
+		}, "F8 setup approval census mismatch: got 3 want 4"},
+		{"non200_setup_approval_rejected", func(a []f8ACAttempt) []f8ACAttempt { a[7].Status = 403; return a },
+			"F8 unbound fixture append did not succeed"},
+		{"authorized_approve_not_counted_as_setup", func(a []f8ACAttempt) []f8ACAttempt {
+			a[7].Class = "authorized"
+			a[7].Admission = "handoff/op/1"
+			return a
+		}, "F8 setup approval census mismatch: got 3 want 4"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := f8ACCensusFatal(tc.mutate(base()), tenant, 10, 20, 4)
+			if tc.want == "" {
+				if got != "" {
+					t.Fatalf("want pass, got fatal: %s", got)
+				}
+				return
+			}
+			if !strings.Contains(got, tc.want) {
+				t.Fatalf("want fatal containing %q, got %q", tc.want, got)
+			}
+		})
+	}
 }
 
 // f8CopyBarrier records the independently observed exclusion on pgB. An
