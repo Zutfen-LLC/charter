@@ -149,8 +149,12 @@ func q20w2AttachChildPool(t *testing.T, copyURL string, creds q20w2PoolCreds, se
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.ConnConfig.User = creds.User
-	cfg.ConnConfig.Password = creds.Password
+	if creds.User != "" {
+		cfg.ConnConfig.User = creds.User
+	}
+	if creds.Password != "" {
+		cfg.ConnConfig.Password = creds.Password
+	}
 	cfg.ConnConfig.RuntimeParams["search_path"] = searchPath
 	cfg.ConnConfig.RuntimeParams["application_name"] = appName
 	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
