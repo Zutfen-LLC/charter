@@ -229,13 +229,33 @@ func pp10Q276SensitivityRow(t *testing.T, r *drillRig) string {
 	}
 
 	// ---- Variant (b): PREPARE TRANSACTION before apparent B with exact
-	// xid8/GID linkage, COMMIT PREPARED after.
+	// xid8/GID linkage, COMMIT PREPARED after. Baseline-order note (r4
+	// attempt-1 correction, sensitivity arm): variantBBaseline — whose
+	// WindowLSN is the census WAL floor — is captured BEFORE the PREPARE
+	// TRANSACTION. q276PeekSlot returns the slot's full retained stream
+	// (peek never consumes, so confirmed_flush stays at slot creation) and
+	// drops records with LSN <= floor, so a floor captured between the
+	// PREPARE and the COMMIT PREPARED — attempt-1 captured it at the old
+	// apparent-B point (0/1BB38A0), after the prepare record — filters out
+	// exactly the PREPARE event and deterministically fails the §6
+	// demonstration with prepare=false commit_prepared=true. This mirrors
+	// the probe-proven sequence (PROBE5-LOG.txt: slot s5 is created before
+	// the prepared transaction and peek-after-PREPARE decodes `PREPARE
+	// TRANSACTION 'probe_gid_5', txid 733`) and the census arm's working
+	// usage (its window opens only after its prepared txn is fully
+	// resolved, so everything it must decode follows the floor; this arm's
+	// design instead places the PREPARE before apparent B, so its window
+	// must precede the prepare). The prepared transaction contributes no
+	// plain COMMIT record (pinned in TestPP10Q276DecodeShapes), so the
+	// widened window adds no WalCommits/WalUnexplained rows and no other
+	// assertion observes a delta.
 	if _, err := actor.Exec(ctx, `BEGIN`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := actor.Exec(ctx, mutation, fx.http.e.tenant, gB.ID); err != nil {
 		t.Fatal(err)
 	}
+	variantBBaseline := baselineRead()
 	gidB := "pp10-" + fx.http.e.tenant + "-q276-sens-prepared"
 	if _, err := actor.Exec(ctx, "PREPARE TRANSACTION "+q276Lit(gidB)); err != nil {
 		t.Fatal(err)
@@ -253,7 +273,6 @@ func pp10Q276SensitivityRow(t *testing.T, r *drillRig) string {
 	if xidB == "" || ownerB != servingRole {
 		t.Fatalf("variant (b) prepared identity mismatch: xid=%s owner=%s", xidB, ownerB)
 	}
-	variantBBaseline := baselineRead()
 	t.Logf("Q276_APPARENT_B variant=prepared baseline_markers=%d window_lsn=%s prepared_gid=%s prepared_xid=%s", len(variantBBaseline.Markers), variantBBaseline.WindowLSN, gidB, xidB)
 	drainAttempt("prepared")
 	if _, err := actor.Exec(ctx, "COMMIT PREPARED "+q276Lit(gidB)); err != nil {
