@@ -166,9 +166,12 @@ type e1CrashPoolCredentials struct {
 	Guarded  e1CrashLogin `json:"guarded"`
 }
 
+// e1CrashLogin records only the login role name. The bridge receipt is
+// retained and hashed as evidence, so it must carry no secrets (#78): the
+// password is never serialized, and invocation B takes the owner secret
+// from CHARTER_TEST_DATABASE_URL in its own environment (e1CrashBridgePool).
 type e1CrashLogin struct {
-	User     string `json:"user"`
-	Password string `json:"password"`
+	User string `json:"user"`
 }
 
 // e1CrashRegisterCustody registers the F-row custody contract FIRST (before
@@ -347,7 +350,7 @@ func e1CrashCredentials(t *testing.T, fx *pp10ContinuityFixture) e1CrashPoolCred
 	t.Helper()
 	login := func(pool *pgxpool.Pool) e1CrashLogin {
 		c := pool.Config().ConnConfig
-		return e1CrashLogin{User: c.User, Password: c.Password}
+		return e1CrashLogin{User: c.User}
 	}
 	schema := fx.http.records.Config().ConnConfig.RuntimeParams["search_path"]
 	if schema == "" {
@@ -369,7 +372,12 @@ func e1CrashBridgePool(t *testing.T, cred e1CrashLogin, schema, app string) *pgx
 	if err != nil || u.Host == "" {
 		t.Fatalf("E1 bridge pool: CHARTER_TEST_DATABASE_URL unavailable: %v", err)
 	}
-	u.User = url.UserPassword(cred.User, cred.Password)
+	// The bridge carries no passwords (#78), so the only login invocation B
+	// can open is the owner login of its own CHARTER_TEST_DATABASE_URL. Fail
+	// closed if the bridged role is not that login rather than guessing.
+	if u.User == nil || u.User.Username() != cred.User {
+		t.Fatalf("E1 bridge pool: bridged login %q is not the CHARTER_TEST_DATABASE_URL owner login; only the owner can be reopened from the environment", cred.User)
+	}
 	cfg, err := pgxpool.ParseConfig(u.String())
 	if err != nil {
 		t.Fatalf("E1 bridge pool config: %v", err)
@@ -1000,4 +1008,25 @@ func e1CrashProtocolRedrive(t *testing.T, r *drillRig, producer string) {
 	pp10ReopenAfterQualification(t, fx, barrier)
 	pp10RequireGateState(t, fx, records.GateOpenCurrent)
 	t.Logf("E1-CRASH-REDRIVE row=D-09-CRASH-ANCESTRY producer=%s earlier_cursor_refused_and_reapplied=true receipts=1 invalidations=1 s6_boundary_faulted=true exact_resume_terminal=1 owner_cleared=true", producer)
+}
+
+// TestE1CrashBridgeCarriesNoSecrets pins #78: the E1 and Q-26 pilot bridge
+// receipts are retained and hashed as evidence, so the shared credential
+// shape they serialize must hold role names only, never a password.
+// Pure encoding check; needs no database.
+func TestE1CrashBridgeCarriesNoSecrets(t *testing.T) {
+	creds := e1CrashPoolCredentials{
+		Schema: "s", Tenant: "t",
+		Records: e1CrashLogin{User: "records_role"}, Identity: e1CrashLogin{User: "identity_role"},
+		Owner: e1CrashLogin{User: "owner_role"}, Guarded: e1CrashLogin{User: "guarded_role"},
+	}
+	for name, v := range map[string]any{"credentials": creds, "e1": e1CrashBridge{Credentials: creds}, "q26pilot": q26pilotBridge{Credentials: creds}} {
+		data, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(strings.ToLower(string(data)), "password") {
+			t.Fatalf("%s bridge encoding carries a password field: %s", name, data)
+		}
+	}
 }
