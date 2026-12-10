@@ -425,12 +425,12 @@ func q20w2RefuseFakeDrain(t *testing.T, fx, target *pp10ContinuityFixture, svc *
 		return n
 	}
 	denyBefore := denyCount()
-	err = svc.Handoff(fx.http.ctx, tenant, fx.lineage.Digest(), next.Digest(), evidence)
-	if err == nil {
+	handoffErr := svc.Handoff(fx.http.ctx, tenant, fx.lineage.Digest(), next.Digest(), evidence)
+	if handoffErr == nil {
 		t.Fatalf("q20w2 %s: handoff accepted non-positive (%s) drain evidence", label, label)
 	}
-	if !strings.Contains(err.Error(), "positive drain evidence required") {
-		t.Fatalf("q20w2 %s: refusal is not the positive-drain refusal: %v", label, err)
+	if !strings.Contains(handoffErr.Error(), "positive drain evidence required") {
+		t.Fatalf("q20w2 %s: refusal is not the positive-drain refusal: %v", label, handoffErr)
 	}
 	headAfter, err := fx.operator.Head(fx.http.ctx, tenant)
 	if err != nil {
@@ -445,7 +445,7 @@ func q20w2RefuseFakeDrain(t *testing.T, fx, target *pp10ContinuityFixture, svc *
 	if got := denyCount(); got != denyBefore+1 {
 		t.Fatalf("q20w2 %s: drain-deny audit delta=%d want=1", label, got-denyBefore)
 	}
-	t.Logf("Q20W2-FAKE-DRAIN-REFUSED kind=%s err=%q slot_head=%d grants=%d deny_delta=1", label, err.Error(), headAfter.SlotHead, grantsBefore)
+	t.Logf("Q20W2-FAKE-DRAIN-REFUSED kind=%s err=%q slot_head=%d grants=%d deny_delta=1", label, handoffErr.Error(), headAfter.SlotHead, grantsBefore)
 }
 
 // q20w2VerifyGrantAttestation independently attests the durable lineage
