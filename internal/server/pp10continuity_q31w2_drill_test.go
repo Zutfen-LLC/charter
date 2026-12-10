@@ -183,6 +183,10 @@ func replayDrillQ31W2(t *testing.T, r *drillRig) string {
 			// progress record, so cycle 2's restore must preserve THAT
 			// chain, not the fault-time chain.
 			expectedChain := chainAtFault
+			// progressedSoFar: once an exact retry has appended progress,
+			// later restore cycles legitimately observe durable AC progress
+			// with the PG receipt rolled back.
+			progressedSoFar := progressedAtFault
 			// Physical restore cycles: PG returns to the pre-step image
 			// while the AC chain (prepare, and progress when durable)
 			// stays byte-identical. Repeat restore at the same earlier
@@ -195,7 +199,7 @@ func replayDrillQ31W2(t *testing.T, r *drillRig) string {
 				}
 				// Receipt is gone in the restored image; progress, if it
 				// was durable before the fault, remains authenticated.
-				replayIdentityCursor(t, fx, replayRecovery(t, fx), rid, generation, cap.FenceID, step, false, progressedAtFault, &pre)
+				replayIdentityCursor(t, fx, replayRecovery(t, fx), rid, generation, cap.FenceID, step, false, progressedSoFar, &pre)
 				svc = replayRecovery(t, fx)
 				if err := svc.Step(ctx, fx.http.e.tenant, rid, cap.FenceID, step); err != nil {
 					t.Fatalf("exact retry after physical restore %s cycle %d: %v", boundary, cycle+1, err)
@@ -204,9 +208,10 @@ func replayDrillQ31W2(t *testing.T, r *drillRig) string {
 				if receipts, invalidations := q31w2Counts(t, fx, rid); receipts != 1 || invalidations != 1 {
 					t.Fatalf("restore retry duplicate/widening at %s cycle %d: receipts=%d invalidations=%d", boundary, cycle+1, receipts, invalidations)
 				}
-				// Retry may append ONLY the missing progress record.
+				// Retry may append ONLY the missing progress record, and
+				// only when progress was not already durable this cycle.
 				got := q31w2ChainSignature(t, fx)
-				if progressedAtFault {
+				if progressedSoFar {
 					if got != expectedChain {
 						t.Fatalf("exact retry rewrote already-progressed AC chain at %s cycle %d", boundary, cycle+1)
 					}
@@ -214,6 +219,7 @@ func replayDrillQ31W2(t *testing.T, r *drillRig) string {
 					t.Fatalf("retry chain growth is not exactly one progress record at %s cycle %d", boundary, cycle+1)
 				}
 				expectedChain = got
+				progressedSoFar = true
 				replayClosedSurfaces(t, fx, surfaces)
 			}
 			if restoreCycles == 0 {
