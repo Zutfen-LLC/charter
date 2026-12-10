@@ -23,6 +23,7 @@ want=b0e48a0d0bd26d206cc4e96b3edcfebded8086b47d77f619b9a676f4f51abd36
 [[ $(sha256sum "$weed" | cut -d' ' -f1) == "$want" ]] || { echo 'weed hash mismatch' >&2; exit 1; }
 run_id=${PP09_PROTO_RUN_ID-$(date +%s%N)-$$-$RANDOM}
 [[ $run_id =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || { echo 'invalid PP09_PROTO_RUN_ID: use letters, digits, underscores, dots or hyphens, starting with a letter or digit' >&2; exit 1; }
+owner_token=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
 
 # Pinned PostgreSQL 16.16 Alpine image (repository pin, image ID prefix).
 pgimage=$(docker images --format '{{.ID}} {{.Repository}}:{{.Tag}}' | awk '$2=="postgres:16-alpine"{print $1}' | head -1)
@@ -51,12 +52,18 @@ net=charter-pp09proto
 pg=charter-pp09proto-pg
 authd=charter-pp09proto-authd
 pg_volume=charter-pp09proto-pg-"$run_id"
-# Ownership binding: every resource created by this invocation carries these
-# labels, and teardown removes only an object whose exact ID was captured from
-# this invocation's create call (or, when a signal interrupted that call before
-# its ID was recorded, an object discovered by name whose labels prove it is
-# this invocation's). A pre-existing object of the same name is never adopted
-# or removed; precheck below records any such object before creation starts.
+# Ownership binding: run_id is caller-visible (caller-overridable) attribution
+# only, not teardown ownership proof on its own. Every resource created by
+# this invocation carries these labels plus this invocation's fresh,
+# non-overridable owner_token, and teardown removes only an object whose exact
+# ID was captured from this invocation's create call (or, when a signal
+# interrupted that call before its ID was recorded, an object discovered by
+# name whose labels prove it is this invocation's -- matching run_id, launcher
+# and owner_token). A same-run_id object from another invocation (different
+# owner_token) is never adopted or removed. The owner_token is recorded in
+# "$out/pg-volume.txt" before creation. A pre-existing object of the same name
+# is never adopted or removed; precheck below records any such object before
+# creation starts.
 launcher_label=charter-pp09proto-run.sh
 net_id=; pg_id=; authd_id=; pg_volume_id=
 net_attempted=no; pg_attempted=no; authd_attempted=no; pg_volume_attempted=no
@@ -65,26 +72,26 @@ cleanup_errors=none
 pgpass=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
 # --- Ownership-bound inspect/teardown helpers ---------------------------------
 # inspect_object <container|network|volume> <ref>: sets INSP_STATE
-# (ok|absent|unknown), INSP_ID, INSP_RUN, INSP_LAUNCHER. Only a daemon
-# "no such object" style error counts as absent; any other failure (including
-# an unreachable daemon) is unknown, never absent.
+# (ok|absent|unknown), INSP_ID, INSP_RUN, INSP_LAUNCHER, INSP_OWNER. Only a
+# daemon "no such object" style error counts as absent; any other failure
+# (including an unreachable daemon) is unknown, never absent.
 inspect_object() {
   local out rc fmt
   case $1 in
-    container) fmt='{{.Id}} {{index .Config.Labels "run_id"}} {{index .Config.Labels "launcher"}}' ;;
-    network) fmt='{{.Id}} {{index .Labels "run_id"}} {{index .Labels "launcher"}}' ;;
-    volume) fmt='{{.Name}} {{index .Labels "run_id"}} {{index .Labels "launcher"}}' ;;
+    container) fmt='{{.Id}} {{index .Config.Labels "run_id"}} {{index .Config.Labels "launcher"}} {{index .Config.Labels "owner_token"}}' ;;
+    network) fmt='{{.Id}} {{index .Labels "run_id"}} {{index .Labels "launcher"}} {{index .Labels "owner_token"}}' ;;
+    volume) fmt='{{.Name}} {{index .Labels "run_id"}} {{index .Labels "launcher"}} {{index .Labels "owner_token"}}' ;;
   esac
   rc=0; out=$(docker inspect --format "$fmt" "$2" 2>&1) || rc=$?
-  INSP_STATE=unknown; INSP_ID=; INSP_RUN=; INSP_LAUNCHER=
+  INSP_STATE=unknown; INSP_ID=; INSP_RUN=; INSP_LAUNCHER=; INSP_OWNER=
   if (( rc == 0 )); then
     INSP_STATE=ok
-    read -r INSP_ID INSP_RUN INSP_LAUNCHER <<<"$out" || true
+    read -r INSP_ID INSP_RUN INSP_LAUNCHER INSP_OWNER <<<"$out" || true
   elif printf '%s' "$out" | grep -qiE 'no such|not found'; then
     INSP_STATE=absent
   fi
 }
-owned_labels() { [[ ${INSP_RUN:-} == "$run_id" && ${INSP_LAUNCHER:-} == "$launcher_label" ]]; }
+owned_labels() { [[ ${INSP_RUN:-} == "$run_id" && ${INSP_LAUNCHER:-} == "$launcher_label" && ${INSP_OWNER:-} == "$owner_token" ]]; }
 add_cleanup_error() {
   if [[ $cleanup_errors == none ]]; then cleanup_errors=$1; else cleanup_errors="$cleanup_errors,$1"; fi
 }
@@ -245,12 +252,12 @@ cleanup() {
       cleanup_state=unknown
     fi
   fi
-  printf 'pg_container=%s network=%s authd_container=%s authroot_absent=%s pg_volume=%s pg_volume_absent=%s run_id=%s pg_container_id=%s network_id=%s authd_container_id=%s pg_volume_id=%s pg_container_status=%s network_status=%s authd_container_status=%s pg_volume_status=%s cleanup=%s cleanup_errors=%s\n' \
+  printf 'pg_container=%s network=%s authd_container=%s authroot_absent=%s pg_volume=%s pg_volume_absent=%s run_id=%s pg_container_id=%s network_id=%s authd_container_id=%s pg_volume_id=%s pg_container_status=%s network_status=%s authd_container_status=%s pg_volume_status=%s cleanup=%s cleanup_errors=%s owner_token=%s\n' \
     "$pg_count" "$network_count" "$authd_count" \
     "$authroot_absent" "$pg_volume" "$pg_volume_absent" "$run_id" \
     "$pg_receipt_id" "$network_receipt_id" "$authd_receipt_id" "$pg_volume_receipt_id" \
     "$pg_status" "$network_status" "$authd_status" "$pg_volume_status" \
-    "$cleanup_state" "$cleanup_errors" > "$out/container-cleanup.txt"
+    "$cleanup_state" "$cleanup_errors" "$owner_token" > "$out/container-cleanup.txt"
   if [[ $cleanup_state != clean ]]; then
     echo "cleanup: status=$cleanup_state errors=$cleanup_errors (original exit status $rc preserved)" >&2
   fi
@@ -263,9 +270,12 @@ trap 'exit 143' TERM
 # Attribution receipt, written before any creation (and before precheck): if
 # this invocation is hard-killed, the leftover network/containers/volume are
 # attributable from this file by run_id and exact planned names (and, once
-# created, by their ownership labels). Cleanup never deletes this file.
-printf 'run_id=%s\nvolume=%s\nnetwork=%s\npg_container=%s\nauthd_container=%s\nlauncher=%s\n' \
-  "$run_id" "$pg_volume" "$net" "$pg" "$authd" "$launcher_label" > "$out/pg-volume.txt"
+# created, by their ownership labels). run_id is caller-visible attribution
+# only; this invocation's fresh owner_token is recorded here before creation
+# and, together with run_id/launcher, is required for teardown ownership.
+# Cleanup never deletes this file.
+printf 'run_id=%s\nvolume=%s\nnetwork=%s\npg_container=%s\nauthd_container=%s\nlauncher=%s\nowner_token=%s\n' \
+  "$run_id" "$pg_volume" "$net" "$pg" "$authd" "$launcher_label" "$owner_token" > "$out/pg-volume.txt"
 
 # Precheck: refuse to start (creating nothing) if any planned name is already
 # taken, whoever owns it. This fails closed on an uninspectable daemon and
@@ -296,12 +306,12 @@ esac
 [[ $precheck_failed == no ]] || exit 1
 
 net_attempted=yes
-net_id=$(docker network create --label "run_id=$run_id" --label "launcher=$launcher_label" "$net")
+net_id=$(docker network create --label "run_id=$run_id" --label "launcher=$launcher_label" --label "owner_token=$owner_token" "$net")
 [[ $net_id =~ ^[0-9a-f]{64}$ ]] || { echo "network create did not return an exact network ID" >&2; exit 1; }
 verify_created network "$net_id" || { echo "refusing network '$net': could not verify ownership labels for run_id=$run_id" >&2; exit 1; }
 
 pg_volume_attempted=yes
-docker volume create --label "run_id=$run_id" --label "launcher=$launcher_label" "$pg_volume" >/dev/null
+docker volume create --label "run_id=$run_id" --label "launcher=$launcher_label" --label "owner_token=$owner_token" "$pg_volume" >/dev/null
 inspect_object volume "$pg_volume"
 if [[ $INSP_STATE != ok || $INSP_ID != "$pg_volume" ]] || ! owned_labels; then
   echo "refusing PostgreSQL volume '$pg_volume': could not verify run_id=$run_id" >&2
@@ -311,7 +321,7 @@ pg_volume_id=$INSP_ID
 
 pg_attempted=yes
 pg_id=$(docker run -d --name "$pg" --network "$net" --network-alias "$pg" \
-  --label "run_id=$run_id" --label "launcher=$launcher_label" \
+  --label "run_id=$run_id" --label "launcher=$launcher_label" --label "owner_token=$owner_token" \
   --mount "type=volume,source=$pg_volume,target=/var/lib/postgresql/data" \
   -e POSTGRES_USER=pp09proto -e POSTGRES_PASSWORD="$pgpass" -e POSTGRES_DB=postgres \
   "$pgimage" -c fsync=on)
@@ -345,7 +355,7 @@ docker run --rm --network "$net" --user "$(id -u):$(id -g)" \
 docker run --rm --user 0 --entrypoint chown -v "$authroot:/a" "$pgimage" "$authuid:$authuid" /a
 authd_attempted=yes
 authd_id=$(docker run -d --name "$authd" --user "$authuid" \
-  --label "run_id=$run_id" --label "launcher=$launcher_label" \
+  --label "run_id=$run_id" --label "launcher=$launcher_label" --label "owner_token=$owner_token" \
   --tmpfs /var/lib/postgresql/data:size=16m \
   -v "$authroot:$authroot" \
   -v "$out/authorityd:$out/authorityd:ro" \
