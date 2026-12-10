@@ -293,6 +293,10 @@ func q21w2MainRecovery(t *testing.T, rig *drillRig) {
 		pp10SurfaceRead(t, fx, s, http.StatusOK)
 	}
 	t.Log("Q21W2_MAIN positive M/I/L/A served before admission (sensitivity control)")
+	// Dedicated disjoint membership grant as the mid-replay step target:
+	// invalidating a surface grant would correctly 404 that surface after
+	// reopen (observed dev5), which is not the Q-21 (d) readmission shape.
+	stepGrant := fx.http.grant(t, fx.http.propose(t))
 	svc := replayRecovery(t, fx)
 	rid, gen, err := svc.Admission(ctx, tenant)
 	if err != nil {
@@ -315,11 +319,7 @@ func q21w2MainRecovery(t *testing.T, rig *drillRig) {
 	// (a) mid-replay: one exact prepared step, faulted once at each
 	// durable Step boundary in order, prepared progress read back exact
 	// after every interruption, gate closed throughout.
-	var grantID string
-	if err := fx.http.e.st.DB.QueryRow(ctx, `SELECT id::text FROM synthetic_membership_grants WHERE tenant_id=$1 ORDER BY id LIMIT 1`, tenant).Scan(&grantID); err != nil {
-		t.Fatal(err)
-	}
-	step := replayStepPlan(t, fx, rid, "q21w2-step-00", grantID, 0)
+	step := replayStepPlan(t, fx, rid, "q21w2-step-00", stepGrant.ID, 0)
 	replayAudits := func() int {
 		d := sha256.Sum256([]byte(step.ID))
 		return pp10RowCount(t, fx, `SELECT count(*) FROM synthetic_recovery_audit WHERE tenant_id=$1 AND action='replay' AND detail_digest=$2`, tenant, d[:])
