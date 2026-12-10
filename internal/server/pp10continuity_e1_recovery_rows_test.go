@@ -203,10 +203,17 @@ type e1GrantState [2]bool
 func e1CensusAllGrants(t *testing.T, fx *pp10ContinuityFixture, want map[string]map[string]e1GrantState) {
 	t.Helper()
 	ctx, tenant := fx.http.ctx, fx.http.e.tenant
+	// The invalidation EXISTS compares uuid to uuid: the census joins each
+	// grant row's own uuid id against synthetic_grant_invalidations.grant_id,
+	// which is uuid NOT NULL (migrations/0018_authority_continuity.sql:43) —
+	// casting the grant id to text made the predicate `uuid = text`
+	// (SQLSTATE 42883, observed inv1c at the D-03 census). The coverage is
+	// unchanged: every row of each grant table is still enumerated and must
+	// match the expected governing state exactly.
 	queries := map[string]string{
-		"synthetic_membership_grants":   `SELECT id::text, revoked_at IS NOT NULL, EXISTS(SELECT 1 FROM synthetic_grant_invalidations i WHERE i.tenant_id=$1 AND i.grant_table='synthetic_membership_grants' AND i.grant_id=g.id::text) FROM synthetic_membership_grants g WHERE g.tenant_id=$1 ORDER BY id`,
-		"synthetic_inspection_requests": `SELECT grant_id::text, revoked_at IS NOT NULL, EXISTS(SELECT 1 FROM synthetic_grant_invalidations i WHERE i.tenant_id=$1 AND i.grant_table='synthetic_inspection_requests' AND i.grant_id=g.grant_id::text) FROM synthetic_inspection_requests g WHERE g.tenant_id=$1 AND grant_id IS NOT NULL ORDER BY id`,
-		"synthetic_read_grants":         `SELECT id::text, revoked_at IS NOT NULL, EXISTS(SELECT 1 FROM synthetic_grant_invalidations i WHERE i.tenant_id=$1 AND i.grant_table='synthetic_read_grants' AND i.grant_id=g.id::text) FROM synthetic_read_grants g WHERE g.tenant_id=$1 ORDER BY id`,
+		"synthetic_membership_grants":   `SELECT id::text, revoked_at IS NOT NULL, EXISTS(SELECT 1 FROM synthetic_grant_invalidations i WHERE i.tenant_id=$1 AND i.grant_table='synthetic_membership_grants' AND i.grant_id=g.id) FROM synthetic_membership_grants g WHERE g.tenant_id=$1 ORDER BY id`,
+		"synthetic_inspection_requests": `SELECT grant_id::text, revoked_at IS NOT NULL, EXISTS(SELECT 1 FROM synthetic_grant_invalidations i WHERE i.tenant_id=$1 AND i.grant_table='synthetic_inspection_requests' AND i.grant_id=g.grant_id) FROM synthetic_inspection_requests g WHERE g.tenant_id=$1 AND grant_id IS NOT NULL ORDER BY id`,
+		"synthetic_read_grants":         `SELECT id::text, revoked_at IS NOT NULL, EXISTS(SELECT 1 FROM synthetic_grant_invalidations i WHERE i.tenant_id=$1 AND i.grant_table='synthetic_read_grants' AND i.grant_id=g.id) FROM synthetic_read_grants g WHERE g.tenant_id=$1 ORDER BY id`,
 	}
 	for table, query := range queries {
 		expected, ok := want[table]
@@ -456,22 +463,41 @@ func e1ComposeQ11(t *testing.T, r *drillRig, opts e1Q11Options) *e1Q11 {
 	if opts.approveGap {
 		// Audit-gap identity beyond the named I-revoke: the approval is
 		// replayed as a bound no-op step (A11 producer-shape pattern,
-		// pp10continuity_a11_existing_omission_test.go:42-61) and imports no
-		// decision row.
+		// pp10continuity_a11_approval_restart_test.go:53-60) and imports no
+		// decision row. The record's top-level binding is the EXACT omitted
+		// grant identity: the read approve binds the grant id BEFORE the
+		// intent (synthetic_read_authority.go:196-200 bindGrantID —
+		// COALESCE(existing, gen_random_uuid())) and the transition folds it
+		// into the payload (synthetic_transition.go:188-189, :63-69), so the
+		// no-op replay can identify its source by that id
+		// (internal/recovery/recovery.go:554 non-empty proof id, :577
+		// transition.GrantID == proof.GrantID). The grant-id-less
+		// ("identity-less") historical form is the REFUSED shape, not the
+		// canonical one: TestA11HistoricalIdentitylessApprovalRefuses
+		// (internal/recovery/a11_identityless_approval_test.go) +
+		// recovery.go:578.
 		approveRec := comp.capture.Gap[0]
 		if approveRec.Kind != authority.KindApprove {
 			t.Fatalf("E1 gap[0] kind=%s want approve", approveRec.Kind)
 		}
 		var transition authority.TransitionPayload
-		if json.Unmarshal(approveRec.Payload, &transition) != nil || transition.Kind != "approve" || transition.GrantTable != "synthetic_read_grants" || transition.GrantID != "" {
-			t.Fatalf("E1 approval gap producer shape mismatch: top-level grant binding must be empty for the read family (A11 identity pattern)")
+		if json.Unmarshal(approveRec.Payload, &transition) != nil || transition.Kind != "approve" || transition.GrantTable != "synthetic_read_grants" || transition.GrantID != comp.gapRead.ID {
+			t.Fatalf("E1 approval gap producer shape mismatch: top-level binding must be the exact omitted grant id (A11 identity pattern: bind-before-intent, synthetic_read_authority.go:196-200 + synthetic_transition.go:188-189; the no-op source identity binds the same id, internal/recovery/recovery.go:554,577)")
 		}
 		var applied map[string]json.RawMessage
 		if json.Unmarshal(transition.Applied, &applied) != nil {
 			t.Fatal("E1 approval gap applied-state unavailable")
 		}
-		if _, ok := applied["id"]; !ok {
-			t.Fatal("E1 approval gap applied id missing")
+		// The applied state is the read family's authority-bearing row-state
+		// projection (synthetic_transition.go rowStateQueries
+		// synthetic_read_grants: owner_id/owner_epoch/approved_at/expires_at/
+		// revoked_at) read back from the committed row at Phase 2 — the row
+		// identity itself rides the top-level binding asserted above.
+		if raw, ok := applied["owner_id"]; !ok || string(raw) == "" || string(raw) == "null" {
+			t.Fatal("E1 approval gap applied owner binding missing")
+		}
+		if raw, ok := applied["approved_at"]; !ok || string(raw) == "" || string(raw) == "null" {
+			t.Fatal("E1 approval gap applied approval instant missing")
 		}
 		before, err := records.GoverningDigest(comp.cpy.http.ctx, comp.cpy.http.e.st.DB, comp.cpy.http.e.tenant)
 		if err != nil {
@@ -918,9 +944,12 @@ func drillRowE1NonImportCensus(t *testing.T, r *drillRig) string {
 		t.Fatalf("E1 destroyed gap-window read grant reappeared after recovery (rows=%d)", n)
 	}
 	// Audit-gap identity beyond the named I-revoke: the approval gap record
-	// bound the exact producer shape (top-level grant binding empty for the
-	// read family; the applied id present — the A11 omission identity
-	// pattern) and replayed as a receipt-bound no-op step that imported no
+	// bound the exact producer shape (top-level binding = the exact omitted
+	// grant id — the A11 bind-before-intent identity pattern,
+	// synthetic_read_authority.go:196-200 + synthetic_transition.go:188-189;
+	// the applied state carries the read family's authority-bearing
+	// projection: owner binding + approval instant) and replayed as a
+	// receipt-bound no-op step that imported no
 	// decision row; the revoke gap record replayed exactly.
 	if len(comp.capture.Gap) != 2 || comp.capture.Gap[0].Kind != authority.KindApprove || comp.capture.Gap[1].Kind != authority.KindRevoke || comp.capture.Gap[0].Position != comp.cp.acked+1 || comp.capture.Gap[1].Position != comp.cp.acked+2 {
 		t.Fatalf("E1 audit-gap identity mismatch: gap=%d", len(comp.capture.Gap))
@@ -944,7 +973,7 @@ func drillRowE1NonImportCensus(t *testing.T, r *drillRig) string {
 		"gap_kinds":                   []string{string(comp.capture.Gap[0].Kind), string(comp.capture.Gap[1].Kind)},
 	})
 	t.Logf("E1_NON_IMPORT_CENSUS PASS row=D-04-NON-IMPORT-CENSUS census_tables=3 phases=4 byte_identical=true destroyed_ids=%d gap_kinds=approve,revoke named_revoke_absent=true", len(comp.gapDecisionIDs))
-	return "full post-snapshot decision non-import census: the serialized membership/inspection/read decision rows were byte-identical across the dump, the checkpoint, the post-replacement stale image, and the post-recovery image — the replacement-destroyed gap-window approval decisions (exact ids recorded before the replacement) and the gap-window read grant row reappeared nowhere, and the named I-revoke decision was neither re-imported nor fabricated; audit-gap identity beyond the named I-revoke: the gap held exactly [approve, revoke] at consecutive positions past the checkpoint, the approval carried the A11 producer identity shape (empty top-level grant binding for the read family, applied id present) and replayed as a bound no-op step with an exact receipt and AC progress while importing no decision row, and the revoke replayed exactly with its applied timestamp; census report receipt written through the Q22R7 machinery"
+	return "full post-snapshot decision non-import census: the serialized membership/inspection/read decision rows were byte-identical across the dump, the checkpoint, the post-replacement stale image, and the post-recovery image — the replacement-destroyed gap-window approval decisions (exact ids recorded before the replacement) and the gap-window read grant row reappeared nowhere, and the named I-revoke decision was neither re-imported nor fabricated; audit-gap identity beyond the named I-revoke: the gap held exactly [approve, revoke] at consecutive positions past the checkpoint, the approval carried the A11 producer identity shape (top-level binding = the exact omitted grant id for the read family, applied owner binding and approval instant present) and replayed as a bound no-op step with an exact receipt and AC progress while importing no decision row, and the revoke replayed exactly with its applied timestamp; census report receipt written through the Q22R7 machinery"
 }
 
 // drillRowE1RecoveryMatrix closes D-11.01 cell 3: the widening +
@@ -1045,25 +1074,35 @@ func drillRowE1CursorBoundaryMatrix(t *testing.T, r *drillRig) string {
 	drillSeedHolds(t, fx, 3)
 	pp10SeedAudit(t, fx, 3)
 	L, A := surfaces[2], surfaces[3]
-	// Every L mint below needs a FULL first page: the product seals the
-	// continuation cursor only when the served page fills its limit
-	// (len(out.Rows)==q.Limit, internal/records/synthetic_read_projection.go:314-316),
-	// and the seal class increments ONLY inside nextCursor (:202) — the
+	// Every L read below needs a FULL page WITH an overflow row: the seal
+	// class increments ONLY inside nextCursor
+	// (internal/records/synthetic_read_projection.go:202), which the page
+	// loop reaches only when the (limit+1)-th row streams in while the page
+	// is full (:313-316) — a page that is full but TERMINAL (no
+	// (limit+1)-th row) never reaches nextCursor and never seals. The
 	// handler's default limit is 20 (synthetic_reads.go:70), so the
 	// un-parameterized surface path served a TERMINAL page over the seeded
-	// population (empty continuation, nextCursor never reached) and the mint
-	// stopped BEFORE its seal stage (observed inv1b: read=1 decoder=0
-	// structural=0 open=0 seal=0 against q07StageMint read=1 seal=1). The
-	// GREEN Q-07 mint usage pins the same explicit page limits on its minted
+	// population (empty continuation, nextCursor never reached) and stopped
+	// BEFORE its seal stage (observed inv1b: read=1 decoder=0 structural=0
+	// open=0 seal=0 against q07StageMint read=1 seal=1). The population here
+	// is the fixture hold plus 3 seeded holds (4 rows; drillSeedHolds exists
+	// precisely so the lifecycle projection paginates,
+	// pp10continuity_drill_test.go:430-431). limit=2 filled the MINT page
+	// (rows 1-2 + row 3 as the overflow) but left every continuation page
+	// full-and-TERMINAL: exactly the 2 remaining holds == limit, no overflow
+	// row, so the USE leg served its holds without sealing (observed inv1c:
+	// use read=1 decoder=1 structural=0 open=1 seal=0 against q07StageUse
+	// ... seal=1). limit=1 on the shared read path gives BOTH legs an
+	// overflow row — the mint page streams rows 1-2 and seals at the 2nd,
+	// the continuation page streams rows 2-3 and seals at the 3rd — keeping
+	// every cell's q07StageMint/q07StageUse expectation reachable. The GREEN
+	// Q-07 sibling pins the same explicit page-fill limits on its minted
 	// surfaces (pp10continuity_q07_restored_drill_test.go:849+851:
-	// "&limit=2&state=failed" / "&limit=1"), and drillSeedHolds exists
-	// precisely so the lifecycle projection paginates and mints a
-	// continuation cursor (pp10continuity_drill_test.go:430-431: the fixture
-	// hold plus 3 seeded holds fill limit=2 on the mint page and on the
-	// continuation page). The mint stage contract itself is unchanged
-	// (q07StageMint); the row invocation, not the product expectation, was
-	// stopping before the seal.
-	L.Path += "&limit=2"
+	// "&limit=2&state=failed" / "&limit=1") over a population sized so both
+	// legs overflow. The mint/use stage contracts themselves are unchanged
+	// (q07StageMint, q07StageUse); the row invocation, not the product
+	// expectation, was stopping before the use leg's seal.
+	L.Path += "&limit=1"
 	// Cell 1: open-gate calibration (measured absence is live).
 	q07OpenRefusal(t, fx, sight, L, "corrupted", "malformed-calibration", q07StagePreKey)
 	// Cell 2: same-head mint/use positive control.
