@@ -327,6 +327,59 @@ func pp10Q276CensusRow(t *testing.T, r *drillRig) string {
 	q276ClosureWriteWithEvent(t, owner,
 		`UPDATE `+q276Qualified(schema, "q276_census_config")+` SET recovery_generation=$1 WHERE run_id=$2`,
 		[]any{generation, runID}, schema, runID, "bind-recovery-generation")
+	// Ledgered-refusal control, admission window (r4 correction-3; replaces
+	// the correction-2 post-barrier "barrier-window" placement): the fence
+	// is resolved (ROLLBACK PREPARED above, absence read back) and the
+	// recovery admission is active, so the gate itself now closes every
+	// lineage (C8 first, internal/records/synthetic_gate.go:264-268 ->
+	// RECOVERY_PENDING) and every surface refusal REACHES it — each refusal
+	// commits one durable continuity-ledger row (synthetic_recovery_audit
+	// action='refusal' outcome='unknown'; the release-path write is
+	// internal/records/synthetic_selection.go:129-132) — the Q-34/E2 delta
+	// semantics (pp10continuity_recovery_replay_rows_test.go:1514;
+	// pp10continuity_e2_governing_digest_test.go:192-208,
+	// delta==len(surfaces)). This is the durable product record of the
+	// gate-closed refusal class, complementing the hold phase's
+	// fence-blocked zero-ledger class (q276RequireFenceClosedRelease).
+	//
+	// Placement (correction-3): the control runs while the serving identity
+	// can still reach the database, immediately before the barrier.
+	// pp10PositiveBarrier's principal-disable step executes ALTER ROLE
+	// <serving> NOLOGIN (pp10continuity_barrier_drill_test.go:78) and
+	// terminates every exact old serving session (:81-93), and its positive
+	// proof IS a real fresh authentication refused 28000 (:103-117): the
+	// design requires drain evidence under which "transaction/reconnect/
+	// recovery managers cannot resubmit old work"
+	// (docs/pp10-protected-read-continuity.md:1071) and makes the
+	// guarded-recovery writer a separately authenticated identity
+	// (docs:1080). A post-barrier serving-identity product call therefore
+	// cannot exist, and the committed corpus never issues one: the
+	// Q-27-POST-DRAIN-CENSUS sibling's post-B executions ride only the owner
+	// credential and pre-established (then deliberately dead) sessions
+	// (pp10continuity_q27_postdrain_census_drill_test.go:154-158), and the
+	// serving HTTP path resumes only after explicit guarded requalification
+	// (pp10ReopenAfterQualification,
+	// pp10continuity_barrier_drill_test.go:132-157) — which this row must
+	// NOT run: the recovery stays open through E and the login stays
+	// disabled by design. Attempt-3 evidence (work-census-att3
+	// drill-test.log, census_drill_test.go:360) failed exactly the former
+	// post-barrier placement at its first call: pp10RefusalUnknowns's
+	// fx.http.records query reconnected the NOLOGIN'd serving pool (FATAL
+	// role ... is not permitted to log in, SQLSTATE 28000) — a row-local
+	// identity-construction defect, not product behavior. The gate state
+	// (admission active with the fence resolved) is identical on both sides
+	// of the barrier, so the ledgered class and its exact one-row-per-surface
+	// delta are unchanged; these surface-refusal ledger rows and their
+	// serving-class markers still land inside the Phase-5 baseline snapshot
+	// and below the census window LSN, so the [B,E] delta stays exactly the
+	// guarded drain audit marker (serving-class in-window markers are
+	// old-lineage violations by design —
+	// pp10continuity_q276_wal_test.go:1402-1423).
+	for _, s := range surfaces {
+		drillRequireClosedRelease(t, fx, s)
+	}
+	t.Logf("Q276_LEDGERED_REFUSALS surfaces=%d window=admission class=gate-closed-ledgered", len(surfaces))
+
 	barrier := pp10PositiveBarrier(t, fx, id, generation)
 	accounted := false
 	for _, b := range barrier.Backends {
@@ -337,29 +390,6 @@ func pp10Q276CensusRow(t *testing.T, r *drillRig) string {
 	if !accounted || barrier.Lineage != fx.lineage.Digest() || barrier.ControlID != id || barrier.Generation != generation || barrier.PreparedRemaining != 0 || barrier.RemainingBackends != 0 || barrier.ReconnectSQLState != "28000" {
 		t.Fatal("barrier identity or outcome mismatch")
 	}
-
-	// Barrier-window ledgered-refusal control (r4 correction-2): the fence
-	// is resolved (ROLLBACK PREPARED above) and the recovery admission is
-	// active, so the gate itself now closes every lineage (C8 first,
-	// internal/records/synthetic_gate.go:264-268 -> RECOVERY_PENDING) and
-	// every surface refusal REACHES it — each refusal commits one durable
-	// continuity-ledger row (synthetic_recovery_audit action='refusal'
-	// outcome='unknown'; the release-path write is
-	// internal/records/synthetic_selection.go:129-132) — the Q-34/E2 delta
-	// semantics (pp10continuity_recovery_replay_rows_test.go:1514;
-	// pp10continuity_e2_governing_digest_test.go:192-208, delta==len(surfaces)).
-	// This is the durable product record of the gate-closed refusal class,
-	// complementing the hold phase's fence-blocked zero-ledger class
-	// (q276RequireFenceClosedRelease). Placement is deliberate: BEFORE the
-	// Phase-5 baseline markers and window LSN, these four ledger rows and
-	// their serving-class markers are inside the baseline snapshot and below
-	// the census window, so the [B,E] delta stays exactly the guarded drain
-	// audit marker (serving-class in-window markers are old-lineage
-	// violations by design — pp10continuity_q276_wal_test.go:1402-1423).
-	for _, s := range surfaces {
-		drillRequireClosedRelease(t, fx, s)
-	}
-	t.Logf("Q276_LEDGERED_REFUSALS surfaces=%d window=barrier class=gate-closed-ledgered", len(surfaces))
 
 	// Phase 5 — the pre-B baseline: exact sorted marker tuples, the closure
 	// manifest snapshot, the explicit capability-denial assertions, a zero
