@@ -164,6 +164,70 @@ if '-Atq' in args:
             self.assertTrue((root / 'markers/dump.done').is_file())
             self.assertFalse((root / 'markers/dump.request').exists())
 
+    def test_dump_arm_provisions_every_referenced_app_group(self):
+        # The pgA schema dump's ACLs reference the product NOLOGIN groups
+        # charter_evidence_app, charter_workspace_app, charter_budget_app
+        # and charter_records_app (migration 0024), plus the synthetic
+        # groups and per-fixture synthetic logins. pg_restore runs with
+        # --exit-on-error on pgB, where none of the product groups exist
+        # unless the dump arm provisions them first: a missing group aborts
+        # the restore at the first GRANT that references it. The synthetic
+        # groups are provisioned by the pgB bootstrap block and validated,
+        # like the product groups, by the dump arm's drift-check loop.
+        source = SCRIPT.read_text()
+        self.assertIn(
+            "groups = ('charter_evidence_app', 'charter_workspace_app', "
+            "'charter_budget_app', 'charter_records_app')", source)
+        self.assertIn(
+            "for group in (*groups, 'charter_synthetic_inspection', "
+            "'charter_synthetic_recovery'):", source)
+        self.assertIn('CREATE ROLE charter_synthetic_inspection NOLOGIN;', source)
+        self.assertIn('CREATE ROLE charter_synthetic_recovery NOLOGIN;', source)
+        provisioning = re.findall(
+            r"'([^']+)'",
+            source[source.index('groups = ('):source.index(')\n', source.index('groups = ('))])
+        self.assertEqual(
+            provisioning,
+            ['charter_evidence_app', 'charter_workspace_app',
+             'charter_budget_app', 'charter_records_app'])
+        drift = provisioning + ['charter_synthetic_inspection', 'charter_synthetic_recovery']
+        function = source[source.index('handle() {'):source.index('\n# Build the AC binary first')]
+        with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as temporary:
+            root = Path(temporary)
+            for name in ('markers', 'snaps', 'out'):
+                (root / name).mkdir()
+            (root / 'markers/dump.request').touch()
+            (root / 'markers/dump.payload').write_text('{"schema":"fixture","roles":[]}')
+            fake = root / 'docker'
+            fake.write_text('''#!/usr/bin/env python3
+import os, pathlib, sys
+root = pathlib.Path(os.environ['W'])
+args = sys.argv[1:]
+with (root / 'calls').open('a') as out: out.write(' '.join(args) + '\\n')
+if '-Atq' in args:
+    with (root / 'queries').open('a') as out: out.write(sys.stdin.read() + '\\n')
+    print('owned')
+''')
+            fake.chmod(0o700)
+            env = dict(os.environ, W=str(root), PGA='fixture-pg-a', PGB='fixture-pg-b', RUN_ID='fixture',
+                       PATH=f"{root}:{os.environ['PATH']}")
+            subprocess.run(['bash', '-c', 'set -euo pipefail\nlog() { :; }\n' + function + '\nhandle "$1"\n', 'marker-test', 'dump'],
+                           env=env, capture_output=True, text=True, check=True)
+            calls = (root / 'calls').read_text().splitlines()
+            restored = [index for index, call in enumerate(calls) if 'pg_restore' in call]
+            self.assertEqual(len(restored), 1, calls)
+            for group in provisioning:
+                creates = [index for index, call in enumerate(calls)
+                           if f'CREATE ROLE {group} NOLOGIN' in call]
+                self.assertEqual(len(creates), 1, (group, calls))
+                self.assertLess(creates[0], restored[0], (group, calls))
+                self.assertIn('fixture-pg-b', calls[creates[0]])
+            queries = (root / 'queries').read_text()
+            for group in drift:
+                self.assertIn(f"r.rolname='{group}'", queries)
+            self.assertTrue((root / 'markers/dump.done').is_file())
+            self.assertFalse((root / 'markers/dump.request').exists())
+
     def test_q07l_dump_captures_restored_copy_archive_without_restoring(self):
         # The Q-07 supported logical-restore capture arm dumps the
         # restored-copy image itself (pgB:charter_copy) at the checkpoint
