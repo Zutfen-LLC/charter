@@ -124,7 +124,7 @@ func TestRC4AWorkspaceCannotWriteRecordsRoles(t *testing.T) {
 	if _, err := owner.Exec(ctx, `INSERT INTO tenant_roles(tenant_id, user_id, role) VALUES ($1,$2,'records_officer')`, tenant, target); err != nil {
 		t.Fatalf("seed records_officer row: %v", err)
 	}
-	for _, role := range []string{"records_officer", "export_reviewer"} {
+	for _, role := range []string{"records_officer", "export_reviewer", "tenant_admin"} {
 		if _, err := c.Workspace.Exec(ctx, `INSERT INTO tenant_roles(tenant_id, user_id, role) VALUES ($1,$2,$3)`, tenant, user, role); rc4aCode(err) != "42501" {
 			t.Errorf("workspace INSERT tenant_roles %s: err=%v code=%s, want 42501", role, err, rc4aCode(err))
 		}
@@ -170,12 +170,17 @@ func TestRC4AWorkspaceCannotWriteRecordsRoles(t *testing.T) {
 	if _, err := conn.Exec(ctx, `DELETE FROM `+qualified+` WHERE tenant_id=$1 AND user_id=$2 AND role='records_officer'`, tenant, target); rc4aCode(err) != "42501" {
 		t.Errorf("pg_temp-shadowed delete records_officer: err=%v code=%s, want 42501", err, rc4aCode(err))
 	}
-	// Positive control: updating an ordinary row's granted_by still works.
-	if _, err := c.Workspace.Exec(ctx, `UPDATE tenant_roles SET granted_by=$3 WHERE tenant_id=$1 AND user_id=$2 AND role='operator'`, tenant, target, user); err != nil {
-		t.Errorf("workspace UPDATE granted_by on ordinary row: %v", err)
+	// I84: UPDATE on tenant_roles is revoked from the workspace login
+	// outright (even an ordinary row's granted_by), because no serving
+	// statement updates tenant_roles; the guard trigger alone no longer
+	// carries that boundary.
+	if _, err := c.Workspace.Exec(ctx, `UPDATE tenant_roles SET granted_by=$3 WHERE tenant_id=$1 AND user_id=$2 AND role='operator'`, tenant, target, user); rc4aCode(err) != "42501" {
+		t.Errorf("workspace UPDATE granted_by on ordinary row: err=%v code=%s, want 42501", err, rc4aCode(err))
 	}
-	// Positive control: ordinary roles still work through the workspace login.
-	for _, role := range []string{"tenant_admin", "operator"} {
+	// Positive control: the ordinary (operator) role still works through
+	// the workspace login; tenant_admin is privileged since I84 and is
+	// asserted refused above.
+	for _, role := range []string{"operator"} {
 		if _, err := c.Workspace.Exec(ctx, `INSERT INTO tenant_roles(tenant_id, user_id, role) VALUES ($1,$2,$3)`, tenant, user, role); err != nil {
 			t.Errorf("workspace INSERT ordinary role %s: %v", role, err)
 		}

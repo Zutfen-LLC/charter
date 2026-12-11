@@ -226,16 +226,113 @@ func checkRuntime(ctx context.Context, pool *pgxpool.Pool, kind, group string) e
 			AND t.tgenabled = 'O'
 			AND (t.tgtype & 1) <> 0 AND (t.tgtype & 2) <> 0
 			AND (t.tgtype & 4) <> 0 AND (t.tgtype & 8) <> 0 AND (t.tgtype & 16) <> 0
-			AND NOT f.prosecdef)`).Scan(&guardOK); err != nil {
+			AND NOT f.prosecdef AND f.proname = 'tenant_roles_records_guard'
+			AND EXISTS (SELECT 1 FROM pg_catalog.unnest(COALESCE(f.proconfig, '{}'::text[])) pc
+				WHERE pc = 'search_path=pg_catalog, pg_temp'))`).Scan(&guardOK); err != nil {
 			return fmt.Errorf("%s credential: %w", kind, err)
 		}
 		if !guardOK {
-			p = append(p, "tenant_roles records-role guard trigger is missing, disabled, mis-typed or security-definer")
+			p = append(p, "tenant_roles privileged-role guard trigger is missing, disabled, mis-typed, security-definer, or lacks the pinned search_path")
+		}
+		var reenableOK bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM pg_catalog.pg_trigger t
+			JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+			JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+			JOIN pg_catalog.pg_proc f ON f.oid = t.tgfoid
+			WHERE n.nspname = pg_catalog.current_schema() AND c.relname = 'users'
+			AND t.tgname = 'users_reenable_guard' AND NOT t.tgisinternal
+			AND t.tgenabled = 'O'
+			AND (t.tgtype & 1) <> 0 AND (t.tgtype & 2) <> 0 AND (t.tgtype & 16) <> 0
+			AND (t.tgtype & 4) = 0 AND (t.tgtype & 8) = 0
+			AND NOT f.prosecdef AND f.proname = 'users_reenable_guard'
+			AND EXISTS (SELECT 1 FROM pg_catalog.unnest(COALESCE(f.proconfig, '{}'::text[])) pc
+				WHERE pc = 'search_path=pg_catalog, pg_temp'))`).Scan(&reenableOK); err != nil {
+			return fmt.Errorf("%s credential: %w", kind, err)
+		}
+		if !reenableOK {
+			p = append(p, "users re-enable guard trigger is missing, disabled, mis-typed, security-definer, or lacks the pinned search_path")
+		}
+		// I84: the workspace login must not write identity state that feeds
+		// privileged authority. SELECT stays everywhere; the only writes
+		// permitted are UPDATE(users.disabled_at), UPDATE(tenants.name)
+		// (lock-enabling) and INSERT/DELETE on tenant_roles for ordinary
+		// (operator) rows, which the guard trigger limits further.
+		identityPrivs := func(table string, privs []string) error {
+			for _, priv := range privs {
+				ok, err := hasPriv(ctx, tx, table, priv, true)
+				if err != nil {
+					return err
+				}
+				if ok {
+					p = append(p, "role holds "+priv+" on identity table "+table)
+				}
+			}
+			return nil
+		}
+		extraPrivs := []string{"REFERENCES", "TRIGGER"}
+		if version >= 170000 {
+			extraPrivs = append(extraPrivs, "MAINTAIN")
+		}
+		if err := identityPrivs("identities", append([]string{"INSERT", "UPDATE", "DELETE", "TRUNCATE"}, extraPrivs...)); err != nil {
+			return fmt.Errorf("%s credential: %w", kind, err)
+		}
+		if err := identityPrivs("users", append([]string{"INSERT", "DELETE", "TRUNCATE"}, extraPrivs...)); err != nil {
+			return fmt.Errorf("%s credential: %w", kind, err)
+		}
+		if err := identityPrivs("tenants", append([]string{"INSERT", "DELETE", "TRUNCATE"}, extraPrivs...)); err != nil {
+			return fmt.Errorf("%s credential: %w", kind, err)
+		}
+		if err := identityPrivs("tenant_roles", append([]string{"UPDATE", "TRUNCATE"}, extraPrivs...)); err != nil {
+			return fmt.Errorf("%s credential: %w", kind, err)
+		}
+		// Table-level UPDATE on users/tenants is refused outright (only the
+		// single permitted UPDATE columns below may be held); any other
+		// UPDATE column privilege is refused by name.
+		for _, spec := range []struct{ table, allowed string }{
+			{"users", "disabled_at"},
+			{"tenants", "name"},
+		} {
+			ok, err := hasPriv(ctx, tx, spec.table, "UPDATE", false)
+			if err != nil {
+				return fmt.Errorf("%s credential: %w", kind, err)
+			}
+			if ok {
+				p = append(p, "role holds table-level UPDATE on "+spec.table+" (only UPDATE("+spec.allowed+") is permitted)")
+			}
+			cols, err := tx.Query(ctx, `SELECT a.attname FROM pg_catalog.pg_attribute a
+				WHERE a.attrelid = pg_catalog.to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped AND a.attname <> $2`, spec.table, spec.allowed)
+			if err != nil {
+				return fmt.Errorf("%s credential: %w", kind, err)
+			}
+			var names []string
+			for cols.Next() {
+				var name string
+				if err := cols.Scan(&name); err != nil {
+					cols.Close()
+					return fmt.Errorf("%s credential: %w", kind, err)
+				}
+				names = append(names, name)
+			}
+			if err := cols.Err(); err != nil {
+				cols.Close()
+				return fmt.Errorf("%s credential: %w", kind, err)
+			}
+			cols.Close()
+			for _, col := range names {
+				var colOK bool
+				if err := tx.QueryRow(ctx, `SELECT pg_catalog.has_column_privilege(current_user, $1, $2, 'UPDATE')`, spec.table, col).Scan(&colOK); err != nil {
+					return fmt.Errorf("%s credential: %w", kind, err)
+				}
+				if colOK {
+					p = append(p, "role holds UPDATE("+col+") on "+spec.table+" (only UPDATE("+spec.allowed+") is permitted)")
+				}
+			}
 		}
 	}
 	if kind == "workspace" {
 		if !probeGuarded {
-			p = append(p, "role can write records roles in tenant_roles (records-role guard not enforced)")
+			p = append(p, "role can write privileged roles in tenant_roles (privileged-role guard not enforced)")
 		}
 	}
 	if err := unsafe(kind, user, p); err != nil {
@@ -255,14 +352,28 @@ var recordsTables = []string{
 	"disposal_plans", "scoped_exports",
 }
 
-// workspaceRecordsRoleGuarded probes, in a transaction that is always
+// workspaceRecordsRoleGuarded probes, in transactions that are always
 // rolled back, whether this login is prevented from inserting a
-// records_officer row into tenant_roles. A permission-denied outcome
-// (42501, from the guard trigger or from missing INSERT privilege) means
-// guarded; a foreign-key outcome or success means the row would have been
-// writable but for its bogus keys, so the guard is not enforced. The probe
-// row carries random ids and never commits.
+// records_officer or a tenant_admin row into tenant_roles (RC4-a probe
+// extended by I84). A permission-denied outcome (42501, from the guard
+// trigger or from missing INSERT privilege) means guarded; a foreign-key
+// outcome or success means the row would have been writable but for its
+// bogus keys, so the guard is not enforced. The probe rows carry random
+// ids and never commit.
 func workspaceRecordsRoleGuarded(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
+	for _, role := range []string{"records_officer", "tenant_admin"} {
+		guarded, err := workspaceRoleInsertGuarded(ctx, pool, role)
+		if err != nil {
+			return false, err
+		}
+		if !guarded {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func workspaceRoleInsertGuarded(ctx context.Context, pool *pgxpool.Pool, role string) (bool, error) {
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return false, err
@@ -275,7 +386,7 @@ func workspaceRecordsRoleGuarded(ctx context.Context, pool *pgxpool.Pool) (bool,
 	b[6] = b[6]&0x0f | 0x40
 	b[8] = b[8]&0x3f | 0x80
 	uuid := fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
-	_, err = tx.Exec(ctx, `INSERT INTO tenant_roles(tenant_id, user_id, role) VALUES ($1,$2,'records_officer')`, uuid, uuid)
+	_, err = tx.Exec(ctx, `INSERT INTO tenant_roles(tenant_id, user_id, role) VALUES ($1,$2,$3)`, uuid, uuid, role)
 	if err == nil {
 		return false, nil
 	}

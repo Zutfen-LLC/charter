@@ -188,10 +188,12 @@ func requireOtherActiveAdmin(ctx context.Context, tx pgx.Tx, tenantID, target st
 // inTx runs fn in a transaction under the tenant-scoped lock, after
 // re-verifying (inside that lock) that the actor is still an active
 // tenant_admin. A stale Principal therefore cannot commit anything.
-// rolePool returns the pool for a tenant_roles grant/revoke: records
-// roles on the records credential when one is configured (RC4-a).
+// rolePool returns the pool for a tenant_roles grant/revoke: privileged
+// roles (tenant_admin, records_officer, export_reviewer) on the records
+// credential when one is configured (RC4-a/I84); operator on the workspace
+// credential.
 func (s *Store) rolePool(role string) *pgxpool.Pool {
-	if (role == RoleRecordsOfficer || role == RoleExportReviewer) && s.RecordsDB != nil {
+	if (role == RoleTenantAdmin || role == RoleRecordsOfficer || role == RoleExportReviewer) && s.RecordsDB != nil {
 		return s.RecordsDB
 	}
 	return s.DB
