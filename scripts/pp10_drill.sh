@@ -477,7 +477,7 @@ if not re.fullmatch(r'[a-z_][a-z0-9_]*', schema):
 with open(out, 'wb') as fh:
     subprocess.run(['docker', 'exec', src_host, 'pg_dump', '-U', 'charter', '-Fc', '-n', schema, src_db], stdout=fh, check=True)
 # Only named, non-login fixture roles can be referenced by migration ACLs.
-groups = ('charter_evidence_app', 'charter_workspace_app', 'charter_budget_app')
+groups = ('charter_evidence_app', 'charter_workspace_app', 'charter_budget_app', 'charter_records_app')
 for group in groups:
     sql = f'DO $$ BEGIN CREATE ROLE {group} NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;'
     subprocess.run(['docker', 'exec', pgb, 'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-U', 'charter', '-d', 'charter', '-c', sql], stdout=subprocess.DEVNULL, check=True)
