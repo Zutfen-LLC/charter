@@ -663,6 +663,15 @@ fi
 mapfile -t GO_ENV_VALUES <<<"$GO_ENV_OUTPUT"
 TARGET_GOOS="${PP10_TARGET_GOOS:-${GO_ENV_VALUES[0]:-}}"
 TARGET_GOARCH="${PP10_TARGET_GOARCH:-${GO_ENV_VALUES[1]:-}}"
+TREE_OID=$(git -C "$REPO" rev-parse "$HEAD^{tree}" 2>/dev/null || true)
+if [[ ! $HEAD =~ ^[0-9a-f]{40}$ || ! $TREE_OID =~ ^[0-9a-f]{40}$ ]]; then
+  printf '[drill] refusing ambiguous build identity inputs\n' >&2
+  exit 2
+fi
+if [[ ! $TARGET_GOOS =~ ^[a-z0-9_]+$ || ! $TARGET_GOARCH =~ ^[a-z0-9_]+$ ]]; then
+  printf '[drill] refusing ambiguous build target platform\n' >&2
+  exit 2
+fi
 # Probe CGO under the intended target platform (not the host defaults),
 # so a cross build is identified by the settings it actually runs with.
 if ! CGO_ENABLED_VALUE=$(docker run --rm --user "$CONTROLLER_UID:$CONTROLLER_GID" -v "$SOURCE":/src:ro -v /home/zutfen/go/pkg/mod:/mods \
@@ -671,15 +680,6 @@ if ! CGO_ENABLED_VALUE=$(docker run --rm --user "$CONTROLLER_UID:$CONTROLLER_GID
     -e GOOS="$TARGET_GOOS" -e GOARCH="$TARGET_GOARCH" \
     "$BUILD_IMAGE_PINNED" go env CGO_ENABLED 2>/dev/null); then
   printf '[drill] refusing unresolved CGO setting\n' >&2
-  exit 2
-fi
-TREE_OID=$(git -C "$REPO" rev-parse "$HEAD^{tree}" 2>/dev/null || true)
-if [[ ! $HEAD =~ ^[0-9a-f]{40}$ || ! $TREE_OID =~ ^[0-9a-f]{40}$ ]]; then
-  printf '[drill] refusing ambiguous build identity inputs\n' >&2
-  exit 2
-fi
-if [[ ! $TARGET_GOOS =~ ^[a-z0-9_]+$ || ! $TARGET_GOARCH =~ ^[a-z0-9_]+$ ]]; then
-  printf '[drill] refusing ambiguous build target platform\n' >&2
   exit 2
 fi
 if [[ $CGO_ENABLED_VALUE != 0 && $CGO_ENABLED_VALUE != 1 ]]; then

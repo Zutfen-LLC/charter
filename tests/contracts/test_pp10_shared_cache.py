@@ -829,17 +829,17 @@ class PP10SharedCacheTests(unittest.TestCase):
 
             variants = [
                 ("image", {"FAKE_IMAGE_ID": "sha256:" + "b" * 64},
-                 dict(image_id="sha256:" + "b" * 64), "sha256:" + "b" * 64, None),
+                 dict(image_id="sha256:" + "b" * 64), "sha256:" + "b" * 64),
                 ("toolchain", {"FAKE_GO_VERSION": "go version go1.25.11 linux/amd64"},
-                 dict(go_version="go version go1.25.11 linux/amd64"), None, None),
+                 dict(go_version="go version go1.25.11 linux/amd64"), None),
                 ("goflags", {"PP10_BUILD_GOFLAGS": "-trimpath"},
-                 dict(goflags="-trimpath"), "GOFLAGS=-trimpath", None),
+                 dict(goflags="-trimpath"), "GOFLAGS=-trimpath"),
                 ("goos", {"PP10_TARGET_GOOS": "windows"},
-                 dict(goos="windows"), "GOOS=windows", None),
+                 dict(goos="windows"), "GOOS=windows"),
                 ("goarch", {"PP10_TARGET_GOARCH": "arm64"},
-                 dict(goarch="arm64"), "GOARCH=arm64", None),
+                 dict(goarch="arm64"), "GOARCH=arm64"),
             ]
-            for index, (label, extra, identity_kwargs, build_token, probe_token) in enumerate(variants, start=2):
+            for index, (label, extra, identity_kwargs, build_token) in enumerate(variants, start=2):
                 with self.subTest(changed=label):
                     w = root / f"attempt-{index}"
                     log = root / f"docker-{index}.log"
