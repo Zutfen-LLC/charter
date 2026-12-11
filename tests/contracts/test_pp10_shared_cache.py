@@ -136,6 +136,22 @@ class PP10SharedCacheTests(unittest.TestCase):
             return []
         return Path(docker_log).read_text().splitlines()
 
+    def cleanup_retained_script(self):
+        # The du capture (before the readback block, so cleanup_exit
+        # reflects a partial measurement) plus the appends after it,
+        # extracted verbatim from cleanup() and run standalone.
+        capture = segment(
+            "  retained_attempt_bytes_partial=0\n",
+            "\n  # Failed inventories are unknown")
+        appends = segment(
+            '  if [ -n "$retained_bytes" ]; then',
+            "\n  if ! preserve_attempt")
+        return (
+            "set -euo pipefail\ncleanup_failed=0\n"
+            + capture + "\n" + appends
+            + '\nprintf "cleanup_failed=%s\\n" "$cleanup_failed"\n'
+        )
+
     # ---- env overrides / shared-root custody --------------------------
 
     def test_env_override_defaults(self):
@@ -353,6 +369,69 @@ class PP10SharedCacheTests(unittest.TestCase):
             self.assertTrue(quarantined.is_symlink())
             self.assertEqual(os.readlink(quarantined), str(external))
 
+    def test_publish_sweeps_stale_tmp_files_under_flock(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
+            root = Path(temporary)
+            w = root / "attempt"
+            docker_log = root / "docker.log"
+            env, bin_dir = self.publish_fixture(root, w, docker_log)
+            # Stale PID-named temps from killed/failed prior publishes.
+            stale_build = bin_dir / ".charter-ac-build-999999.tmp"
+            stale_build.write_bytes(b"stale-build\n")
+            stale_pointer = bin_dir / f".charter-ac-{HEAD}.sha256.tmp-999999"
+            stale_pointer.write_bytes(b"stale-pointer\n")
+            # The sweep patterns are named explicitly in the publish path,
+            # after the flock is taken.
+            self.assertIn('rm -f "$BIN_DIR"/.charter-ac-build-*.tmp', SOURCE)
+            self.assertIn('"$BIN_DIR"/.charter-ac-"$HEAD".sha256.tmp-*', SOURCE)
+            i_flock = SOURCE.index("flock 9")
+            i_sweep = SOURCE.index('rm -f "$BIN_DIR"/.charter-ac-build-*.tmp')
+            self.assertLess(i_flock, i_sweep)
+            self.assertLess(i_sweep, SOURCE.index('if [ -f "$POINTER_FILE" ]'))
+            result = self.run_publish(env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse(stale_build.exists(), "stale build tmp was not swept")
+            self.assertFalse(stale_pointer.exists(), "stale pointer tmp was not swept")
+            self.assertEqual(list(bin_dir.glob(".charter-ac-build-*.tmp")), [])
+            store = bin_dir / f"charter-ac-{BINARY_SHA256}"
+            self.assertEqual(store.read_bytes(), BINARY_CONTENT.encode())
+            self.assertEqual(
+                (bin_dir / f".charter-ac-{HEAD}.sha256").read_text().strip(), BINARY_SHA256)
+            self.assertEqual(len(self.docker_calls(docker_log)), 1)
+
+    def test_publish_quarantines_pointer_directory_and_rebuilds(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
+            root = Path(temporary)
+            w = root / "attempt"
+            docker_log = root / "docker.log"
+            env, bin_dir = self.publish_fixture(root, w, docker_log)
+            pointer = bin_dir / f".charter-ac-{HEAD}.sha256"
+            pointer.mkdir()
+            (pointer / "nested-marker").write_text("x\n")
+            # Renamed aside to the existing .corrupt quarantine naming,
+            # before the pointer publish rename — never mv-into the dir.
+            self.assertIn('mv "$POINTER_FILE" "$POINTER_FILE.corrupt"', SOURCE)
+            i_guard = SOURCE.index('mv "$POINTER_FILE" "$POINTER_FILE.corrupt"')
+            i_publish = SOURCE.index(
+                'mv "$BIN_DIR/.charter-ac-$HEAD.sha256.tmp-$$" "$POINTER_FILE"')
+            self.assertLess(i_guard, i_publish)
+            result = self.run_publish(env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("pointer is not a regular file; quarantining", result.stderr)
+            # Rebuild proceeded and recorded a fresh regular pointer.
+            self.assertEqual(len(self.docker_calls(docker_log)), 1)
+            self.assertTrue(pointer.is_file())
+            self.assertFalse(pointer.is_symlink())
+            self.assertEqual(pointer.read_text().strip(), BINARY_SHA256)
+            # The directory was renamed aside intact, not used as a nest.
+            quarantined = bin_dir / f".charter-ac-{HEAD}.sha256.corrupt"
+            self.assertTrue(quarantined.is_dir())
+            self.assertEqual((quarantined / "nested-marker").read_text(), "x\n")
+            self.assertEqual(list(quarantined.glob(".charter-ac-*.tmp-*")), [])
+            store = bin_dir / f"charter-ac-{BINARY_SHA256}"
+            self.assertEqual(store.read_bytes(), BINARY_CONTENT.encode())
+            self.assertEqual((w / "out" / "charter-ac").read_bytes(), BINARY_CONTENT.encode())
+
     # ---- EXDEV fallback + sha-verify-before-AC-start ------------------
 
     def test_exdev_fallback_records_copy_exdev(self):
@@ -490,12 +569,18 @@ class PP10SharedCacheTests(unittest.TestCase):
 
     def test_cleanup_records_retained_attempt_bytes_before_preserve(self):
         cleanup = segment("cleanup() {", "\ntrap cleanup EXIT")
-        i_retained = cleanup.index("retained_attempt_bytes=")
-        self.assertLess(cleanup.index('} > "$W/out/cleanup-readback.txt"'), i_retained)
-        self.assertLess(i_retained, cleanup.index("if ! preserve_attempt"))
-        line = next(line.strip() for line in SOURCE.splitlines() if "retained_attempt_bytes=" in line)
-        self.assertIn('du -sb "$W"', line)
-        self.assertIn('cleanup-readback.txt', line)
+        # Capture first (before the readback block writes cleanup_exit, so
+        # a du failure is recorded there), then append after the block and
+        # before preserve_attempt.
+        i_capture = cleanup.index('retained_bytes=$(du -sb "$W"')
+        i_block_end = cleanup.index('} > "$W/out/cleanup-readback.txt"')
+        i_retained = cleanup.index("printf 'retained_attempt_bytes=%s\\n'")
+        i_partial = cleanup.index("printf 'retained_attempt_bytes_partial=1\\n'")
+        self.assertLess(i_capture, i_block_end)
+        self.assertLess(i_block_end, i_retained)
+        self.assertLess(i_retained, i_partial)
+        self.assertLess(i_partial, cleanup.index("if ! preserve_attempt"))
+        self.assertIn("retained_attempt_bytes_partial=0", cleanup)
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
             root = Path(temporary)
             w = root / "attempt"
@@ -505,14 +590,70 @@ class PP10SharedCacheTests(unittest.TestCase):
             expected = int(subprocess.check_output(
                 ["du", "-sb", str(w)], text=True).split("\t")[0])
             env = dict(os.environ, W=str(w))
-            result = self.run_bash(
-                "set -euo pipefail\ncleanup_failed=0\n" + line + "\n", env)
-            self.assertEqual(result.returncode, 0, result.stderr)
+            result = self.run_bash(self.cleanup_retained_script(), env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("cleanup_failed=0", result.stdout)
             lines = (w / "out" / "cleanup-readback.txt").read_text().splitlines()
-            self.assertEqual(lines[0], "preexisting")
+            self.assertEqual(lines, ["preexisting", f"retained_attempt_bytes={expected}"])
             match = re.fullmatch(r"retained_attempt_bytes=(\d+)", lines[-1])
             self.assertIsNotNone(match, lines)
             self.assertEqual(int(match.group(1)), expected)
+            self.assertNotIn("retained_attempt_bytes_partial=1", lines)
+
+    def test_cleanup_du_failure_records_partial_and_cleanup_failed(self):
+        # Fake du: partial-value arm prints a real (partial) total then
+        # exits nonzero; empty arm prints nothing and exits nonzero.
+        # Neither may mask the failure: partial=1, cleanup_failed=1, and
+        # the real value (when produced) is emitted — never empty.
+        cases = [
+            (
+                "partial-value",
+                "#!/bin/sh\n"
+                "printf '4096\\t%s\\n' \"$2\"\n"
+                "printf 'du: cannot read directory: Permission denied\\n' >&2\n"
+                "exit 1\n",
+                ["preexisting", "retained_attempt_bytes=4096",
+                 "retained_attempt_bytes_partial=1"],
+            ),
+            (
+                "empty",
+                "#!/bin/sh\n"
+                "printf 'du: cannot read directory: Permission denied\\n' >&2\n"
+                "exit 1\n",
+                ["preexisting", "retained_attempt_bytes_partial=1"],
+            ),
+        ]
+        for label, fake_du, expected_lines in cases:
+            with self.subTest(kind=label), tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
+                root = Path(temporary)
+                w = root / "attempt"
+                (w / "out").mkdir(parents=True)
+                (w / "out" / "data.bin").write_bytes(b"x" * 1234)
+                (w / "out" / "cleanup-readback.txt").write_text("preexisting\n")
+                fakebin = root / "fakebin"
+                fakebin.mkdir()
+                du = fakebin / "du"
+                du.write_text(fake_du)
+                du.chmod(0o755)
+                env = dict(os.environ)
+                env.update(W=str(w), PATH=f"{fakebin}:{os.environ['PATH']}")
+                result = self.run_bash(self.cleanup_retained_script(), env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                # cleanup_failed recorded (printed by the harness after
+                # the extracted capture+appends), partial line appended.
+                self.assertIn("cleanup_failed=1", result.stdout)
+                lines = (w / "out" / "cleanup-readback.txt").read_text().splitlines()
+                self.assertEqual(lines, expected_lines)
+                self.assertIn("retained_attempt_bytes_partial=1", lines)
+                retained = [
+                    line for line in lines
+                    if re.fullmatch(r"retained_attempt_bytes=(\d+)", line)
+                ]
+                if label == "partial-value":
+                    # Real value emitted, not a fabricated 1 or empty.
+                    self.assertEqual(retained, ["retained_attempt_bytes=4096"])
+                else:
+                    self.assertEqual(retained, [])
 
     def test_no_build_cache_references_remain(self):
         self.assertNotIn("build-cache", SOURCE)

@@ -211,7 +211,7 @@ PY
   return 0
 }
 cleanup() {
-  local rc=$? cleanup_failed=0 resource label inventory
+  local rc=$? cleanup_failed=0 resource label inventory retained_bytes retained_attempt_bytes_partial
   trap - EXIT
   for resource in "$GO" "$AC" "$PGA" "$PGB"; do
     if [ "$(docker inspect -f '{{ index .Config.Labels "pp10-run" }}' "$resource" 2>/dev/null || true)" = "$RUN_ID" ]; then
@@ -239,6 +239,15 @@ cleanup() {
       cleanup_failed=1
     fi
   fi
+  # Measure retained bytes before writing the readback so a du failure
+  # (unreadable docker-cp trees) sets cleanup_failed before cleanup_exit
+  # is recorded. Capturing into a variable propagates the pipeline status
+  # under pipefail; printf of a command substitution did not.
+  retained_attempt_bytes_partial=0
+  if ! retained_bytes=$(du -sb "$W" | cut -f1); then
+    cleanup_failed=1
+    retained_attempt_bytes_partial=1
+  fi
   # Failed inventories are unknown, not proof of absence.
   {
     printf 'run=%s\nprimary_exit=%s\n' "$RUN_ID" "$rc"
@@ -256,7 +265,12 @@ cleanup() {
     fi
     printf 'cleanup_exit=%s\n' "$cleanup_failed"
   } > "$W/out/cleanup-readback.txt" || cleanup_failed=1
-  printf 'retained_attempt_bytes=%s\n' "$(du -sb "$W" | cut -f1)" >>"$W/out/cleanup-readback.txt" || cleanup_failed=1
+  if [ -n "$retained_bytes" ]; then
+    printf 'retained_attempt_bytes=%s\n' "$retained_bytes" >>"$W/out/cleanup-readback.txt" || cleanup_failed=1
+  fi
+  if [ "$retained_attempt_bytes_partial" = 1 ]; then
+    printf 'retained_attempt_bytes_partial=1\n' >>"$W/out/cleanup-readback.txt" || cleanup_failed=1
+  fi
   if ! preserve_attempt; then
     printf '[drill] failed to preserve attempt %s\n' "$RUN_ID" >&2
     cleanup_failed=1
@@ -595,6 +609,21 @@ POINTER_FILE="$BIN_DIR/.charter-ac-$HEAD.sha256"
 # built so a later run at the same HEAD can verify and reuse it.
 exec 9>"$BIN_DIR/.charter-ac-$HEAD.lock"
 flock 9
+# Under the publish flock, any temp matching the publish naming patterns
+# left in BIN_DIR is stale (its PID-named builder is gone; a live builder
+# would hold this flock): sweep build and per-HEAD pointer temps left by
+# killed/failed publishes so they cannot accumulate in the shared store.
+rm -f "$BIN_DIR"/.charter-ac-build-*.tmp "$BIN_DIR"/.charter-ac-"$HEAD".sha256.tmp-*
+# A non-regular per-HEAD pointer (e.g. a directory) would make the publish
+# rename move the pointer temp inside it instead of replacing the pointer,
+# so every run would rebuild. Quarantine it aside under the existing
+# .corrupt naming; the rebuild below writes a fresh regular pointer.
+if [ -e "$POINTER_FILE" ] || [ -L "$POINTER_FILE" ]; then
+  if [ -L "$POINTER_FILE" ] || [ ! -f "$POINTER_FILE" ]; then
+    printf '[drill] shared charter-ac pointer is not a regular file; quarantining: %s\n' "$POINTER_FILE" >&2
+    mv "$POINTER_FILE" "$POINTER_FILE.corrupt"
+  fi
+fi
 if [ -f "$POINTER_FILE" ] && [ ! -L "$POINTER_FILE" ]; then
   RECORDED_SHA256=$(tr -d '[:space:]' <"$POINTER_FILE" || true)
   if [[ $RECORDED_SHA256 =~ ^[0-9a-f]{64}$ ]] && [ -f "$BIN_DIR/charter-ac-$RECORDED_SHA256" ] && [ ! -L "$BIN_DIR/charter-ac-$RECORDED_SHA256" ]; then
