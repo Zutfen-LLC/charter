@@ -1,6 +1,7 @@
 #!/bin/bash
 # Run from the source tree under the caller's provisioned, isolated environment.
 # Usage: bash scripts/pp10-ci-mirror.sh NEW_EVIDENCE_DIR
+# External disposable PostgreSQL: provision CHARTER_TEST_DATABASE_URL with scripts/disposable-postgres.sh (see docs/disposable-postgres.md); this script creates no database of its own.
 set -uo pipefail
 umask 077
 if [ "$#" -ne 1 ] || [ -e "$1" ]; then echo 'supply a new evidence directory' >&2; exit 2; fi
