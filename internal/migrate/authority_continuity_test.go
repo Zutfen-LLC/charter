@@ -85,7 +85,7 @@ func TestSyntheticAuthorityContinuityMigration(t *testing.T) {
    (SELECT jsonb_agg(to_jsonb(m)-'authority_position'-'authority_digest' ORDER BY id) FROM synthetic_membership_audit m WHERE actor_id=$1),
    (SELECT jsonb_agg(version ORDER BY version) FROM schema_migrations WHERE version<$2),
    (SELECT jsonb_agg(jsonb_build_array(relname,`+continuityOrdinaryACL+`) ORDER BY relname) FROM pg_class WHERE relnamespace=current_schema()::regnamespace
-     AND relname NOT LIKE 'synthetic_%' AND relname NOT IN ('instance','users','projects','tenants','retention_policies','matter_hold_epochs','holds','hold_custodians','retention_items','tenant_protection','hold_version_claims','disposal_plans','scoped_exports','tenant_roles','identities'))
+     AND relname NOT LIKE 'synthetic_%' AND relname NOT IN ('instance','users','projects','tenants','retention_policies','matter_hold_epochs','holds','hold_custodians','retention_items','tenant_protection','hold_version_claims','disposal_plans','scoped_exports'))
    )::text`, user, authorityNext).Scan(&raw))
 		return raw
 	}

@@ -21,14 +21,14 @@ import (
 // grants to charter_records_app; those relations/grants are excluded from
 // the predecessor snapshots and pinned by
 // TestRC4ARecordsCredentialMigration instead.
-const continuityOrdinaryACL = `CASE WHEN relname IN ('tenant_roles','audit_log','audit_log_id_seq') THEN (
+const continuityOrdinaryACL = `CASE WHEN relname IN ('tenant_roles','identities','audit_log','audit_log_id_seq') THEN (
  SELECT coalesce(jsonb_agg(jsonb_build_array(a.grantor::regrole::text,coalesce(g.rolname,'PUBLIC'),a.privilege_type,a.is_grantable)
  ORDER BY a.grantor,coalesce(g.rolname,'PUBLIC'),a.privilege_type,a.is_grantable),'[]'::jsonb)::text
  FROM aclexplode(coalesce(relacl,acldefault(CASE WHEN relkind='S' THEN 'S'::"char" ELSE 'r'::"char" END,relowner))) a LEFT JOIN pg_roles g ON g.oid=a.grantee
  WHERE NOT ((coalesce(g.rolname,'PUBLIC')='charter_synthetic_recovery' AND NOT a.is_grantable AND (
    (relname='tenant_roles' AND a.privilege_type='SELECT') OR
    (relname='audit_log' AND a.privilege_type='INSERT') OR
-   (relname='audit_log_id_seq' AND a.privilege_type='USAGE'))) OR coalesce(g.rolname,'PUBLIC')='charter_records_app')
+   (relname='audit_log_id_seq' AND a.privilege_type='USAGE'))) OR coalesce(g.rolname,'PUBLIC')='charter_records_app' OR (coalesce(g.rolname,'PUBLIC')='charter_workspace_app' AND relname IN ('tenants','users','identities','tenant_roles') AND a.privilege_type IN ('INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER')))
  ) ELSE relacl::text END`
 
 func assertGoverningTenantRoleReadOnly(t *testing.T, db *pgxpool.Pool) {
