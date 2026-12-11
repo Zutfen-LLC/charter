@@ -106,7 +106,7 @@ def prepare(repo, head, base, run_id, password):
     private.mkdir(mode=0o700)
     acstore.mkdir(mode=0o700)
     source.mkdir(mode=0o700)
-    for name in ["markers", "public", "out", "snaps", "build-cache", "client-tls"]:
+    for name in ["markers", "public", "out", "snaps", "build-home", "client-tls"]:
         (work / name).mkdir(mode=0o700)
     (private / "tls").mkdir(mode=0o700)
     from urllib.parse import quote

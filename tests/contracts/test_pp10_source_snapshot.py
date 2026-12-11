@@ -47,6 +47,16 @@ class PP10SourceSnapshotTests(unittest.TestCase):
         self.assertEqual(manifest["producer_sha"], self.head)
         self.assertEqual(set(manifest["files"]), {"fixture.txt", "run.sh"})
 
+    def test_prepare_creates_build_home_not_build_cache(self):
+        # Charter #89: HOME is per-attempt under build-home; the shared
+        # gocache lives outside the attempt tree, so no build-cache dir.
+        work = self.create("build-home")
+        self.assertTrue((work / "build-home").is_dir())
+        self.assertEqual((work / "build-home").stat().st_mode & 0o777, 0o700)
+        self.assertFalse((work / "build-cache").exists())
+        for name in ["markers", "public", "out", "snaps", "client-tls"]:
+            self.assertTrue((work / name).is_dir(), name)
+
     def test_snapshot_tamper_missing_extra_and_mode_each_refuse(self):
         for corruption in ["bytes", "missing", "extra", "mode"]:
             with self.subTest(corruption=corruption):
