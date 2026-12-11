@@ -26,6 +26,7 @@ scripts/dev.sh down
 | Variable | Used by | Credential |
 | --- | --- | --- |
 | `CHARTER_MIGRATE_DATABASE_URL` | `charter migrate` only | schema **owner**; `serve` refuses to start if this is set |
+| `CHARTER_MIGRATE_ACK` | `charter migrate` only | comma-separated operator-gated migrations you will complete; required to apply them to an existing database (see [UPGRADING.md](../UPGRADING.md)) |
 | `CHARTER_DATABASE_URL` | `serve` | workspace login, member of `charter_workspace_app` (no privilege on evidence tables) |
 | `CHARTER_EVIDENCE_DATABASE_URL` | `serve` | evidence login, member of `charter_evidence_app` (INSERT and SELECT on evidence tables only) |
 | `CHARTER_RECORDS_DATABASE_URL` | `serve` | records login, member of `charter_records_app` (only login that may write records tables and records-role rows; required when the authenticated API is enabled) |

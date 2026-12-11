@@ -14,7 +14,10 @@ case "${1:-}" in
   up)
     docker compose up -d --wait db
     # Bootstrap only: the owner credential is used here and never by `serve`.
-    CHARTER_MIGRATE_DATABASE_URL="$URL_DEFAULT" go run ./cmd/charter migrate
+    # The acknowledgement (UPGRADING.md) only matters when upgrading a kept
+    # dev database; this script provisions every login right after migrating.
+    CHARTER_MIGRATE_ACK=0024_records_credentials \
+      CHARTER_MIGRATE_DATABASE_URL="$URL_DEFAULT" go run ./cmd/charter migrate
     # Single source for each login's credentials: the provisioned password
     # and the printed URL are built from the same variables, so they cannot
     # drift apart (RC4-a correction: the records URL previously printed the

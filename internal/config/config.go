@@ -65,9 +65,13 @@ type Config struct {
 	RecordsDatabaseURL string
 	LocalModelURL      string
 	MigrateDatabaseURL string
-	EvidenceBackend    string
-	RetentionS3        RetentionS3
-	OIDC               OIDC
+	// MigrateAck lists operator-gated migrations (see UPGRADING.md) that the
+	// operator has read and will complete; `charter migrate` refuses to apply
+	// an unlisted one to an existing database.
+	MigrateAck      string
+	EvidenceBackend string
+	RetentionS3     RetentionS3
+	OIDC            OIDC
 }
 
 func Load() Config {
@@ -79,6 +83,7 @@ func Load() Config {
 		RecordsDatabaseURL:  os.Getenv("CHARTER_RECORDS_DATABASE_URL"),
 		LocalModelURL:       os.Getenv("CHARTER_LOCAL_MODEL_URL"),
 		MigrateDatabaseURL:  os.Getenv("CHARTER_MIGRATE_DATABASE_URL"),
+		MigrateAck:          os.Getenv("CHARTER_MIGRATE_ACK"),
 		EvidenceBackend:     get("CHARTER_EVIDENCE_BACKEND", EvidenceBackendPostgresAppend),
 		RetentionS3: RetentionS3{
 			Endpoint: os.Getenv("CHARTER_S3_ENDPOINT"), Region: os.Getenv("CHARTER_S3_REGION"),

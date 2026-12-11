@@ -14,7 +14,9 @@ With the authenticated API enabled on the standard profile, a missing or unsafe 
 
 ## Upgrade from a pre-0024 database
 
-1. Run `charter migrate` (applies 0024: creates `charter_records_app`, grants the records ACL, revokes workspace records writes, installs the `tenant_roles` guard).
+The general procedure and the acknowledgement that enforces this order are in [UPGRADING.md](../UPGRADING.md#0024_records_credentials).
+
+1. Run `CHARTER_MIGRATE_ACK=0024_records_credentials charter migrate` (applies 0024: creates `charter_records_app`, grants the records ACL, revokes workspace records writes, installs the `tenant_roles` guard).
 2. Provision the records login with `scripts/provision-runtime-roles.sql` (`rec_user` / `rec_password`, or your own login name) and set `CHARTER_RECORDS_DATABASE_URL`.
 3. Deploy the new binary.
 
