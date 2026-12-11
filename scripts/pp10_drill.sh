@@ -14,6 +14,80 @@ CONTROLLER_GID=$(id -g)
 
 REPO=$(cd "$(dirname "$0")/.." && git rev-parse --show-toplevel)
 BASE_W=${PP10_DRILL_WORK:-/home/zutfen/charter-74-drill}
+SHARED="${PP10_SHARED_CACHE:-$BASE_W/shared}"
+GOCACHE_DIR="${PP10_SHARED_GOCACHE_DIR:-$SHARED/gocache}"
+BIN_DIR="${PP10_SHARED_BIN_DIR:-$SHARED/bin}"
+# Shared artifacts are reused across attempts, so their root gets the same
+# custody check as the attempt base (see owned_base in pp10_snapshot.py):
+# refuse symlinked or foreign-owned components, create owner-only, and
+# fail closed with exit 2 rather than falling back to a per-attempt cache.
+ensure_shared_root() {
+  local target=$1 current='' component remainder owner absolute=0
+  if [[ -z $target ]]; then
+    printf '[drill] refusing empty shared root\n' >&2
+    exit 2
+  fi
+  # Match owned_base (pp10_snapshot.py): lexically absolutize first, so
+  # '.'/'..' components and relative overrides resolve the same way.
+  if ! target=$(python3 -c "import os,sys; print(os.path.abspath(sys.argv[1]))" "$target"); then
+    printf '[drill] refusing shared root with unsafe component: %s\n' "$target" >&2
+    exit 2
+  fi
+  if [[ $target == /* ]]; then absolute=1; fi
+  remainder=${target#/}
+  while [[ -n $remainder ]]; do
+    if [[ $remainder == */* ]]; then
+      component=${remainder%%/*}
+      remainder=${remainder#*/}
+    else
+      component=$remainder
+      remainder=''
+    fi
+    [[ -n $component ]] || continue
+    if [[ $component == '.' || $component == '..' ]]; then
+      printf '[drill] refusing shared root with unsafe component: %s\n' "$target" >&2
+      exit 2
+    fi
+    if [[ $absolute -eq 1 ]]; then
+      current="$current/$component"
+    elif [[ -n $current ]]; then
+      current="$current/$component"
+    else
+      current=$component
+    fi
+    if [[ -L $current ]]; then
+      printf '[drill] refusing symlinked shared root: %s\n' "$current" >&2
+      exit 2
+    fi
+    if [[ -e $current && ! -d $current ]]; then
+      printf '[drill] refusing non-directory shared root: %s\n' "$current" >&2
+      exit 2
+    fi
+    if [[ -e $current ]]; then
+      owner=$(stat -c %u "$current")
+      if [[ $owner != "$CONTROLLER_UID" && $owner != "0" ]]; then
+        printf '[drill] refusing foreign-owned shared root: %s\n' "$current" >&2
+        exit 2
+      fi
+    fi
+  done
+  if [[ -z $current ]]; then
+    printf '[drill] refusing empty shared root\n' >&2
+    exit 2
+  fi
+  if ! mkdir -p -m 700 "$target"; then
+    printf '[drill] refusing unavailable shared root: %s\n' "$target" >&2
+    exit 2
+  fi
+  if [[ -L $target || ! -d $target || $(stat -c %u "$target") != "$CONTROLLER_UID" ]]; then
+    printf '[drill] refusing symlinked or foreign-owned shared root: %s\n' "$target" >&2
+    exit 2
+  fi
+  chmod 700 "$target" || { printf '[drill] refusing shared root that cannot be secured: %s\n' "$target" >&2; exit 2; }
+}
+ensure_shared_root "$SHARED"
+ensure_shared_root "$GOCACHE_DIR"
+ensure_shared_root "$BIN_DIR"
 NET=charter74drill
 PGA=drill-pgA
 PGB=drill-pgB
@@ -124,6 +198,9 @@ PY
   for file in "$W"/out/*; do
     [ -f "$file" ] || continue
     file=${file##*/}
+    # The charter-ac binary is referenced by sha256 in build-identity.json
+    # and kept once in the shared store; do not copy it per attempt.
+    if [ "$file" = "charter-ac" ]; then continue; fi
     if [ -f "$W/out/$file" ]; then
       cp -- "$W/out/$file" "$ATTEMPT_E/$file" || return 1
       chmod 600 "$ATTEMPT_E/$file" || return 1
@@ -179,6 +256,7 @@ cleanup() {
     fi
     printf 'cleanup_exit=%s\n' "$cleanup_failed"
   } > "$W/out/cleanup-readback.txt" || cleanup_failed=1
+  printf 'retained_attempt_bytes=%s\n' "$(du -sb "$W" | cut -f1)" >>"$W/out/cleanup-readback.txt" || cleanup_failed=1
   if ! preserve_attempt; then
     printf '[drill] failed to preserve attempt %s\n' "$RUN_ID" >&2
     cleanup_failed=1
@@ -503,11 +581,118 @@ PY
 
 # Build the AC binary first so the AC container can start on keygen.
 verify_source_snapshot
-docker run --rm --user "$CONTROLLER_UID:$CONTROLLER_GID" -v "$SOURCE":/src:ro -v /home/zutfen/go/pkg/mod:/mods \
-  -v "$W/out":/out -w /src -e GOTOOLCHAIN=local -e GOMODCACHE=/mods \
-  -e GOCACHE=/cache -e GOPROXY=off -e HOME=/cache \
-  -v "$W/build-cache":/cache golang:1.26-bookworm \
-  go build -o /out/charter-ac ./cmd/charter-ac
+GO_VERSION=$(docker run --rm --user "$CONTROLLER_UID:$CONTROLLER_GID" -v "$SOURCE":/src:ro -v /home/zutfen/go/pkg/mod:/mods \
+  -v "$GOCACHE_DIR":/gocache -v "$W/build-home":/build-home -w /src \
+  -e GOTOOLCHAIN=local -e GOMODCACHE=/mods -e GOCACHE=/gocache -e GOPROXY=off -e HOME=/build-home \
+  golang:1.26-bookworm go version)
+BINARY_SHA256=""
+BINARY_STORE_PATH=""
+LINK_MODE=""
+BUILD_TMP="$BIN_DIR/.charter-ac-build-$$.tmp"
+POINTER_FILE="$BIN_DIR/.charter-ac-$HEAD.sha256"
+# Publish once per HEAD under a host lock. The store object is named by
+# its sha256; the per-HEAD pointer file records which object this HEAD
+# built so a later run at the same HEAD can verify and reuse it.
+exec 9>"$BIN_DIR/.charter-ac-$HEAD.lock"
+flock 9
+if [ -f "$POINTER_FILE" ] && [ ! -L "$POINTER_FILE" ]; then
+  RECORDED_SHA256=$(tr -d '[:space:]' <"$POINTER_FILE" || true)
+  if [[ $RECORDED_SHA256 =~ ^[0-9a-f]{64}$ ]] && [ -f "$BIN_DIR/charter-ac-$RECORDED_SHA256" ] && [ ! -L "$BIN_DIR/charter-ac-$RECORDED_SHA256" ]; then
+    OBSERVED_SHA256=$(sha256sum "$BIN_DIR/charter-ac-$RECORDED_SHA256" 2>/dev/null | cut -d' ' -f1 || true)
+    if [ "$OBSERVED_SHA256" = "$RECORDED_SHA256" ]; then
+      BINARY_SHA256="$RECORDED_SHA256"
+      BINARY_STORE_PATH="$BIN_DIR/charter-ac-$BINARY_SHA256"
+      chmod 0555 "$BINARY_STORE_PATH"
+      log "charter-ac binary store hit"
+    else
+      printf '[drill] shared charter-ac object failed sha256 verification; quarantining: %s\n' "$BIN_DIR/charter-ac-$RECORDED_SHA256" >&2
+      mv "$BIN_DIR/charter-ac-$RECORDED_SHA256" "$BIN_DIR/charter-ac-$RECORDED_SHA256.corrupt"
+    fi
+  fi
+fi
+if [ -z "$BINARY_SHA256" ]; then
+  rm -f "$BUILD_TMP"
+  docker run --rm --user "$CONTROLLER_UID:$CONTROLLER_GID" -v "$SOURCE":/src:ro -v /home/zutfen/go/pkg/mod:/mods \
+    -v "$BIN_DIR":/bin-store -v "$GOCACHE_DIR":/gocache -v "$W/build-home":/build-home -w /src \
+    -e GOTOOLCHAIN=local -e GOMODCACHE=/mods -e GOCACHE=/gocache -e GOPROXY=off -e HOME=/build-home \
+    golang:1.26-bookworm \
+    go build -o "/bin-store/.charter-ac-build-$$.tmp" ./cmd/charter-ac
+  if [ ! -f "$BUILD_TMP" ] || [ -L "$BUILD_TMP" ]; then
+    printf '[drill] refusing missing charter-ac build output\n' >&2
+    exit 2
+  fi
+  chmod 0555 "$BUILD_TMP"
+  BINARY_SHA256=$(sha256sum "$BUILD_TMP" | cut -d' ' -f1)
+  BINARY_STORE_PATH="$BIN_DIR/charter-ac-$BINARY_SHA256"
+  if [ -e "$BINARY_STORE_PATH" ] || [ -L "$BINARY_STORE_PATH" ]; then
+    EXISTING_SHA256=''
+    if [ -f "$BINARY_STORE_PATH" ] && [ ! -L "$BINARY_STORE_PATH" ]; then
+      EXISTING_SHA256=$(sha256sum "$BINARY_STORE_PATH" 2>/dev/null | cut -d' ' -f1 || true)
+    fi
+    if [ "$EXISTING_SHA256" = "$BINARY_SHA256" ]; then
+      chmod 0555 "$BINARY_STORE_PATH"
+      rm -f "$BUILD_TMP"
+    else
+      printf '[drill] shared charter-ac object failed sha256 verification; quarantining: %s\n' "$BINARY_STORE_PATH" >&2
+      mv "$BINARY_STORE_PATH" "$BINARY_STORE_PATH.corrupt"
+      mv "$BUILD_TMP" "$BINARY_STORE_PATH"
+    fi
+  else
+    mv "$BUILD_TMP" "$BINARY_STORE_PATH"
+  fi
+  printf '%s\n' "$BINARY_SHA256" >"$BIN_DIR/.charter-ac-$HEAD.sha256.tmp-$$"
+  mv "$BIN_DIR/.charter-ac-$HEAD.sha256.tmp-$$" "$POINTER_FILE"
+fi
+if [ -e "$W/out/charter-ac" ] || [ -L "$W/out/charter-ac" ]; then
+  printf '[drill] refusing pre-existing charter-ac linked path\n' >&2
+  exit 2
+fi
+if LINK_OUTPUT=$(ln "$BINARY_STORE_PATH" "$W/out/charter-ac" 2>&1); then
+  LINK_MODE=hardlink
+else
+  case "$LINK_OUTPUT" in
+    *"Invalid cross-device link"*|*"Operation not permitted"*|*EXDEV*|*EPERM*)
+      cp -- "$BINARY_STORE_PATH" "$W/out/charter-ac"
+      chmod 0555 "$W/out/charter-ac"
+      LINK_MODE=copy-exdev
+      ;;
+    *)
+      printf '[drill] refusing charter-ac link failure: %s\n' "$LINK_OUTPUT" >&2
+      exit 2
+      ;;
+  esac
+fi
+LINKED_SHA256=$(sha256sum "$W/out/charter-ac" | cut -d' ' -f1)
+if [ "$LINKED_SHA256" != "$BINARY_SHA256" ]; then
+  printf '[drill] refusing unverified charter-ac linked path\n' >&2
+  exit 2
+fi
+BINARY_BYTES=$(stat -c %s "$BINARY_STORE_PATH")
+flock -u 9
+exec 9>&-
+TREE_OID=$(git -C "$REPO" rev-parse "$HEAD^{tree}")
+python3 - "$W/out/build-identity.json" "$HEAD" "$TREE_OID" "$GO_VERSION" "$BINARY_SHA256" "$BINARY_BYTES" "$BINARY_STORE_PATH" "$LINK_MODE" "$GOCACHE_DIR" "$SHARED" <<'PY'
+import json
+import sys
+
+path, producer_sha, tree_oid, go_version, binary_sha256, binary_bytes, binary_store_path, link_mode, gocache_root, shared_root = sys.argv[1:]
+receipt = {
+    "schema": "pp10-build-identity-v1",
+    "producer_sha": producer_sha,
+    "tree_oid": tree_oid,
+    "go_version": go_version,
+    "binary_sha256": binary_sha256,
+    "binary_bytes": int(binary_bytes),
+    "binary_store_path": binary_store_path,
+    "link_mode": link_mode,
+    "gocache_root": gocache_root,
+    "shared_root": shared_root,
+    "build_cache": "shared-reference-not-copied",
+}
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+PY
+chmod 600 "$W/out/build-identity.json"
 log "charter-ac binary built"
 
 # Only the drill test runs by default; the in-process matrix is executed
@@ -520,9 +705,10 @@ fi
 verify_source_snapshot
 OWN_GO=1
 docker run --rm --user "$CONTROLLER_UID:$CONTROLLER_GID" --name "$GO" --label "pp10-run=$RUN_ID" --network "$NET" \
-  -v "$SOURCE":/src:ro -v /home/zutfen/go/pkg/mod:/mods -v "$W/build-cache":/cache \
+  -v "$SOURCE":/src:ro -v /home/zutfen/go/pkg/mod:/mods -v "$GOCACHE_DIR":/gocache \
+  -v "$W/build-home":/build-home \
   -v "$W":/work -v "$W/client-tls":/tls:ro -w /src \
-  -e GOTOOLCHAIN=local -e GOMODCACHE=/mods -e GOCACHE=/cache -e GOPROXY=off -e HOME=/cache \
+  -e GOTOOLCHAIN=local -e GOMODCACHE=/mods -e GOCACHE=/gocache -e GOPROXY=off -e HOME=/build-home \
   --env-file "$W/test.env" \
   -e "PP10_DRILL_AC_URL=https://ac:9091" \
   -e "PP10_DRILL_STORE=/work/public" \

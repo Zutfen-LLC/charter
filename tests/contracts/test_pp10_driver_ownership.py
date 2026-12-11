@@ -21,6 +21,16 @@ class PP10DriverOwnershipTests(unittest.TestCase):
             with self.subTest(consumer=name):
                 self.assertIn('--user "$CONTROLLER_UID:$CONTROLLER_GID"', block)
                 self.assertIn('"$SOURCE":/src:ro', block)
+                # Charter #89: both Go consumers share the gocache and keep
+                # HOME per-attempt; no per-attempt build-cache copy remains.
+                self.assertIn('-v "$GOCACHE_DIR":/gocache', block)
+                self.assertIn('-v "$W/build-home":/build-home', block)
+                self.assertIn('-e GOCACHE=/gocache', block)
+                self.assertIn('-e HOME=/build-home', block)
+                self.assertIn('GOMODCACHE=/mods', block)
+                self.assertNotIn('build-cache', block)
+                self.assertNotIn('GOCACHE=/cache', block)
+                self.assertNotIn('HOME=/cache', block)
 
     def test_failed_real_marker_parser_never_acknowledges_or_provisions(self):
         source = SCRIPT.read_text()
