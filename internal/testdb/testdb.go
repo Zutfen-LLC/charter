@@ -130,10 +130,20 @@ func Runtime(t *testing.T, owner *pgxpool.Pool) Creds {
 		if err := owner.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname=$1)`, member).Scan(&grpExists); err != nil {
 			t.Fatal(err)
 		}
-		if grpExists {
-			if _, err := owner.Exec(ctx, `GRANT `+member+` TO `+role); err != nil {
-				t.Fatal(err)
+		if !grpExists {
+			// Only the records group may be absent: it is created by
+			// migration 0024, and predecessor-only schemas (exact-0023
+			// upgrade tests) legitimately lack it. Every other serving
+			// group missing means the schema is not migrated far enough
+			// for Runtime; fail loudly instead of returning a login with
+			// no membership (RC4-a correction, TestRuntimeGroupGuards).
+			if !missingGroupTolerated(member) {
+				t.Fatalf("serving group %s does not exist: schema is not migrated far enough for testdb.Runtime", member)
 			}
+			continue
+		}
+		if _, err := owner.Exec(ctx, `GRANT `+member+` TO `+role); err != nil {
+			t.Fatal(err)
 		}
 	}
 	mk := func(role string) (string, *pgxpool.Pool) {
@@ -168,4 +178,15 @@ func Runtime(t *testing.T, owner *pgxpool.Pool) Creds {
 		}
 	})
 	return c
+}
+
+// missingGroupTolerated reports whether Runtime may skip adding a login to
+// a serving group that does not exist in this cluster. Only the records
+// group (created by migration 0024) qualifies; workspace and evidence
+// groups (0005/0003) must exist before Runtime is usable. Kept pure so the
+// decision is unit-testable: the groups are cluster-wide, so their absence
+// cannot be staged against a shared test cluster (predecessor schemas on
+// the same cluster still see groups created by other schemas).
+func missingGroupTolerated(group string) bool {
+	return group == "charter_records_app"
 }

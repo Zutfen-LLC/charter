@@ -3,6 +3,8 @@ package migrate_test
 import (
 	"context"
 	"io/fs"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/Zutfen-LLC/charter/internal/migrate"
@@ -95,6 +97,7 @@ func TestRC4ARecordsCredentialMigration(t *testing.T) {
 		return raw
 	}
 	before := snapshot()
+	aclBefore := rc4aACLInventory(t, ctx, pool)
 
 	applied, err = migrate.Up(ctx, pool)
 	must(err)
@@ -104,6 +107,10 @@ func TestRC4ARecordsCredentialMigration(t *testing.T) {
 	if snapshot() != before {
 		t.Fatal("0024 changed predecessor data or ledger")
 	}
+	// Full ACL delta over the nine tables (owner entries excluded: owners
+	// hold implicit privileges no grant/revoke in 0024 touches): the delta
+	// must equal exactly the documented 0024 grants/revokes, nothing else.
+	assertRC4AACLDelta(t, aclBefore, rc4aACLInventory(t, ctx, pool))
 	assertRC4ACatalog(t, ctx, pool)
 
 	// Second run is a no-op.
@@ -183,4 +190,136 @@ func assertRC4ACatalog(t *testing.T, ctx context.Context, db *pgxpool.Pool) {
 			t.Errorf("%s: got %v want %v", c.name, got, c.want)
 		}
 	}
+}
+
+// rc4aACLInventory snapshots every non-owner table- and column-level
+// privilege on the nine records tables as a set of canonical lines:
+// "T|<table>|<grantee>|<privilege>|<grantable>" and
+// "C|<table>.<column>|<grantee>|<privilege>|<grantable>".
+// NULL relacl yields the owner's implicit default set; the owner grantee is
+// then filtered out, as 0024 neither grants nor revokes owner privileges.
+func rc4aACLInventory(t *testing.T, ctx context.Context, db *pgxpool.Pool) map[string]bool {
+	t.Helper()
+	out := map[string]bool{}
+	scan := func(query string) {
+		t.Helper()
+		rows, err := db.Query(ctx, query, rc4aNine)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var line string
+			if err := rows.Scan(&line); err != nil {
+				t.Fatal(err)
+			}
+			out[line] = true
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scan(`SELECT 'T|' || c.relname || '|' ||
+			CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(a.grantee) END ||
+			'|' || a.privilege_type || '|' || a.is_grantable
+		FROM pg_catalog.pg_class c
+		CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(c.relacl, pg_catalog.acldefault('r', c.relowner))) a
+		WHERE c.relnamespace = pg_catalog.current_schema()::pg_catalog.regnamespace
+			AND c.relname = ANY($1) AND a.grantee <> c.relowner`)
+	scan(`SELECT 'C|' || c.relname || '.' || att.attname || '|' ||
+			CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(a.grantee) END ||
+			'|' || a.privilege_type || '|' || a.is_grantable
+		FROM pg_catalog.pg_class c
+		JOIN pg_catalog.pg_attribute att ON att.attrelid = c.oid AND att.attnum > 0 AND NOT att.attisdropped
+		CROSS JOIN LATERAL pg_catalog.aclexplode(att.attacl) a
+		WHERE c.relnamespace = pg_catalog.current_schema()::pg_catalog.regnamespace
+			AND c.relname = ANY($1) AND att.attacl IS NOT NULL AND a.grantee <> c.relowner`)
+	return out
+}
+
+// rc4aDocumentedGrants is the exact 0024 grant set from the records SQL
+// audit (docs/runtime-protection.md): table SELECT on the nine tables,
+// column INSERT/UPDATE where internal/records writes, table DELETE only
+// where it deletes.
+var rc4aDocumentedGrants = []struct {
+	table       string
+	insert, upd []string
+	delete      bool
+}{
+	{"retention_policies", []string{"tenant_id", "retention_seconds", "grace_seconds", "set_by"}, []string{"retention_seconds", "grace_seconds", "set_by", "set_at"}, false},
+	{"matter_hold_epochs", []string{"tenant_id", "matter_id", "epoch"}, []string{"epoch"}, false},
+	{"holds", []string{"id", "tenant_id", "matter_id", "reason", "window_start", "window_end", "state", "epoch", "placed_by", "idempotency_key", "report"},
+		[]string{"state", "effective_at", "report", "release_epoch", "released_by", "released_at", "release_reason", "window_start", "window_end", "reason", "epoch"}, false},
+	{"hold_custodians", []string{"hold_id", "tenant_id", "custodian_id"}, nil, true},
+	{"retention_items", []string{"tenant_id", "turn_id", "matter_id", "project_id", "custodian_id", "recorded_at", "retention_expires_at", "state"},
+		[]string{"state", "observed_epoch", "pending_since", "tombstoned_at", "sweep_by", "purged_at", "purge_by"}, false},
+	{"tenant_protection", []string{"tenant_id"}, []string{"fenced_at"}, false},
+	{"hold_version_claims", []string{"tenant_id", "hold_id", "key", "version", "state"}, []string{"state", "verified_at"}, true},
+	{"disposal_plans", []string{"tenant_id", "turn_id", "key", "version", "disposition", "plan_epoch"}, []string{"disposition"}, true},
+	{"scoped_exports", []string{"id", "tenant_id", "request_key", "project_id", "matter_id", "requester_id", "request_bytes", "request_digest", "custodian_ids", "window_start", "window_end", "reason", "snapshot_bytes", "snapshot_digest", "requester_role", "requester_grant_at", "state"},
+		[]string{"approver_id", "approver_role", "approved_at", "approver_grant_at", "state", "attempt_token", "lease_until", "package_bytes", "manifest_digest", "expires_at"}, false},
+}
+
+func assertRC4AACLDelta(t *testing.T, before, after map[string]bool) {
+	t.Helper()
+	// Sanity: the predecessor snapshot must contain the workspace writes
+	// 0024 revokes, or the delta assertion below would be vacuous.
+	if !before["T|holds|charter_workspace_app|INSERT|false"] {
+		t.Fatal("predecessor inventory lacks workspace INSERT on holds; snapshot vacuous")
+	}
+	wantAdded := map[string]bool{}
+	wantRemoved := map[string]bool{}
+	for _, g := range rc4aDocumentedGrants {
+		wantAdded["T|"+g.table+"|charter_records_app|SELECT|false"] = true
+		if g.delete {
+			wantAdded["T|"+g.table+"|charter_records_app|DELETE|false"] = true
+		}
+		for _, col := range g.insert {
+			wantAdded["C|"+g.table+"."+col+"|charter_records_app|INSERT|false"] = true
+		}
+		for _, col := range g.upd {
+			wantAdded["C|"+g.table+"."+col+"|charter_records_app|UPDATE|false"] = true
+		}
+	}
+	for line := range before {
+		f := strings.Split(line, "|")
+		if len(f) != 5 || f[0] != "T" {
+			continue
+		}
+		// 0024 revokes workspace writes (SELECT kept) and every PUBLIC
+		// privilege on the nine tables; nothing else may be removed.
+		switch {
+		case f[2] == "charter_workspace_app" && slices.Contains([]string{"INSERT", "UPDATE", "DELETE", "TRUNCATE"}, f[3]):
+			wantRemoved[line] = true
+		case f[2] == "PUBLIC":
+			wantRemoved[line] = true
+		}
+	}
+	diff := func(want, got map[string]bool, what string) {
+		t.Helper()
+		for line := range want {
+			if !got[line] {
+				t.Errorf("missing expected %s line: %s", what, line)
+			}
+		}
+		for line := range got {
+			if !want[line] {
+				t.Errorf("unexpected %s line: %s", what, line)
+			}
+		}
+	}
+	added := map[string]bool{}
+	for line := range after {
+		if !before[line] {
+			added[line] = true
+		}
+	}
+	removed := map[string]bool{}
+	for line := range before {
+		if !after[line] {
+			removed[line] = true
+		}
+	}
+	diff(wantAdded, added, "added ACL")
+	diff(wantRemoved, removed, "removed ACL")
 }

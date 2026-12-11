@@ -15,16 +15,37 @@ case "${1:-}" in
     docker compose up -d --wait db
     # Bootstrap only: the owner credential is used here and never by `serve`.
     CHARTER_MIGRATE_DATABASE_URL="$URL_DEFAULT" go run ./cmd/charter migrate
+    # Single source for each login's credentials: the provisioned password
+    # and the printed URL are built from the same variables, so they cannot
+    # drift apart (RC4-a correction: the records URL previously printed the
+    # evidence password).
+    ws_user=${WS_USER:-charter_ws}; ws_password=${WS_PASSWORD:-charter-ws-dev-only}
+    ev_user=${EV_USER:-charter_ev}; ev_password=${EV_PASSWORD:-charter-ev-dev-only}
+    rec_user=${REC_USER:-charter_rec}; rec_password=${REC_PASSWORD:-charter-rec-dev-only}
     docker compose exec -T db psql -q -U charter -d charter \
-      -v ws_user=charter_ws -v ws_password=charter-ws-dev-only \
-      -v ev_user=charter_ev -v ev_password=charter-ev-dev-only \
-      -v rec_user=charter_rec -v rec_password=charter-rec-dev-only \
+      -v ws_user="$ws_user" -v ws_password="$ws_password" \
+      -v ev_user="$ev_user" -v ev_password="$ev_password" \
+      -v rec_user="$rec_user" -v rec_password="$rec_password" \
       < scripts/provision-runtime-roles.sql
-    cat <<'EOT'
+    export CHARTER_DATABASE_URL="postgres://$ws_user:$ws_password@127.0.0.1:55432/charter?sslmode=disable"
+    export CHARTER_EVIDENCE_DATABASE_URL="postgres://$ev_user:$ev_password@127.0.0.1:55432/charter?sslmode=disable"
+    export CHARTER_RECORDS_DATABASE_URL="postgres://$rec_user:$rec_password@127.0.0.1:55432/charter?sslmode=disable"
+    # Prove every printed credential actually authenticates. The check runs
+    # inside the db container against its eth0 address (not loopback, whose
+    # trust rule would mask a wrong password) on the container port (5432);
+    # the credentials themselves are exactly the printed ones.
+    db_ip=$(docker compose exec -T db hostname -i | awk '{print $1}')
+    [ -n "$db_ip" ] || { echo "cannot determine db container address for credential check" >&2; exit 1; }
+    for v in CHARTER_DATABASE_URL CHARTER_EVIDENCE_DATABASE_URL CHARTER_RECORDS_DATABASE_URL; do
+      check_url="${!v/127.0.0.1:55432/$db_ip:5432}"
+      docker compose exec -T db psql -q -v ON_ERROR_STOP=1 -Atc "SELECT 1" "$check_url" >/dev/null \
+        || { echo "dev credential for $v does not authenticate" >&2; exit 1; }
+    done
+    cat <<EOT
 Serve with the restricted logins (never the owner):
-  export CHARTER_DATABASE_URL='postgres://charter_ws:charter-ws-dev-only@127.0.0.1:55432/charter?sslmode=disable'
-  export CHARTER_EVIDENCE_DATABASE_URL='postgres://charter_ev:charter-ev-dev-only@127.0.0.1:55432/charter?sslmode=disable'
-  export CHARTER_RECORDS_DATABASE_URL='postgres://charter_rec:charter-ev-dev-only@127.0.0.1:55432/charter?sslmode=disable'
+  export CHARTER_DATABASE_URL='$CHARTER_DATABASE_URL'
+  export CHARTER_EVIDENCE_DATABASE_URL='$CHARTER_EVIDENCE_DATABASE_URL'
+  export CHARTER_RECORDS_DATABASE_URL='$CHARTER_RECORDS_DATABASE_URL'
   go run ./cmd/charter serve
 EOT
     ;;
