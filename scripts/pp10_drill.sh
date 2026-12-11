@@ -213,6 +213,15 @@ PY
 cleanup() {
   local rc=$? cleanup_failed=0 resource label inventory retained_bytes retained_attempt_bytes_partial
   trap - EXIT
+  # Remove only this invocation's exact staging directory if one is still
+  # present (pattern-bound under BIN_DIR, mirroring
+  # cleanup_own_build_staging); residue left by a killed builder is
+  # preserved for attribution and never swept here.
+  if [ -n "${BUILD_STAGING_DIR:-}" ] && [ -d "$BUILD_STAGING_DIR" ] && [ ! -L "$BUILD_STAGING_DIR" ]; then
+    case "$BUILD_STAGING_DIR" in
+      "$BIN_DIR"/.charter-ac-staging-*) rm -rf -- "$BUILD_STAGING_DIR" ;;
+    esac
+  fi
   for resource in "$GO" "$AC" "$PGA" "$PGB"; do
     if [ "$(docker inspect -f '{{ index .Config.Labels "pp10-run" }}' "$resource" 2>/dev/null || true)" = "$RUN_ID" ]; then
       if ! docker rm -fv "$resource" >/dev/null; then
@@ -595,63 +604,197 @@ PY
 
 # Build the AC binary first so the AC container can start on keygen.
 verify_source_snapshot
-GO_VERSION=$(docker run --rm --user "$CONTROLLER_UID:$CONTROLLER_GID" -v "$SOURCE":/src:ro -v /home/zutfen/go/pkg/mod:/mods \
-  -v "$GOCACHE_DIR":/gocache -v "$W/build-home":/build-home -w /src \
-  -e GOTOOLCHAIN=local -e GOMODCACHE=/mods -e GOCACHE=/gocache -e GOPROXY=off -e HOME=/build-home \
-  golang:1.26-bookworm go version)
 BINARY_SHA256=""
 BINARY_STORE_PATH=""
 LINK_MODE=""
-BUILD_TMP="$BIN_DIR/.charter-ac-build-$$.tmp"
-POINTER_FILE="$BIN_DIR/.charter-ac-$HEAD.sha256"
-# Publish once per HEAD under a host lock. The store object is named by
-# its sha256; the per-HEAD pointer file records which object this HEAD
-# built so a later run at the same HEAD can verify and reuse it.
-exec 9>"$BIN_DIR/.charter-ac-$HEAD.lock"
-flock 9
-# Under the publish flock, any temp matching the publish naming patterns
-# left in BIN_DIR is stale (its PID-named builder is gone; a live builder
-# would hold this flock): sweep build and per-HEAD pointer temps left by
-# killed/failed publishes so they cannot accumulate in the shared store.
-rm -f "$BIN_DIR"/.charter-ac-build-*.tmp "$BIN_DIR"/.charter-ac-"$HEAD".sha256.tmp-*
-# A non-regular per-HEAD pointer (e.g. a directory) would make the publish
-# rename move the pointer temp inside it instead of replacing the pointer,
-# so every run would rebuild. Quarantine it aside under the existing
-# .corrupt naming; the rebuild below writes a fresh regular pointer.
-if [ -e "$POINTER_FILE" ] || [ -L "$POINTER_FILE" ]; then
-  if [ -L "$POINTER_FILE" ] || [ ! -f "$POINTER_FILE" ]; then
-    printf '[drill] shared charter-ac pointer is not a regular file; quarantining: %s\n' "$POINTER_FILE" >&2
-    mv "$POINTER_FILE" "$POINTER_FILE.corrupt"
-  fi
+BUILD_STAGING_DIR=""
+BUILD_TMP=""
+BUILT_SHA256=""
+VERIFIED_SHA256=""
+BUILD_IMAGE="${PP10_BUILD_IMAGE:-golang:1.26-bookworm}"
+BUILD_GOFLAGS="${PP10_BUILD_GOFLAGS:-}"
+# Resolve the complete build-input identity from the same image and
+# toolchain that will perform the build, and key cache reuse by that
+# identity (never by HEAD alone). Fail closed (exit 2) on any ambiguous
+# input so a changed image, toolchain, platform, or flag set at the same
+# commit cannot silently hit a stale cache entry.
+if [[ -z $BUILD_IMAGE || $BUILD_IMAGE == *[[:space:]]* ]]; then
+  printf '[drill] refusing ambiguous build image identity\n' >&2
+  exit 2
 fi
-if [ -f "$POINTER_FILE" ] && [ ! -L "$POINTER_FILE" ]; then
-  RECORDED_SHA256=$(tr -d '[:space:]' <"$POINTER_FILE" || true)
-  if [[ $RECORDED_SHA256 =~ ^[0-9a-f]{64}$ ]] && [ -f "$BIN_DIR/charter-ac-$RECORDED_SHA256" ] && [ ! -L "$BIN_DIR/charter-ac-$RECORDED_SHA256" ]; then
-    OBSERVED_SHA256=$(sha256sum "$BIN_DIR/charter-ac-$RECORDED_SHA256" 2>/dev/null | cut -d' ' -f1 || true)
-    if [ "$OBSERVED_SHA256" = "$RECORDED_SHA256" ]; then
-      BINARY_SHA256="$RECORDED_SHA256"
-      BINARY_STORE_PATH="$BIN_DIR/charter-ac-$BINARY_SHA256"
-      chmod 0555 "$BINARY_STORE_PATH"
-      log "charter-ac binary store hit"
-    else
-      printf '[drill] shared charter-ac object failed sha256 verification; quarantining: %s\n' "$BIN_DIR/charter-ac-$RECORDED_SHA256" >&2
-      mv "$BIN_DIR/charter-ac-$RECORDED_SHA256" "$BIN_DIR/charter-ac-$RECORDED_SHA256.corrupt"
-    fi
-  fi
-fi
-if [ -z "$BINARY_SHA256" ]; then
-  rm -f "$BUILD_TMP"
-  docker run --rm --user "$CONTROLLER_UID:$CONTROLLER_GID" -v "$SOURCE":/src:ro -v /home/zutfen/go/pkg/mod:/mods \
-    -v "$BIN_DIR":/bin-store -v "$GOCACHE_DIR":/gocache -v "$W/build-home":/build-home -w /src \
+if ! GO_VERSION=$(docker run --rm --user "$CONTROLLER_UID:$CONTROLLER_GID" -v "$SOURCE":/src:ro -v /home/zutfen/go/pkg/mod:/mods \
+    -v "$GOCACHE_DIR":/gocache -v "$W/build-home":/build-home -w /src \
     -e GOTOOLCHAIN=local -e GOMODCACHE=/mods -e GOCACHE=/gocache -e GOPROXY=off -e HOME=/build-home \
-    golang:1.26-bookworm \
-    go build -o "/bin-store/.charter-ac-build-$$.tmp" ./cmd/charter-ac
+    "$BUILD_IMAGE" go version 2>/dev/null) || [[ ! $GO_VERSION =~ ^go\ version\ go[0-9] ]]; then
+  printf '[drill] refusing unresolved Go toolchain version\n' >&2
+  exit 2
+fi
+if ! BUILD_IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$BUILD_IMAGE" 2>/dev/null) || [[ ! $BUILD_IMAGE_ID =~ ^sha256:[0-9a-f]{64}$ ]]; then
+  printf '[drill] refusing unresolved build image identity: %s\n' "$BUILD_IMAGE" >&2
+  exit 2
+fi
+if ! GO_ENV_OUTPUT=$(docker run --rm --user "$CONTROLLER_UID:$CONTROLLER_GID" -v "$SOURCE":/src:ro -v /home/zutfen/go/pkg/mod:/mods \
+    -v "$GOCACHE_DIR":/gocache -v "$W/build-home":/build-home -w /src \
+    -e GOTOOLCHAIN=local -e GOMODCACHE=/mods -e GOCACHE=/gocache -e GOPROXY=off -e HOME=/build-home \
+    "$BUILD_IMAGE" go env GOOS GOARCH CGO_ENABLED 2>/dev/null); then
+  printf '[drill] refusing unresolved Go target platform\n' >&2
+  exit 2
+fi
+mapfile -t GO_ENV_VALUES <<<"$GO_ENV_OUTPUT"
+TARGET_GOOS="${PP10_TARGET_GOOS:-${GO_ENV_VALUES[0]:-}}"
+TARGET_GOARCH="${PP10_TARGET_GOARCH:-${GO_ENV_VALUES[1]:-}}"
+CGO_ENABLED_VALUE="${GO_ENV_VALUES[2]:-}"
+TREE_OID=$(git -C "$REPO" rev-parse "$HEAD^{tree}" 2>/dev/null || true)
+if [[ ! $HEAD =~ ^[0-9a-f]{40}$ || ! $TREE_OID =~ ^[0-9a-f]{40}$ ]]; then
+  printf '[drill] refusing ambiguous build identity inputs\n' >&2
+  exit 2
+fi
+if [[ ! $TARGET_GOOS =~ ^[a-z0-9_]+$ || ! $TARGET_GOARCH =~ ^[a-z0-9_]+$ ]]; then
+  printf '[drill] refusing ambiguous build target platform\n' >&2
+  exit 2
+fi
+if [[ $CGO_ENABLED_VALUE != 0 && $CGO_ENABLED_VALUE != 1 ]]; then
+  printf '[drill] refusing ambiguous CGO setting\n' >&2
+  exit 2
+fi
+BUILD_IDENTITY_JSON=$(python3 - "$HEAD" "$TREE_OID" "$BUILD_IMAGE" "$BUILD_IMAGE_ID" "$GO_VERSION" "$TARGET_GOOS" "$TARGET_GOARCH" "$CGO_ENABLED_VALUE" "$BUILD_GOFLAGS" <<'PY' 2>/dev/null || true
+import json
+import sys
+
+identity = {
+    "schema": "charter-ac-build-inputs-v2",
+    "producer_sha": sys.argv[1],
+    "tree_oid": sys.argv[2],
+    "build_image": sys.argv[3],
+    "build_image_id": sys.argv[4],
+    "go_version": sys.argv[5],
+    "target_goos": sys.argv[6],
+    "target_goarch": sys.argv[7],
+    "cgo_enabled": int(sys.argv[8]),
+    "gotoolchain": "local",
+    "goproxy": "off",
+    "goflags": sys.argv[9],
+    "build_flags": [],
+}
+print(json.dumps(identity, sort_keys=True, separators=(",", ":")))
+PY
+)
+if [[ ! $BUILD_IDENTITY_JSON =~ ^\{.*\}$ ]]; then
+  printf '[drill] refusing malformed build identity\n' >&2
+  exit 2
+fi
+BUILD_ID=$(printf '%s' "$BUILD_IDENTITY_JSON" | sha256sum | cut -d' ' -f1)
+if [[ ! $BUILD_ID =~ ^[0-9a-f]{64}$ ]]; then
+  printf '[drill] refusing malformed build identity hash\n' >&2
+  exit 2
+fi
+POINTER_FILE="$BIN_DIR/.charter-ac-build-$BUILD_ID.sha256"
+STORE_LOCK_FILE="$BIN_DIR/.charter-ac-store.lock"
+# Echo the stored binary sha only when this identity's pointer and the
+# content-addressed object it names both verify; echo nothing (and
+# return nonzero) otherwise, so corrupt entries never look like hits.
+charter_ac_verified_pointer() {
+  local pointer_file=$1 recorded='' object='' observed=''
+  [ -f "$pointer_file" ] && [ ! -L "$pointer_file" ] || return 1
+  recorded=$(tr -d '[:space:]' <"$pointer_file" 2>/dev/null || true)
+  [[ $recorded =~ ^[0-9a-f]{64}$ ]] || return 1
+  object="$BIN_DIR/charter-ac-$recorded"
+  [ -f "$object" ] && [ ! -L "$object" ] || return 1
+  observed=$(sha256sum "$object" 2>/dev/null | cut -d' ' -f1 || true)
+  [ "$observed" = "$recorded" ] || return 1
+  printf '%s\n' "$recorded"
+}
+# Exact invocation-bound cleanup: remove only this invocation's own
+# staging directory (pattern-bound under BIN_DIR). There is deliberately
+# no wildcard sweep: residue from a killed builder at another identity
+# is preserved for attribution and never deleted by this invocation.
+cleanup_own_build_staging() {
+  if [ -n "${BUILD_STAGING_DIR:-}" ] && [ -d "$BUILD_STAGING_DIR" ] && [ ! -L "$BUILD_STAGING_DIR" ]; then
+    case "$BUILD_STAGING_DIR" in
+      "$BIN_DIR"/.charter-ac-staging-*) rm -rf -- "$BUILD_STAGING_DIR" ;;
+    esac
+  fi
+  BUILD_STAGING_DIR=""
+  BUILD_TMP=""
+}
+release_store_lock() {
+  flock -u 9
+  exec 9>&-
+}
+# Lock-free fast path: a verified pointer/object pair is only a hint to
+# skip the build (renames are atomic and hashes are re-verified). The
+# authoritative check repeats under the store lock before any use, so a
+# stale hint can cause at most a rebuild, never a wrong hit.
+if ! VERIFIED_SHA256=$(charter_ac_verified_pointer "$POINTER_FILE"); then
+  VERIFIED_SHA256=""
+fi
+if [ -z "$VERIFIED_SHA256" ]; then
+  # Build OUTSIDE the publish lock into a uniquely owned staging
+  # directory, so concurrent builders at other identities can neither
+  # block on nor delete this invocation's temporary output.
+  if ! BUILD_STAGING_DIR=$(mktemp -d "$BIN_DIR/.charter-ac-staging-XXXXXX"); then
+    printf '[drill] refusing unavailable charter-ac staging directory\n' >&2
+    exit 2
+  fi
+  BUILD_TMP="$BUILD_STAGING_DIR/charter-ac.build.tmp"
+  # The build runs with the exact resolved image, platform, CGO, and
+  # flag environment recorded in the identity above. No additional go
+  # build flags are passed (build_flags is [] in the identity).
+  if ! docker run --rm --user "$CONTROLLER_UID:$CONTROLLER_GID" -v "$SOURCE":/src:ro -v /home/zutfen/go/pkg/mod:/mods \
+      -v "$BIN_DIR":/bin-store -v "$GOCACHE_DIR":/gocache -v "$W/build-home":/build-home -w /src \
+      -e GOTOOLCHAIN=local -e GOMODCACHE=/mods -e GOCACHE=/gocache -e GOPROXY=off -e HOME=/build-home \
+      -e GOOS="$TARGET_GOOS" -e GOARCH="$TARGET_GOARCH" -e CGO_ENABLED="$CGO_ENABLED_VALUE" -e GOFLAGS="$BUILD_GOFLAGS" \
+      "$BUILD_IMAGE" \
+      go build -o "/bin-store/$(basename -- "$BUILD_STAGING_DIR")/charter-ac.build.tmp" ./cmd/charter-ac; then
+    printf '[drill] refusing failed charter-ac build\n' >&2
+    cleanup_own_build_staging
+    exit 2
+  fi
   if [ ! -f "$BUILD_TMP" ] || [ -L "$BUILD_TMP" ]; then
     printf '[drill] refusing missing charter-ac build output\n' >&2
+    cleanup_own_build_staging
     exit 2
   fi
   chmod 0555 "$BUILD_TMP"
-  BINARY_SHA256=$(sha256sum "$BUILD_TMP" | cut -d' ' -f1)
+  BUILT_SHA256=$(sha256sum "$BUILD_TMP" | cut -d' ' -f1)
+  if [[ ! $BUILT_SHA256 =~ ^[0-9a-f]{64}$ ]]; then
+    printf '[drill] refusing unverified charter-ac build output\n' >&2
+    cleanup_own_build_staging
+    exit 2
+  fi
+fi
+# Publish under a single correctly scoped store lock. The lock is held
+# only for re-verification, atomic renames, and attempt materialization
+# -- never across a build -- so it serializes publication of the shared
+# store (including same-identity publishers) without serializing builds.
+exec 9>"$STORE_LOCK_FILE"
+flock 9
+if VERIFIED_SHA256=$(charter_ac_verified_pointer "$POINTER_FILE"); then
+  BINARY_SHA256="$VERIFIED_SHA256"
+  BINARY_STORE_PATH="$BIN_DIR/charter-ac-$BINARY_SHA256"
+  log "charter-ac binary store hit"
+  cleanup_own_build_staging
+else
+  VERIFIED_SHA256=""
+  if [ -z "$BUILT_SHA256" ]; then
+    printf '[drill] refusing unverified charter-ac store entry\n' >&2
+    release_store_lock
+    exit 2
+  fi
+  # A non-regular pointer (e.g. a directory) would make the publish
+  # rename move the pointer temp inside it instead of replacing the
+  # pointer. Quarantine that exact path aside; never sweep others.
+  if [ -e "$POINTER_FILE" ] || [ -L "$POINTER_FILE" ]; then
+    if [ -L "$POINTER_FILE" ] || [ ! -f "$POINTER_FILE" ]; then
+      printf '[drill] shared charter-ac pointer is not a regular file; quarantining: %s\n' "$POINTER_FILE" >&2
+      QUARANTINE_PATH="$POINTER_FILE.corrupt"
+      if [ -d "$QUARANTINE_PATH" ] && [ ! -L "$QUARANTINE_PATH" ]; then
+        QUARANTINE_PATH="$POINTER_FILE.corrupt-$$"
+      fi
+      mv -- "$POINTER_FILE" "$QUARANTINE_PATH"
+    fi
+  fi
+  BINARY_SHA256="$BUILT_SHA256"
   BINARY_STORE_PATH="$BIN_DIR/charter-ac-$BINARY_SHA256"
   if [ -e "$BINARY_STORE_PATH" ] || [ -L "$BINARY_STORE_PATH" ]; then
     EXISTING_SHA256=''
@@ -660,59 +803,121 @@ if [ -z "$BINARY_SHA256" ]; then
     fi
     if [ "$EXISTING_SHA256" = "$BINARY_SHA256" ]; then
       chmod 0555 "$BINARY_STORE_PATH"
-      rm -f "$BUILD_TMP"
+      rm -f -- "$BUILD_TMP"
     else
       printf '[drill] shared charter-ac object failed sha256 verification; quarantining: %s\n' "$BINARY_STORE_PATH" >&2
-      mv "$BINARY_STORE_PATH" "$BINARY_STORE_PATH.corrupt"
-      mv "$BUILD_TMP" "$BINARY_STORE_PATH"
+      QUARANTINE_PATH="$BINARY_STORE_PATH.corrupt"
+      if [ -d "$QUARANTINE_PATH" ] && [ ! -L "$QUARANTINE_PATH" ]; then
+        QUARANTINE_PATH="$BINARY_STORE_PATH.corrupt-$$"
+      fi
+      mv -- "$BINARY_STORE_PATH" "$QUARANTINE_PATH"
+      mv -- "$BUILD_TMP" "$BINARY_STORE_PATH"
     fi
   else
-    mv "$BUILD_TMP" "$BINARY_STORE_PATH"
+    mv -- "$BUILD_TMP" "$BINARY_STORE_PATH"
   fi
-  printf '%s\n' "$BINARY_SHA256" >"$BIN_DIR/.charter-ac-$HEAD.sha256.tmp-$$"
-  mv "$BIN_DIR/.charter-ac-$HEAD.sha256.tmp-$$" "$POINTER_FILE"
+  BUILD_TMP=""
+  # Verify the published canonical object before publishing the pointer,
+  # so an interrupted publication can never leave a pointer naming an
+  # unverified object (object rename precedes pointer rename, both atomic).
+  PUBLISHED_SHA256=$(sha256sum "$BINARY_STORE_PATH" 2>/dev/null | cut -d' ' -f1 || true)
+  if [ "$PUBLISHED_SHA256" != "$BINARY_SHA256" ]; then
+    printf '[drill] refusing unverified published charter-ac object\n' >&2
+    cleanup_own_build_staging
+    release_store_lock
+    exit 2
+  fi
+  chmod 0555 "$BINARY_STORE_PATH"
+  POINTER_TMP="$BUILD_STAGING_DIR/pointer.tmp"
+  printf '%s\n' "$BINARY_SHA256" >"$POINTER_TMP"
+  if [ ! -f "$POINTER_TMP" ] || [ -L "$POINTER_TMP" ]; then
+    printf '[drill] refusing unverified charter-ac pointer temp\n' >&2
+    cleanup_own_build_staging
+    release_store_lock
+    exit 2
+  fi
+  mv -- "$POINTER_TMP" "$POINTER_FILE"
+  cleanup_own_build_staging
 fi
+# Materialize the attempt artifact as an independent inode: a verified
+# copy-on-write reflink where the filesystem supports it, otherwise a
+# plain copy. A hard link would share the canonical inode and let any
+# per-attempt mutation (chmod + write by the inode owner) corrupt the
+# shared store and every other attempt; chmod alone is not immutability.
 if [ -e "$W/out/charter-ac" ] || [ -L "$W/out/charter-ac" ]; then
   printf '[drill] refusing pre-existing charter-ac linked path\n' >&2
+  release_store_lock
   exit 2
 fi
-if LINK_OUTPUT=$(ln "$BINARY_STORE_PATH" "$W/out/charter-ac" 2>&1); then
-  LINK_MODE=hardlink
+LINK_MODE=""
+if cp --reflink=always -- "$BINARY_STORE_PATH" "$W/out/charter-ac" 2>/dev/null; then
+  LINK_MODE="reflink"
 else
-  case "$LINK_OUTPUT" in
-    *"Invalid cross-device link"*|*"Operation not permitted"*|*EXDEV*|*EPERM*)
-      cp -- "$BINARY_STORE_PATH" "$W/out/charter-ac"
-      chmod 0555 "$W/out/charter-ac"
-      LINK_MODE=copy-exdev
-      ;;
-    *)
-      printf '[drill] refusing charter-ac link failure: %s\n' "$LINK_OUTPUT" >&2
-      exit 2
-      ;;
-  esac
+  # Remove only the partial destination this invocation just created,
+  # then fall back to an independent-inode copy (also covers EXDEV).
+  rm -f -- "$W/out/charter-ac"
+  cp -- "$BINARY_STORE_PATH" "$W/out/charter-ac"
+  LINK_MODE="copy"
+fi
+chmod 0555 "$W/out/charter-ac"
+if [ ! -f "$W/out/charter-ac" ] || [ -L "$W/out/charter-ac" ]; then
+  printf '[drill] refusing unverified charter-ac attempt artifact\n' >&2
+  release_store_lock
+  exit 2
+fi
+STORE_INODE=$(stat -c %i "$BINARY_STORE_PATH")
+ATTEMPT_INODE=$(stat -c %i "$W/out/charter-ac")
+if [ "$STORE_INODE" = "$ATTEMPT_INODE" ]; then
+  printf '[drill] refusing charter-ac attempt artifact sharing the canonical inode\n' >&2
+  release_store_lock
+  exit 2
 fi
 LINKED_SHA256=$(sha256sum "$W/out/charter-ac" | cut -d' ' -f1)
-if [ "$LINKED_SHA256" != "$BINARY_SHA256" ]; then
-  printf '[drill] refusing unverified charter-ac linked path\n' >&2
+CANONICAL_SHA256=$(sha256sum "$BINARY_STORE_PATH" 2>/dev/null | cut -d' ' -f1 || true)
+if [ "$LINKED_SHA256" != "$BINARY_SHA256" ] || [ "$CANONICAL_SHA256" != "$BINARY_SHA256" ]; then
+  printf '[drill] refusing unverified charter-ac attempt artifact\n' >&2
+  release_store_lock
   exit 2
 fi
 BINARY_BYTES=$(stat -c %s "$BINARY_STORE_PATH")
-flock -u 9
-exec 9>&-
-TREE_OID=$(git -C "$REPO" rev-parse "$HEAD^{tree}")
-python3 - "$W/out/build-identity.json" "$HEAD" "$TREE_OID" "$GO_VERSION" "$BINARY_SHA256" "$BINARY_BYTES" "$BINARY_STORE_PATH" "$LINK_MODE" "$GOCACHE_DIR" "$SHARED" <<'PY'
+release_store_lock
+python3 - "$W/out/build-identity.json" "$HEAD" "$TREE_OID" "$BINARY_SHA256" "$BINARY_BYTES" "$BINARY_STORE_PATH" "$LINK_MODE" "$GOCACHE_DIR" "$SHARED" "$BUILD_ID" "$BUILD_IDENTITY_JSON" <<'PY'
+import hashlib
 import json
 import sys
 
-path, producer_sha, tree_oid, go_version, binary_sha256, binary_bytes, binary_store_path, link_mode, gocache_root, shared_root = sys.argv[1:]
+path = sys.argv[1]
+producer_sha, tree_oid = sys.argv[2], sys.argv[3]
+binary_sha256, binary_bytes, binary_store_path = sys.argv[4], sys.argv[5], sys.argv[6]
+link_mode, gocache_root, shared_root = sys.argv[7], sys.argv[8], sys.argv[9]
+build_id, build_identity_json = sys.argv[10], sys.argv[11]
+try:
+    inputs = json.loads(build_identity_json)
+except ValueError:
+    raise SystemExit("refusing malformed build identity inputs")
+canonical = json.dumps(inputs, sort_keys=True, separators=(",", ":"))
+if hashlib.sha256(canonical.encode()).hexdigest() != build_id:
+    raise SystemExit("refusing build identity hash mismatch")
+if inputs.get("schema") != "charter-ac-build-inputs-v2" \
+        or inputs.get("producer_sha") != producer_sha \
+        or inputs.get("tree_oid") != tree_oid or len(inputs) != 13:
+    raise SystemExit("refusing build identity inputs inconsistent with this run")
 receipt = {
-    "schema": "pp10-build-identity-v1",
+    "schema": "pp10-build-identity-v2",
     "producer_sha": producer_sha,
     "tree_oid": tree_oid,
-    "go_version": go_version,
+    "build_id": build_id,
+    "build_inputs": inputs,
+    "go_version": inputs["go_version"],
+    "build_image": inputs["build_image"],
+    "build_image_id": inputs["build_image_id"],
+    "target_goos": inputs["target_goos"],
+    "target_goarch": inputs["target_goarch"],
+    "cgo_enabled": inputs["cgo_enabled"],
     "binary_sha256": binary_sha256,
     "binary_bytes": int(binary_bytes),
     "binary_store_path": binary_store_path,
+    "attempt_materialization": link_mode,
     "link_mode": link_mode,
     "gocache_root": gocache_root,
     "shared_root": shared_root,

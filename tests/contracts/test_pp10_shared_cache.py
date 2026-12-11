@@ -2,8 +2,16 @@
 """Charter #89 shared build-cache / charter-ac store contracts.
 
 Offline only: the publish segment is extracted verbatim from
-scripts/pp10_drill.sh and run under a fake `docker` (and, for the EXDEV
-and sha-mismatch arms, a fake `ln`). No real containers are started.
+scripts/pp10_drill.sh and run under a fake `docker` (and, for the
+reflink arms, a fake `cp`). No real containers are started.
+
+Covers the CHARTER-89-C1 custody corrections: no cross-invocation
+wildcard deletion (uniquely owned staging + exact cleanup, builds
+outside a correctly scoped store lock), a complete versioned
+build-input identity keying cache reuse (never HEAD alone, with
+stored-object hash verification and fail-closed ambiguity), and
+attempt mutation isolation (independent-inode reflink/copy, never a
+hard link to the canonical object).
 """
 import fcntl
 import hashlib
@@ -11,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import tempfile
 import time
@@ -21,15 +30,112 @@ SCRIPT = REPO / "scripts/pp10_drill.sh"
 SNAPSHOT_SCRIPT = REPO / "scripts/pp10_snapshot.py"
 SOURCE = SCRIPT.read_text()
 SNAPSHOT_SOURCE = SNAPSHOT_SCRIPT.read_text()
-HEAD = "0123456789abcdef0123456789abcdef01234567"
 BINARY_CONTENT = "fixture-charter-ac\n"
 BINARY_SHA256 = hashlib.sha256(BINARY_CONTENT.encode()).hexdigest()
+DEFAULT_IMAGE_ID = "sha256:" + "a" * 64
+DEFAULT_GO_VERSION = "go version go1.26.0 linux/amd64"
+DEFAULT_BUILD_IMAGE = "golang:1.26-bookworm"
+
+FAKE_DOCKER = r'''#!/usr/bin/env python3
+import os
+import pathlib
+import sys
+import time
+
+args = sys.argv[1:]
+log = os.environ.get('DOCKER_LOG')
+if log:
+    with open(log, 'a') as handle:
+        handle.write(' '.join(args) + '\n')
+if args[:2] == ['image', 'inspect']:
+    if os.environ.get('FAKE_IMAGE_INSPECT_FAIL'):
+        raise SystemExit(1)
+    print(os.environ.get('FAKE_IMAGE_ID', 'sha256:' + 'a' * 64))
+    raise SystemExit(0)
+if 'version' in args:
+    print(os.environ.get('FAKE_GO_VERSION', 'go version go1.26.0 linux/amd64'))
+    raise SystemExit(0)
+if 'env' in args and 'GOOS' in args:
+    if os.environ.get('FAKE_GO_ENV_EMPTY'):
+        raise SystemExit(0)
+    print(os.environ.get('FAKE_GOOS', 'linux'))
+    print(os.environ.get('FAKE_GOARCH', 'amd64'))
+    print(os.environ.get('FAKE_CGO_ENABLED', '0'))
+    raise SystemExit(0)
+output = None
+host_bin = None
+for i, arg in enumerate(args):
+    if arg == '-o' and i + 1 < len(args):
+        output = args[i + 1]
+    if arg.endswith(':/bin-store'):
+        host_bin = arg[:-len(':/bin-store')]
+if output is None or host_bin is None:
+    raise SystemExit('fake docker: missing build output mount')
+rel = output[len('/bin-store/'):] if output.startswith('/bin-store/') else pathlib.Path(output).name
+dest = pathlib.Path(host_bin) / rel
+dest.parent.mkdir(parents=True, exist_ok=True)
+dest.write_bytes(os.environ.get('FAKE_BINARY_CONTENT', 'fixture-charter-ac\n').encode())
+marker = os.environ.get('FAKE_READY_MARKER')
+if marker:
+    pathlib.Path(marker).write_text('ready\n')
+sleep = os.environ.get('FAKE_BUILD_SLEEP')
+if sleep:
+    time.sleep(float(sleep))
+'''
+
+FAKE_CP_REFLINK_OK = (
+    "#!/bin/sh\n"
+    "if [ \"$1\" = \"--reflink=always\" ]; then\n"
+    "  exec /bin/cp -- \"$3\" \"$4\"\n"
+    "fi\n"
+    "exec /bin/cp \"$@\"\n"
+)
+FAKE_CP_REFLINK_UNSUPPORTED = (
+    "#!/bin/sh\n"
+    "if [ \"$1\" = \"--reflink=always\" ]; then\n"
+    "  printf 'cp: failed to clone %s: Operation not supported\\n' \"$4\" >&2\n"
+    "  exit 1\n"
+    "fi\n"
+    "exec /bin/cp \"$@\"\n"
+)
+FAKE_CP_WRONG_CONTENT = (
+    "#!/bin/sh\n"
+    "for last; do :; done\n"
+    "printf 'wrong\\n' > \"$last\"\n"
+    "exit 0\n"
+)
 
 
 def segment(start_marker, end_marker):
     start = SOURCE.index(start_marker)
     end = SOURCE.index(end_marker, start)
     return SOURCE[start:end]
+
+
+def canonical_identity(producer_sha, tree_oid, image_id=DEFAULT_IMAGE_ID,
+                       go_version=DEFAULT_GO_VERSION, goos="linux",
+                       goarch="amd64", cgo="0", goflags="",
+                       build_image=DEFAULT_BUILD_IMAGE):
+    return {
+        "schema": "charter-ac-build-inputs-v2",
+        "producer_sha": producer_sha,
+        "tree_oid": tree_oid,
+        "build_image": build_image,
+        "build_image_id": image_id,
+        "go_version": go_version,
+        "target_goos": goos,
+        "target_goarch": goarch,
+        "cgo_enabled": int(cgo),
+        "gotoolchain": "local",
+        "goproxy": "off",
+        "goflags": goflags,
+        "build_flags": [],
+    }
+
+
+def build_id_for(identity):
+    canonical = json.dumps(identity, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest(), canonical
 
 
 class PP10SharedCacheTests(unittest.TestCase):
@@ -59,42 +165,56 @@ class PP10SharedCacheTests(unittest.TestCase):
         )
         return self.run_bash(script, env, [target])
 
-    def publish_segment(self):
-        # BINARY_SHA256/BUILD_TMP/POINTER_FILE definitions through flock release.
-        return segment('BINARY_SHA256=""', "\nTREE_OID=")
+    def make_repo(self, root):
+        """A two-commit fixture repo (deterministic dates)."""
+        repo = root / "fixture-repo"
+        env = dict(os.environ)
+        env.update({
+            "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z",
+            "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
+        })
+        repo.mkdir(parents=True, exist_ok=True)
 
-    def publish_fixture(self, root, w, docker_log, fake_ln=None):
+        def git(*args):
+            return subprocess.run(
+                ["git", "-C", str(repo), *args], env=env,
+                capture_output=True, text=True, check=True).stdout.strip()
+
+        git("init", "-q")
+        git("config", "user.email", "fixture@example.invalid")
+        git("config", "user.name", "Fixture")
+        git("config", "commit.gpgsign", "false")
+        heads = []
+        for index, content in enumerate(("one\n", "two\n")):
+            (repo / "file.txt").write_text(content)
+            git("add", "file.txt")
+            git("commit", "-q", "-m", f"commit-{index}")
+            heads.append(git("rev-parse", "HEAD"))
+        trees = [git("rev-parse", f"{head}^{{tree}}") for head in heads]
+        return repo, heads, trees
+
+    def publish_segment(self):
+        # BINARY_SHA256="" definitions through the store-lock release,
+        # just before the build-identity.json receipt is written.
+        return segment('BINARY_SHA256=""', '\npython3 - "$W/out/build-identity.json"')
+
+    def publish_fixture(self, root, w, docker_log, fake_cp=None, head=None,
+                        repo_info=None, env_extra=None):
         fakebin = root / "fakebin"
         fakebin.mkdir(parents=True, exist_ok=True)
         docker = fakebin / "docker"
-        docker.write_text(
-            "#!/usr/bin/env python3\n"
-            "import os, pathlib, sys\n"
-            "args = sys.argv[1:]\n"
-            "log = os.environ.get('DOCKER_LOG')\n"
-            "if log:\n"
-            "    with open(log, 'a') as handle:\n"
-            "        handle.write(' '.join(args) + '\\n')\n"
-            "if 'version' in args:\n"
-            "    print('go version go1.26.0 linux/amd64')\n"
-            "    raise SystemExit(0)\n"
-            "output = None\n"
-            "host_bin = None\n"
-            "for i, arg in enumerate(args):\n"
-            "    if arg == '-o' and i + 1 < len(args):\n"
-            "        output = args[i + 1]\n"
-            "    if arg.endswith(':/bin-store'):\n"
-            "        host_bin = arg[:-len(':/bin-store')]\n"
-            "if output is None or host_bin is None:\n"
-            "    raise SystemExit('fake docker: missing build output mount')\n"
-            "dest = pathlib.Path(host_bin) / pathlib.Path(output).name\n"
-            "dest.write_bytes(os.environ.get('FAKE_BINARY_CONTENT', 'fixture-charter-ac\\n').encode())\n"
-        )
+        docker.write_text(FAKE_DOCKER)
         docker.chmod(0o755)
-        if fake_ln is not None:
-            ln = fakebin / "ln"
-            ln.write_text(fake_ln)
-            ln.chmod(0o755)
+        if fake_cp is not None:
+            cp = fakebin / "cp"
+            cp.write_text(fake_cp)
+            cp.chmod(0o755)
+        if repo_info is None:
+            repo_info = self.make_repo(root)
+        repo, heads, trees = repo_info
+        if head is None:
+            head = heads[0]
+        tree = trees[heads.index(head)]
         bin_dir = root / "shared" / "bin"
         bin_dir.mkdir(parents=True, exist_ok=True)
         (root / "shared" / "gocache").mkdir(parents=True, exist_ok=True)
@@ -108,38 +228,63 @@ class PP10SharedCacheTests(unittest.TestCase):
             GOCACHE_DIR=str(root / "shared" / "gocache"),
             SOURCE=str(root / "source"),
             W=str(w),
-            HEAD=HEAD,
+            HEAD=head,
+            REPO=str(repo),
             CONTROLLER_UID=str(os.getuid()),
             CONTROLLER_GID=str(os.getgid()),
             DOCKER_LOG=str(docker_log),
             FAKE_BINARY_CONTENT=BINARY_CONTENT,
         )
-        for name in ("PP10_SHARED_CACHE", "PP10_SHARED_GOCACHE_DIR", "PP10_SHARED_BIN_DIR"):
+        for name in (
+            "PP10_SHARED_CACHE", "PP10_SHARED_GOCACHE_DIR", "PP10_SHARED_BIN_DIR",
+            "PP10_BUILD_IMAGE", "PP10_BUILD_GOFLAGS", "PP10_TARGET_GOOS",
+            "PP10_TARGET_GOARCH", "FAKE_IMAGE_ID", "FAKE_GO_VERSION",
+            "FAKE_GOOS", "FAKE_GOARCH", "FAKE_CGO_ENABLED",
+            "FAKE_IMAGE_INSPECT_FAIL", "FAKE_GO_ENV_EMPTY",
+            "FAKE_BUILD_SLEEP", "FAKE_READY_MARKER",
+        ):
             env.pop(name, None)
-        return env, bin_dir
+        if env_extra:
+            env.update(env_extra)
+        return env, bin_dir, repo_info
 
     def publish_script(self):
         return (
             "set -euo pipefail\numask 077\n"
             "log() { printf '%s\\n' \"$*\"; }\n"
             + self.publish_segment()
-            + '\nprintf "LINK_MODE=%s\\nBINARY_SHA256=%s\\nBINARY_STORE_PATH=%s\\nBINARY_BYTES=%s\\n"'
-            ' "$LINK_MODE" "$BINARY_SHA256" "$BINARY_STORE_PATH" "$BINARY_BYTES"\n'
+            + '\nprintf "LINK_MODE=%s\\nBINARY_SHA256=%s\\nBINARY_STORE_PATH=%s\\nBINARY_BYTES=%s\\nBUILD_ID=%s\\n"'
+            ' "$LINK_MODE" "$BINARY_SHA256" "$BINARY_STORE_PATH" "$BINARY_BYTES" "$BUILD_ID"\n'
         )
 
     def run_publish(self, env):
-        result = self.run_bash(self.publish_script(), env)
-        return result
+        return self.run_bash(self.publish_script(), env)
 
     def docker_calls(self, docker_log):
         if not Path(docker_log).exists():
             return []
         return Path(docker_log).read_text().splitlines()
 
+    def build_calls(self, docker_log):
+        return [call for call in self.docker_calls(docker_log) if "go build" in call]
+
+    def pointer_path(self, bin_dir, head, tree, **kwargs):
+        identity = canonical_identity(head, tree, **kwargs)
+        build_id, _ = build_id_for(identity)
+        return bin_dir / f".charter-ac-build-{build_id}.sha256", build_id
+
+    def staging_dirs(self, bin_dir):
+        return sorted(p for p in bin_dir.glob(".charter-ac-staging-*") if p.is_dir())
+
+    def wait_for_file(self, path, timeout=15):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if Path(path).exists():
+                return True
+            time.sleep(0.05)
+        return False
+
     def cleanup_retained_script(self):
-        # The du capture (before the readback block, so cleanup_exit
-        # reflects a partial measurement) plus the appends after it,
-        # extracted verbatim from cleanup() and run standalone.
         capture = segment(
             "  retained_attempt_bytes_partial=0\n",
             "\n  # Failed inventories are unknown")
@@ -194,7 +339,6 @@ class PP10SharedCacheTests(unittest.TestCase):
         self.assertLess(i_call, i_net)
         self.assertIn('ensure_shared_root "$GOCACHE_DIR"', SOURCE)
         self.assertIn('ensure_shared_root "$BIN_DIR"', SOURCE)
-        # Fail closed (exit 2), never a silent per-attempt fallback.
         self.assertIn('exit 2', self.ensure_function())
         self.assertIn("printf '[drill] refusing symlinked shared root:", SOURCE)
         self.assertIn("printf '[drill] refusing foreign-owned shared root:", SOURCE)
@@ -207,8 +351,6 @@ class PP10SharedCacheTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(nested.is_dir())
             self.assertEqual(nested.stat().st_mode & 0o777, 0o700)
-            # owned_base semantics: '.' and '..' normalize lexically rather
-            # than refusing an otherwise safe override path.
             dotted = root / "." / "dotted" / ".." / "normalized"
             result = self.run_ensure(str(dotted))
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -251,228 +393,317 @@ class PP10SharedCacheTests(unittest.TestCase):
             root = Path(temporary)
             foreign = root / "foreign"
             foreign.mkdir()
-            # The function's contract compares stat uid against
-            # CONTROLLER_UID; a mismatched controller uid exercises the
-            # foreign-owned branch without needing chown privileges.
             result = self.run_ensure(str(foreign / "shared"), controller_uid=65534)
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
             self.assertIn("foreign-owned shared root", result.stderr)
             self.assertFalse((foreign / "shared").exists())
 
-    # ---- flock publish / atomic rename / store hit --------------------
+    # ---- defect 1/2/3 source shape ------------------------------------
 
-    def test_publish_miss_then_hit_under_flock(self):
+    def test_no_wildcard_deletion_or_hardlink_sharing_in_source(self):
+        # No cross-invocation wildcard deletion anywhere in the driver.
+        self.assertNotIn(".charter-ac-build-*", SOURCE)
+        self.assertNotIn('rm -f "$BIN_DIR"/.charter-ac-build-', SOURCE)
+        self.assertNotIn('rm -f "$BIN_DIR"/.charter-ac-', SOURCE)
+        # No per-HEAD lock or per-HEAD pointer keying remains.
+        self.assertNotIn(".charter-ac-$HEAD.lock", SOURCE)
+        self.assertNotIn(".charter-ac-$HEAD.sha256", SOURCE)
+        # Correctly scoped synchronization: one store lock, held only for
+        # publication (after the build), never across a build.
+        self.assertIn('STORE_LOCK_FILE="$BIN_DIR/.charter-ac-store.lock"', SOURCE)
+        self.assertIn('exec 9>"$STORE_LOCK_FILE"', SOURCE)
+        i_build = SOURCE.index('go build -o "/bin-store/')
+        i_lock = SOURCE.index('exec 9>"$STORE_LOCK_FILE"')
+        self.assertLess(i_build, i_lock)
+        i_flock = SOURCE.index("flock 9", i_lock)
+        i_pointer_mv = SOURCE.index('mv -- "$POINTER_TMP" "$POINTER_FILE"')
+        self.assertLess(i_flock, i_pointer_mv)
+        # Uniquely owned staging + exact invocation-bound cleanup only.
+        self.assertIn('mktemp -d "$BIN_DIR/.charter-ac-staging-XXXXXX"', SOURCE)
+        self.assertIn('rm -rf -- "$BUILD_STAGING_DIR"', SOURCE)
+        self.assertNotIn('rm -rf "$BIN_DIR"', SOURCE)
+        # No hard-link sharing of the canonical object, ever.
+        self.assertNotIn('ln "$BINARY_STORE_PATH"', SOURCE)
+        self.assertNotIn("LINK_MODE=hardlink", SOURCE)
+        self.assertNotIn("LINK_MODE=copy-exdev", SOURCE)
+        self.assertIn('cp --reflink=always -- "$BINARY_STORE_PATH" "$W/out/charter-ac"', SOURCE)
+
+    # ---- publish: miss / hit / lock ------------------------------------
+
+    def test_publish_miss_then_hit_under_lock(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
             root = Path(temporary)
             w = root / "attempt-1"
             docker_log = root / "docker.log"
-            env, bin_dir = self.publish_fixture(root, w, docker_log)
-            self.assertIn('exec 9>"$BIN_DIR/.charter-ac-$HEAD.lock"', SOURCE)
-            self.assertIn("flock 9", SOURCE)
-            self.assertIn("flock -u 9", SOURCE)
+            env, bin_dir, repo_info = self.publish_fixture(root, w, docker_log)
+            repo, heads, trees = repo_info
+            pointer, build_id = self.pointer_path(bin_dir, heads[0], trees[0])
             result = self.run_publish(env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("LINK_MODE=hardlink", result.stdout)
+            self.assertTrue(
+                "LINK_MODE=reflink" in result.stdout or "LINK_MODE=copy" in result.stdout,
+                result.stdout)
+            self.assertNotIn("hardlink", result.stdout)
             self.assertIn(f"BINARY_SHA256={BINARY_SHA256}", result.stdout)
+            self.assertIn(f"BUILD_ID={build_id}", result.stdout)
             store = bin_dir / f"charter-ac-{BINARY_SHA256}"
             self.assertTrue(store.is_file())
             self.assertFalse(store.is_symlink())
             self.assertEqual(store.read_bytes(), BINARY_CONTENT.encode())
             self.assertEqual(store.stat().st_mode & 0o777, 0o555)
-            self.assertEqual(
-                (bin_dir / f".charter-ac-{HEAD}.sha256").read_text().strip(), BINARY_SHA256)
-            # Atomic rename: the build temp was renamed into place, not left.
-            self.assertEqual(list(bin_dir.glob(".charter-ac-build-*.tmp")), [])
+            self.assertEqual(pointer.read_text().strip(), BINARY_SHA256)
+            # No staging residue from this (successful) invocation.
+            self.assertEqual(self.staging_dirs(bin_dir), [])
             linked = w / "out" / "charter-ac"
-            self.assertEqual(linked.stat().st_ino, store.stat().st_ino)
-            self.assertGreaterEqual(linked.stat().st_nlink, 2)
-            calls = self.docker_calls(docker_log)
+            self.assertEqual(linked.read_bytes(), BINARY_CONTENT.encode())
+            self.assertEqual(linked.stat().st_mode & 0o777, 0o555)
+            # Mutation isolation: the attempt artifact owns an independent
+            # inode; it is never hard-linked to the canonical object.
+            self.assertNotEqual(linked.stat().st_ino, store.stat().st_ino)
+            self.assertEqual(linked.stat().st_nlink, 1)
+            calls = self.build_calls(docker_log)
             self.assertEqual(len(calls), 1, calls)
-            self.assertIn("go build", calls[0])
-            self.assertIn("/bin-store/.charter-ac-build-", calls[0])
+            self.assertIn("/bin-store/.charter-ac-staging-", calls[0])
+            self.assertIn("charter-ac.build.tmp", calls[0])
+            self.assertIn("GOOS=linux", calls[0])
+            self.assertIn("GOARCH=amd64", calls[0])
+            self.assertIn("CGO_ENABLED=0", calls[0])
+            self.assertIn("GOTOOLCHAIN=local", calls[0])
             self.assertIn("GOCACHE=/gocache", calls[0])
             self.assertIn("HOME=/build-home", calls[0])
 
-            # Second run at the same HEAD: verified store hit, no rebuild.
+            # Second run at the same complete identity: verified store
+            # hit, no rebuild (identity resolution still runs).
             w2 = root / "attempt-2"
             docker_log2 = root / "docker-2.log"
-            env2, _ = self.publish_fixture(root, w2, docker_log2)
+            env2, _, _ = self.publish_fixture(root, w2, docker_log2, repo_info=repo_info)
             result2 = self.run_publish(env2)
             self.assertEqual(result2.returncode, 0, result2.stdout + result2.stderr)
             self.assertIn("charter-ac binary store hit", result2.stdout)
-            self.assertEqual(self.docker_calls(docker_log2), [])
-            self.assertEqual((w2 / "out" / "charter-ac").stat().st_ino, store.stat().st_ino)
+            self.assertEqual(self.build_calls(docker_log2), [])
+            linked2 = w2 / "out" / "charter-ac"
+            self.assertEqual(linked2.read_bytes(), BINARY_CONTENT.encode())
+            self.assertNotEqual(linked2.stat().st_ino, store.stat().st_ino)
+            self.assertNotEqual(linked2.stat().st_ino, linked.stat().st_ino)
 
     def test_flock_blocks_a_concurrent_publisher(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
             root = Path(temporary)
-            env, bin_dir = self.publish_fixture(root, root / "attempt-1", root / "docker.log")
-            # Seed a valid store hit so the waiter needs no docker build.
-            store = bin_dir / f"charter-ac-{BINARY_SHA256}"
-            store.write_bytes(BINARY_CONTENT.encode())
-            store.chmod(0o555)
-            (bin_dir / f".charter-ac-{HEAD}.sha256").write_text(BINARY_SHA256 + "\n")
-            lock_handle = open(bin_dir / f".charter-ac-{HEAD}.lock", "a+")
+            env, bin_dir, repo_info = self.publish_fixture(
+                root, root / "attempt-1", root / "docker.log")
+            result = self.run_publish(env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            env2, _, _ = self.publish_fixture(
+                root, root / "attempt-2", root / "docker-2.log", repo_info=repo_info)
+            lock_handle = open(bin_dir / ".charter-ac-store.lock", "a+")
             fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             proc = subprocess.Popen(
                 ["bash", "-c", self.publish_script(), "shared-cache-test"],
-                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                env=env2, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
             try:
                 time.sleep(0.5)
-                self.assertIsNone(proc.poll(), "publisher ran while the flock was held")
+                self.assertIsNone(proc.poll(), "publisher ran while the store lock was held")
             finally:
                 fcntl.flock(lock_handle, fcntl.LOCK_UN)
                 lock_handle.close()
-            stdout, stderr = proc.communicate(timeout=10)
+            stdout, stderr = proc.communicate(timeout=15)
             self.assertEqual(proc.returncode, 0, stdout + stderr)
-            self.assertTrue((root / "attempt-1" / "out" / "charter-ac").is_file())
+            self.assertTrue((root / "attempt-2" / "out" / "charter-ac").is_file())
+
+    # ---- corrupt store / pointer recovery (bounded, exact-resource) ----
 
     def test_publish_rebuilds_on_corrupt_store_object(self):
         for mode, label in [(0o644, "readable-corrupt"), (0o000, "unreadable-corrupt")]:
             with self.subTest(kind=label), tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
                 root = Path(temporary)
-                w = root / "attempt"
-                docker_log = root / "docker.log"
-                env, bin_dir = self.publish_fixture(root, w, docker_log)
-                store = bin_dir / f"charter-ac-{BINARY_SHA256}"
-                store.write_bytes(b"corrupt\n")
-                store.chmod(mode)
-                (bin_dir / f".charter-ac-{HEAD}.sha256").write_text(BINARY_SHA256 + "\n")
+                env, bin_dir, repo_info = self.publish_fixture(
+                    root, root / "attempt-1", root / "docker.log")
                 result = self.run_publish(env)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                store = bin_dir / f"charter-ac-{BINARY_SHA256}"
+                store.chmod(0o644)
+                store.write_bytes(b"corrupt\n")
+                store.chmod(mode)
+                w2 = root / "attempt-2"
+                docker_log2 = root / "docker-2.log"
+                env2, _, _ = self.publish_fixture(root, w2, docker_log2, repo_info=repo_info)
+                result2 = self.run_publish(env2)
+                self.assertEqual(result2.returncode, 0, result2.stdout + result2.stderr)
                 quarantined = bin_dir / f"charter-ac-{BINARY_SHA256}.corrupt"
                 self.assertTrue(quarantined.exists(), "corrupt object was not quarantined by rename")
+                quarantined.chmod(0o644)
+                self.assertEqual(quarantined.read_bytes(), b"corrupt\n")
                 self.assertEqual(store.read_bytes(), BINARY_CONTENT.encode())
                 self.assertEqual(store.stat().st_mode & 0o777, 0o555)
-                self.assertEqual((w / "out" / "charter-ac").read_bytes(), BINARY_CONTENT.encode())
-                self.assertEqual(len(self.docker_calls(docker_log)), 1)
+                self.assertEqual((w2 / "out" / "charter-ac").read_bytes(), BINARY_CONTENT.encode())
+                self.assertEqual(len(self.build_calls(docker_log2)), 1)
 
     def test_publish_quarantines_symlinked_store_object(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
             root = Path(temporary)
-            w = root / "attempt"
-            env, bin_dir = self.publish_fixture(root, w, root / "docker.log")
+            env, bin_dir, repo_info = self.publish_fixture(
+                root, root / "attempt-1", root / "docker.log")
+            result = self.run_publish(env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             external = root / "external-binary"
             external.write_bytes(BINARY_CONTENT.encode())
             external.chmod(0o644)
             store = bin_dir / f"charter-ac-{BINARY_SHA256}"
+            store.unlink()
             store.symlink_to(external)
-            result = self.run_publish(env)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            w2 = root / "attempt-2"
+            env2, _, _ = self.publish_fixture(root, w2, root / "docker-2.log", repo_info=repo_info)
+            result2 = self.run_publish(env2)
+            self.assertEqual(result2.returncode, 0, result2.stdout + result2.stderr)
             self.assertTrue(store.is_file())
             self.assertFalse(store.is_symlink())
             self.assertNotEqual(store.stat().st_ino, external.stat().st_ino)
-            # The chmod/sum on the store path must not follow the symlink.
             self.assertEqual(external.stat().st_mode & 0o777, 0o644)
             quarantined = bin_dir / f"charter-ac-{BINARY_SHA256}.corrupt"
             self.assertTrue(quarantined.is_symlink())
             self.assertEqual(os.readlink(quarantined), str(external))
 
-    def test_publish_sweeps_stale_tmp_files_under_flock(self):
+    def test_publish_preserves_foreign_residue_without_sweeping(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
             root = Path(temporary)
-            w = root / "attempt"
-            docker_log = root / "docker.log"
-            env, bin_dir = self.publish_fixture(root, w, docker_log)
-            # Stale PID-named temps from killed/failed prior publishes.
+            env, bin_dir, repo_info = self.publish_fixture(
+                root, root / "attempt", root / "docker.log")
+            head = repo_info[1][0]
+            # Residue attributable to other (possibly live) builders.
+            foreign_dir = bin_dir / ".charter-ac-staging-deadbeef"
+            foreign_dir.mkdir()
+            foreign_tmp = foreign_dir / "charter-ac.build.tmp"
+            foreign_tmp.write_bytes(b"foreign-live\n")
             stale_build = bin_dir / ".charter-ac-build-999999.tmp"
             stale_build.write_bytes(b"stale-build\n")
-            stale_pointer = bin_dir / f".charter-ac-{HEAD}.sha256.tmp-999999"
+            stale_pointer = bin_dir / f".charter-ac-{head}.sha256.tmp-999999"
             stale_pointer.write_bytes(b"stale-pointer\n")
-            # The sweep patterns are named explicitly in the publish path,
-            # after the flock is taken.
-            self.assertIn('rm -f "$BIN_DIR"/.charter-ac-build-*.tmp', SOURCE)
-            self.assertIn('"$BIN_DIR"/.charter-ac-"$HEAD".sha256.tmp-*', SOURCE)
-            i_flock = SOURCE.index("flock 9")
-            i_sweep = SOURCE.index('rm -f "$BIN_DIR"/.charter-ac-build-*.tmp')
-            self.assertLess(i_flock, i_sweep)
-            self.assertLess(i_sweep, SOURCE.index('if [ -f "$POINTER_FILE" ]'))
             result = self.run_publish(env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertFalse(stale_build.exists(), "stale build tmp was not swept")
-            self.assertFalse(stale_pointer.exists(), "stale pointer tmp was not swept")
-            self.assertEqual(list(bin_dir.glob(".charter-ac-build-*.tmp")), [])
+            # Nothing belonging to another invocation was swept or touched.
+            self.assertEqual(foreign_tmp.read_bytes(), b"foreign-live\n")
+            self.assertEqual(stale_build.read_bytes(), b"stale-build\n")
+            self.assertEqual(stale_pointer.read_bytes(), b"stale-pointer\n")
+            # Only this invocation's own staging was cleaned up.
+            self.assertEqual(self.staging_dirs(bin_dir), [foreign_dir])
             store = bin_dir / f"charter-ac-{BINARY_SHA256}"
             self.assertEqual(store.read_bytes(), BINARY_CONTENT.encode())
-            self.assertEqual(
-                (bin_dir / f".charter-ac-{HEAD}.sha256").read_text().strip(), BINARY_SHA256)
-            self.assertEqual(len(self.docker_calls(docker_log)), 1)
+            repo, heads, trees = repo_info
+            pointer, _ = self.pointer_path(bin_dir, heads[0], trees[0])
+            self.assertEqual(pointer.read_text().strip(), BINARY_SHA256)
+            self.assertEqual(len(self.build_calls(root / "docker.log")), 1)
 
     def test_publish_quarantines_pointer_directory_and_rebuilds(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
             root = Path(temporary)
             w = root / "attempt"
             docker_log = root / "docker.log"
-            env, bin_dir = self.publish_fixture(root, w, docker_log)
-            pointer = bin_dir / f".charter-ac-{HEAD}.sha256"
+            env, bin_dir, repo_info = self.publish_fixture(root, w, docker_log)
+            repo, heads, trees = repo_info
+            pointer, _ = self.pointer_path(bin_dir, heads[0], trees[0])
             pointer.mkdir()
             (pointer / "nested-marker").write_text("x\n")
-            # Renamed aside to the existing .corrupt quarantine naming,
-            # before the pointer publish rename — never mv-into the dir.
-            self.assertIn('mv "$POINTER_FILE" "$POINTER_FILE.corrupt"', SOURCE)
-            i_guard = SOURCE.index('mv "$POINTER_FILE" "$POINTER_FILE.corrupt"')
-            i_publish = SOURCE.index(
-                'mv "$BIN_DIR/.charter-ac-$HEAD.sha256.tmp-$$" "$POINTER_FILE"')
+            self.assertIn('mv -- "$POINTER_FILE" "$QUARANTINE_PATH"', SOURCE)
+            i_guard = SOURCE.index('mv -- "$POINTER_FILE" "$QUARANTINE_PATH"')
+            i_publish = SOURCE.index('mv -- "$POINTER_TMP" "$POINTER_FILE"')
             self.assertLess(i_guard, i_publish)
             result = self.run_publish(env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("pointer is not a regular file; quarantining", result.stderr)
-            # Rebuild proceeded and recorded a fresh regular pointer.
-            self.assertEqual(len(self.docker_calls(docker_log)), 1)
+            self.assertEqual(len(self.build_calls(docker_log)), 1)
             self.assertTrue(pointer.is_file())
             self.assertFalse(pointer.is_symlink())
             self.assertEqual(pointer.read_text().strip(), BINARY_SHA256)
-            # The directory was renamed aside intact, not used as a nest.
-            quarantined = bin_dir / f".charter-ac-{HEAD}.sha256.corrupt"
+            quarantined = bin_dir / f"{pointer.name}.corrupt"
             self.assertTrue(quarantined.is_dir())
             self.assertEqual((quarantined / "nested-marker").read_text(), "x\n")
-            self.assertEqual(list(quarantined.glob(".charter-ac-*.tmp-*")), [])
             store = bin_dir / f"charter-ac-{BINARY_SHA256}"
             self.assertEqual(store.read_bytes(), BINARY_CONTENT.encode())
             self.assertEqual((w / "out" / "charter-ac").read_bytes(), BINARY_CONTENT.encode())
 
-    # ---- EXDEV fallback + sha-verify-before-AC-start ------------------
+    def test_publish_recovers_from_garbage_and_symlinked_pointer(self):
+        cases = ["garbage", "symlink"]
+        for kind in cases:
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
+                root = Path(temporary)
+                w = root / "attempt"
+                docker_log = root / "docker.log"
+                env, bin_dir, repo_info = self.publish_fixture(root, w, docker_log)
+                repo, heads, trees = repo_info
+                pointer, _ = self.pointer_path(bin_dir, heads[0], trees[0])
+                external = None
+                if kind == "garbage":
+                    pointer.write_text("not-a-sha\n")
+                else:
+                    external = root / "pointer-target"
+                    external.write_bytes(b"external\n")
+                    external.chmod(0o644)
+                    pointer.symlink_to(external)
+                result = self.run_publish(env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(len(self.build_calls(docker_log)), 1)
+                self.assertTrue(pointer.is_file())
+                self.assertFalse(pointer.is_symlink())
+                self.assertEqual(pointer.read_text().strip(), BINARY_SHA256)
+                self.assertEqual((w / "out" / "charter-ac").read_bytes(), BINARY_CONTENT.encode())
+                if external is not None:
+                    # The symlink was quarantined aside, never followed.
+                    self.assertEqual(external.read_bytes(), b"external\n")
+                    self.assertEqual(external.stat().st_mode & 0o777, 0o644)
+                    quarantined = bin_dir / f"{pointer.name}.corrupt"
+                    self.assertTrue(quarantined.is_symlink())
+                    self.assertEqual(os.readlink(quarantined), str(external))
 
-    def test_exdev_fallback_records_copy_exdev(self):
-        fake_ln = (
-            "#!/bin/sh\n"
-            "printf 'ln: failed to create hard link %s: Invalid cross-device link\\n' \"$2\" >&2\n"
-            "exit 1\n"
-        )
+    # ---- reflink / copy fallback / verification ------------------------
+
+    def test_reflink_success_records_reflink_mode(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
             root = Path(temporary)
             w = root / "attempt"
-            env, bin_dir = self.publish_fixture(root, w, root / "docker.log", fake_ln=fake_ln)
+            env, bin_dir, _ = self.publish_fixture(
+                root, w, root / "docker.log", fake_cp=FAKE_CP_REFLINK_OK)
             result = self.run_publish(env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("LINK_MODE=copy-exdev", result.stdout)
+            self.assertIn("LINK_MODE=reflink", result.stdout)
             store = bin_dir / f"charter-ac-{BINARY_SHA256}"
             linked = w / "out" / "charter-ac"
             self.assertEqual(linked.read_bytes(), BINARY_CONTENT.encode())
             self.assertEqual(linked.stat().st_mode & 0o777, 0o555)
             self.assertNotEqual(linked.stat().st_ino, store.stat().st_ino)
-            self.assertIn("*EXDEV*", SOURCE)
-            self.assertIn("*EPERM*", SOURCE)
-            self.assertIn("LINK_MODE=copy-exdev", SOURCE)
+            self.assertEqual(linked.stat().st_nlink, 1)
 
-    def test_sha_mismatch_on_linked_path_refuses_exit_2(self):
-        fake_ln = "#!/bin/sh\nprintf 'wrong\\n' > \"$2\"\nexit 0\n"
+    def test_reflink_failure_falls_back_to_independent_copy(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
             root = Path(temporary)
             w = root / "attempt"
-            env, bin_dir = self.publish_fixture(root, w, root / "docker.log", fake_ln=fake_ln)
+            env, bin_dir, _ = self.publish_fixture(
+                root, w, root / "docker.log", fake_cp=FAKE_CP_REFLINK_UNSUPPORTED)
+            result = self.run_publish(env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("LINK_MODE=copy", result.stdout)
+            store = bin_dir / f"charter-ac-{BINARY_SHA256}"
+            linked = w / "out" / "charter-ac"
+            self.assertEqual(linked.read_bytes(), BINARY_CONTENT.encode())
+            self.assertEqual(linked.stat().st_mode & 0o777, 0o555)
+            self.assertNotEqual(linked.stat().st_ino, store.stat().st_ino)
+
+    def test_sha_mismatch_on_attempt_artifact_refuses_exit_2(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
+            root = Path(temporary)
+            w = root / "attempt"
+            env, bin_dir, _ = self.publish_fixture(
+                root, w, root / "docker.log", fake_cp=FAKE_CP_WRONG_CONTENT)
             result = self.run_publish(env)
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-            self.assertIn("refusing unverified charter-ac linked path", result.stderr)
+            self.assertIn("refusing unverified charter-ac attempt artifact", result.stderr)
             self.assertNotIn("LINK_MODE=", result.stdout)
             self.assertFalse((w / "out" / "build-identity.json").exists())
-            # The store object itself was published correctly under the lock.
             store = bin_dir / f"charter-ac-{BINARY_SHA256}"
             self.assertEqual(store.read_bytes(), BINARY_CONTENT.encode())
 
-    def test_verification_precedes_runner_and_receipt_and_no_build_onto_link(self):
-        i_verify = SOURCE.index("refusing unverified charter-ac linked path")
+    def test_verification_precedes_runner_and_receipt_and_no_build_onto_attempt(self):
+        i_verify = SOURCE.index("refusing unverified charter-ac attempt artifact")
         self.assertLess(i_verify, SOURCE.index("# Only the drill test runs"))
         self.assertLess(i_verify, SOURCE.index("OWN_GO=1"))
         self.assertLess(i_verify, SOURCE.index('"$W/out/build-identity.json"'))
@@ -480,9 +711,108 @@ class PP10SharedCacheTests(unittest.TestCase):
         self.assertIn('# Only the drill test runs', SOURCE)
         self.assertNotIn("go build -o /out/charter-ac", SOURCE)
         self.assertNotIn('-o "$W/out/charter-ac"', SOURCE)
-        self.assertIn('go build -o "/bin-store/.charter-ac-build-$$.tmp"', SOURCE)
+        self.assertIn('go build -o "/bin-store/$(basename -- "$BUILD_STAGING_DIR")/charter-ac.build.tmp"', SOURCE)
+        self.assertNotIn('ln "$BINARY_STORE_PATH"', SOURCE)
 
-    # ---- build-identity.json receipt ----------------------------------
+    # ---- defect 2: complete build identity ------------------------------
+
+    def test_changed_build_inputs_invalidate_cache_at_same_head(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
+            root = Path(temporary)
+            env, bin_dir, repo_info = self.publish_fixture(
+                root, root / "attempt-1", root / "docker-1.log")
+            repo, heads, trees = repo_info
+            result = self.run_publish(env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            pointer_a, _ = self.pointer_path(bin_dir, heads[0], trees[0])
+            self.assertTrue(pointer_a.is_file())
+            store = bin_dir / f"charter-ac-{BINARY_SHA256}"
+
+            variants = [
+                ("image", {"FAKE_IMAGE_ID": "sha256:" + "b" * 64},
+                 dict(image_id="sha256:" + "b" * 64)),
+                ("toolchain", {"FAKE_GO_VERSION": "go version go1.25.11 linux/amd64"},
+                 dict(go_version="go version go1.25.11 linux/amd64")),
+                ("goflags", {"PP10_BUILD_GOFLAGS": "-trimpath"},
+                 dict(goflags="-trimpath")),
+                ("goos", {"PP10_TARGET_GOOS": "windows"},
+                 dict(goos="windows")),
+            ]
+            for index, (label, extra, identity_kwargs) in enumerate(variants, start=2):
+                with self.subTest(changed=label):
+                    w = root / f"attempt-{index}"
+                    log = root / f"docker-{index}.log"
+                    env_n, _, _ = self.publish_fixture(
+                        root, w, log, repo_info=repo_info, env_extra=extra)
+                    result_n = self.run_publish(env_n)
+                    self.assertEqual(result_n.returncode, 0, result_n.stdout + result_n.stderr)
+                    # Same HEAD, changed input: the old cache must NOT hit.
+                    self.assertEqual(len(self.build_calls(log)), 1, label)
+                    pointer_n, _ = self.pointer_path(
+                        bin_dir, heads[0], trees[0], **identity_kwargs)
+                    self.assertTrue(pointer_n.is_file(), label)
+                    self.assertNotEqual(pointer_n, pointer_a)
+                    # Historical entries are preserved, never evicted.
+                    self.assertTrue(pointer_a.is_file())
+                    self.assertEqual(store.read_bytes(), BINARY_CONTENT.encode())
+                    self.assertEqual((w / "out" / "charter-ac").read_bytes(), BINARY_CONTENT.encode())
+
+            # Back to the original identity: verified hit, no rebuild.
+            w_last = root / "attempt-last"
+            log_last = root / "docker-last.log"
+            env_last, _, _ = self.publish_fixture(
+                root, w_last, log_last, repo_info=repo_info)
+            result_last = self.run_publish(env_last)
+            self.assertEqual(result_last.returncode, 0, result_last.stdout + result_last.stderr)
+            self.assertEqual(self.build_calls(log_last), [])
+
+    def test_legacy_per_head_pointer_is_ignored(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
+            root = Path(temporary)
+            w = root / "attempt"
+            docker_log = root / "docker.log"
+            env, bin_dir, repo_info = self.publish_fixture(root, w, docker_log)
+            repo, heads, trees = repo_info
+            store = bin_dir / f"charter-ac-{BINARY_SHA256}"
+            store.write_bytes(BINARY_CONTENT.encode())
+            store.chmod(0o555)
+            legacy = bin_dir / f".charter-ac-{heads[0]}.sha256"
+            legacy.write_text(BINARY_SHA256 + "\n")
+            result = self.run_publish(env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            # A HEAD-only pointer must never produce a hit.
+            self.assertEqual(len(self.build_calls(docker_log)), 1)
+            # The legacy file is historical residue: left untouched.
+            self.assertEqual(legacy.read_text(), BINARY_SHA256 + "\n")
+            pointer, _ = self.pointer_path(bin_dir, heads[0], trees[0])
+            self.assertTrue(pointer.is_file())
+            self.assertEqual((w / "out" / "charter-ac").read_bytes(), BINARY_CONTENT.encode())
+
+    def test_ambiguous_build_identity_fails_closed(self):
+        cases = [
+            ("image-inspect-fails", {"FAKE_IMAGE_INSPECT_FAIL": "1"},
+             "refusing unresolved build image identity"),
+            ("image-id-empty", {"FAKE_IMAGE_ID": ""},
+             "refusing unresolved build image identity"),
+            ("go-env-empty", {"FAKE_GO_ENV_EMPTY": "1"},
+             "refusing ambiguous build target platform"),
+            ("image-ref-spaced", {"PP10_BUILD_IMAGE": "bad image"},
+             "refusing ambiguous build image identity"),
+        ]
+        for label, extra, message in cases:
+            with self.subTest(kind=label), tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
+                root = Path(temporary)
+                w = root / "attempt"
+                docker_log = root / "docker.log"
+                env, bin_dir, _ = self.publish_fixture(
+                    root, w, docker_log, env_extra=extra)
+                result = self.run_publish(env)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(self.build_calls(docker_log), [])
+                self.assertFalse((w / "out" / "charter-ac").exists())
+                self.assertEqual(
+                    [p for p in bin_dir.iterdir() if p.name.startswith(".charter-ac-build-")], [])
 
     def test_build_identity_receipt_schema(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
@@ -495,16 +825,21 @@ class PP10SharedCacheTests(unittest.TestCase):
             start = SOURCE.index('python3 - "$W/out/build-identity.json"')
             end = SOURCE.index("\nPY\n", start) + len("\nPY\n")
             snippet = SOURCE[start:end]
+            head = "0123456789abcdef0123456789abcdef01234567"
+            tree = "c" * 40
+            identity = canonical_identity(head, tree)
+            build_id, canonical = build_id_for(identity)
             env = dict(os.environ)
             env.update(
-                W=str(w), HEAD=HEAD, TREE_OID="c" * 40,
-                GO_VERSION="go version go1.26.0 linux/amd64",
+                W=str(w), HEAD=head, TREE_OID=tree,
                 BINARY_SHA256=BINARY_SHA256,
                 BINARY_BYTES=str(len(BINARY_CONTENT.encode())),
                 BINARY_STORE_PATH=str(store),
-                LINK_MODE="copy-exdev",
+                LINK_MODE="copy",
                 GOCACHE_DIR=str(root / "shared" / "gocache"),
                 SHARED=str(root / "shared"),
+                BUILD_ID=build_id,
+                BUILD_IDENTITY_JSON=canonical,
             )
             result = self.run_bash(
                 "set -euo pipefail\n" + snippet + '\nchmod 600 "$W/out/build-identity.json"\n', env)
@@ -513,22 +848,229 @@ class PP10SharedCacheTests(unittest.TestCase):
             self.assertEqual(receipt_path.stat().st_mode & 0o777, 0o600)
             receipt = json.loads(receipt_path.read_text())
             self.assertEqual(set(receipt), {
-                "schema", "producer_sha", "tree_oid", "go_version", "binary_sha256",
-                "binary_bytes", "binary_store_path", "link_mode", "gocache_root",
-                "shared_root", "build_cache",
+                "schema", "producer_sha", "tree_oid", "build_id", "build_inputs",
+                "go_version", "build_image", "build_image_id", "target_goos",
+                "target_goarch", "cgo_enabled", "binary_sha256", "binary_bytes",
+                "binary_store_path", "attempt_materialization", "link_mode",
+                "gocache_root", "shared_root", "build_cache",
             })
-            self.assertEqual(receipt["schema"], "pp10-build-identity-v1")
-            self.assertEqual(receipt["producer_sha"], HEAD)
-            self.assertEqual(receipt["tree_oid"], "c" * 40)
-            self.assertEqual(receipt["go_version"], "go version go1.26.0 linux/amd64")
+            self.assertEqual(receipt["schema"], "pp10-build-identity-v2")
+            self.assertEqual(receipt["producer_sha"], head)
+            self.assertEqual(receipt["tree_oid"], tree)
+            self.assertEqual(receipt["build_id"], build_id)
+            self.assertEqual(receipt["build_inputs"], identity)
+            recomputed, _ = build_id_for(receipt["build_inputs"])
+            self.assertEqual(recomputed, receipt["build_id"])
+            self.assertEqual(receipt["go_version"], DEFAULT_GO_VERSION)
+            self.assertEqual(receipt["build_image"], DEFAULT_BUILD_IMAGE)
+            self.assertEqual(receipt["build_image_id"], DEFAULT_IMAGE_ID)
+            self.assertEqual(receipt["target_goos"], "linux")
+            self.assertEqual(receipt["target_goarch"], "amd64")
+            self.assertEqual(receipt["cgo_enabled"], 0)
             self.assertEqual(receipt["binary_sha256"], BINARY_SHA256)
             self.assertIsInstance(receipt["binary_bytes"], int)
             self.assertEqual(receipt["binary_bytes"], len(BINARY_CONTENT.encode()))
             self.assertEqual(receipt["binary_store_path"], str(store))
-            self.assertEqual(receipt["link_mode"], "copy-exdev")
+            self.assertEqual(receipt["attempt_materialization"], "copy")
+            self.assertEqual(receipt["link_mode"], "copy")
             self.assertEqual(receipt["gocache_root"], str(root / "shared" / "gocache"))
             self.assertEqual(receipt["shared_root"], str(root / "shared"))
             self.assertEqual(receipt["build_cache"], "shared-reference-not-copied")
+
+    # ---- defect 3: mutation isolation -----------------------------------
+
+    def test_attempt_mutation_cannot_corrupt_canonical_or_other_attempt(self):
+        for label, fake_cp in [("filesystem-default", None),
+                               ("simulated-reflink", FAKE_CP_REFLINK_OK)]:
+            with self.subTest(kind=label), tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
+                root = Path(temporary)
+                w1 = root / "attempt-1"
+                env1, bin_dir, repo_info = self.publish_fixture(
+                    root, w1, root / "docker-1.log", fake_cp=fake_cp)
+                result1 = self.run_publish(env1)
+                self.assertEqual(result1.returncode, 0, result1.stdout + result1.stderr)
+                store = bin_dir / f"charter-ac-{BINARY_SHA256}"
+                attempt1 = w1 / "out" / "charter-ac"
+                # The attempt owner chmods +07xx and appends: with a hard
+                # link this corrupts the canonical inode for everyone.
+                attempt1.chmod(0o755)
+                with open(attempt1, "ab") as handle:
+                    handle.write(b"evil\n")
+                attempt1.chmod(0o777)
+                self.assertEqual(
+                    hashlib.sha256(store.read_bytes()).hexdigest(), BINARY_SHA256)
+                self.assertEqual(store.read_bytes(), BINARY_CONTENT.encode())
+                self.assertEqual(store.stat().st_mode & 0o777, 0o555)
+                # A second attempt still receives the pristine artifact.
+                w2 = root / "attempt-2"
+                env2, _, _ = self.publish_fixture(
+                    root, w2, root / "docker-2.log", fake_cp=fake_cp, repo_info=repo_info)
+                result2 = self.run_publish(env2)
+                self.assertEqual(result2.returncode, 0, result2.stdout + result2.stderr)
+                attempt2 = w2 / "out" / "charter-ac"
+                self.assertEqual(attempt2.read_bytes(), BINARY_CONTENT.encode())
+                self.assertEqual(
+                    hashlib.sha256(store.read_bytes()).hexdigest(), BINARY_SHA256)
+
+    # ---- defect 1: concurrency -------------------------------------------
+
+    def test_cross_head_concurrent_builders_do_not_interfere(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
+            root = Path(temporary)
+            repo_info = self.make_repo(root)
+            repo, heads, trees = repo_info
+            specs = []
+            for index, (head, content) in enumerate([
+                    (heads[0], "binary-one\n"), (heads[1], "binary-two\n")]):
+                w = root / f"attempt-{index}"
+                log = root / f"docker-{index}.log"
+                marker = root / f"ready-{index}"
+                env, bin_dir, _ = self.publish_fixture(
+                    root, w, log, head=head, repo_info=repo_info, env_extra={
+                        "FAKE_BINARY_CONTENT": content,
+                        "FAKE_BUILD_SLEEP": "2",
+                        "FAKE_READY_MARKER": str(marker),
+                    })
+                specs.append((w, log, marker, env, content, head, trees[index]))
+            procs = [
+                subprocess.Popen(
+                    ["bash", "-c", self.publish_script(), "shared-cache-test"],
+                    env=spec[3], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                for spec in specs
+            ]
+            # Both builders are inside their builds (staging files live)
+            # before either may publish: a cross-HEAD sweep would kill one.
+            for spec in specs:
+                self.assertTrue(self.wait_for_file(spec[2]), "builder never became ready")
+            outcomes = [proc.communicate(timeout=30) for proc in procs]
+            for (w, log, marker, env, content, head, tree), proc, (stdout, stderr) in zip(specs, procs, outcomes):
+                self.assertEqual(proc.returncode, 0, stdout + stderr)
+                digest = hashlib.sha256(content.encode()).hexdigest()
+                attempt = w / "out" / "charter-ac"
+                self.assertEqual(attempt.read_bytes(), content.encode())
+                store = bin_dir / f"charter-ac-{digest}"
+                self.assertEqual(store.read_bytes(), content.encode())
+                pointer, _ = self.pointer_path(bin_dir, head, tree)
+                self.assertEqual(pointer.read_text().strip(), digest)
+            self.assertEqual(self.staging_dirs(bin_dir), [])
+            inodes = {
+                (specs[0][0] / "out" / "charter-ac").stat().st_ino,
+                (specs[1][0] / "out" / "charter-ac").stat().st_ino,
+            }
+            self.assertEqual(len(inodes), 2)
+
+    def test_same_identity_concurrent_publication_is_correct(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
+            root = Path(temporary)
+            repo_info = self.make_repo(root)
+            repo, heads, trees = repo_info
+            specs = []
+            for index in (1, 2):
+                w = root / f"attempt-{index}"
+                log = root / f"docker-{index}.log"
+                marker = root / f"ready-{index}"
+                env, bin_dir, _ = self.publish_fixture(
+                    root, w, log, head=heads[0], repo_info=repo_info, env_extra={
+                        "FAKE_BUILD_SLEEP": "2",
+                        "FAKE_READY_MARKER": str(marker),
+                    })
+                specs.append((w, log, marker, env))
+            procs = [
+                subprocess.Popen(
+                    ["bash", "-c", self.publish_script(), "shared-cache-test"],
+                    env=spec[3], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                for spec in specs
+            ]
+            for spec in specs:
+                self.assertTrue(self.wait_for_file(spec[2]), "builder never became ready")
+            outcomes = [proc.communicate(timeout=30) for proc in procs]
+            for (w, log, marker, env), proc, (stdout, stderr) in zip(specs, procs, outcomes):
+                self.assertEqual(proc.returncode, 0, stdout + stderr)
+                self.assertEqual((w / "out" / "charter-ac").read_bytes(), BINARY_CONTENT.encode())
+            # Both entered the build before either could publish.
+            total_builds = sum(len(self.build_calls(spec[1])) for spec in specs)
+            self.assertEqual(total_builds, 2)
+            store = bin_dir / f"charter-ac-{BINARY_SHA256}"
+            self.assertEqual(store.read_bytes(), BINARY_CONTENT.encode())
+            pointer, _ = self.pointer_path(bin_dir, heads[0], trees[0])
+            self.assertEqual(pointer.read_text().strip(), BINARY_SHA256)
+            self.assertEqual(self.staging_dirs(bin_dir), [])
+            inode_set = {
+                store.stat().st_ino,
+                (specs[0][0] / "out" / "charter-ac").stat().st_ino,
+                (specs[1][0] / "out" / "charter-ac").stat().st_ino,
+            }
+            self.assertEqual(len(inode_set), 3)
+
+    def test_interrupted_build_preserves_valid_object_and_residue(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
+            root = Path(temporary)
+            env, bin_dir, repo_info = self.publish_fixture(
+                root, root / "attempt-1", root / "docker-1.log")
+            repo, heads, trees = repo_info
+            result = self.run_publish(env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            store_a = bin_dir / f"charter-ac-{BINARY_SHA256}"
+            pointer_a, _ = self.pointer_path(bin_dir, heads[0], trees[0])
+            valid_bytes = store_a.read_bytes()
+            valid_pointer = pointer_a.read_bytes()
+
+            # A different identity (image B) is killed mid-build.
+            interrupted_content = "interrupted-binary\n"
+            interrupted_sha = hashlib.sha256(interrupted_content.encode()).hexdigest()
+            marker = root / "ready-interrupted"
+            env_b, _, _ = self.publish_fixture(
+                root, root / "attempt-2", root / "docker-2.log",
+                repo_info=repo_info, env_extra={
+                    "FAKE_BINARY_CONTENT": interrupted_content,
+                    "FAKE_IMAGE_ID": "sha256:" + "b" * 64,
+                    "FAKE_BUILD_SLEEP": "30",
+                    "FAKE_READY_MARKER": str(marker),
+                })
+            proc = subprocess.Popen(
+                ["bash", "-c", self.publish_script(), "shared-cache-test"],
+                env=env_b, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                start_new_session=True)
+            try:
+                self.assertTrue(self.wait_for_file(marker), "builder never became ready")
+            finally:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate(timeout=15)
+            # The pre-existing valid object and pointer are untouched; no
+            # half-published entry exists for the interrupted identity.
+            self.assertEqual(store_a.read_bytes(), valid_bytes)
+            self.assertEqual(pointer_a.read_bytes(), valid_pointer)
+            pointer_b, _ = self.pointer_path(
+                bin_dir, heads[0], trees[0], image_id="sha256:" + "b" * 64)
+            self.assertFalse(pointer_b.exists())
+            self.assertFalse((bin_dir / f"charter-ac-{interrupted_sha}").exists())
+            # The killed builder's residue survives, attributable.
+            residue = self.staging_dirs(bin_dir)
+            self.assertEqual(len(residue), 1)
+            self.assertEqual(
+                (residue[0] / "charter-ac.build.tmp").read_bytes(),
+                interrupted_content.encode())
+
+            # Re-running identity B succeeds without sweeping the residue
+            # or disturbing identity A's historical entry.
+            w3 = root / "attempt-3"
+            log3 = root / "docker-3.log"
+            env3, _, _ = self.publish_fixture(
+                root, w3, log3, repo_info=repo_info, env_extra={
+                    "FAKE_BINARY_CONTENT": interrupted_content,
+                    "FAKE_IMAGE_ID": "sha256:" + "b" * 64,
+                })
+            result3 = self.run_publish(env3)
+            self.assertEqual(result3.returncode, 0, result3.stdout + result3.stderr)
+            self.assertEqual(len(self.build_calls(log3)), 1)
+            self.assertEqual(pointer_b.read_text().strip(), interrupted_sha)
+            self.assertEqual(
+                (bin_dir / f"charter-ac-{interrupted_sha}").read_bytes(),
+                interrupted_content.encode())
+            self.assertEqual((w3 / "out" / "charter-ac").read_bytes(), interrupted_content.encode())
+            self.assertEqual(store_a.read_bytes(), valid_bytes)
+            self.assertEqual(pointer_a.read_bytes(), valid_pointer)
+            self.assertEqual(self.staging_dirs(bin_dir), residue)
 
     # ---- preserve_attempt exclusion + retained bytes ------------------
 
@@ -569,9 +1111,6 @@ class PP10SharedCacheTests(unittest.TestCase):
 
     def test_cleanup_records_retained_attempt_bytes_before_preserve(self):
         cleanup = segment("cleanup() {", "\ntrap cleanup EXIT")
-        # Capture first (before the readback block writes cleanup_exit, so
-        # a du failure is recorded there), then append after the block and
-        # before preserve_attempt.
         i_capture = cleanup.index('retained_bytes=$(du -sb "$W"')
         i_block_end = cleanup.index('} > "$W/out/cleanup-readback.txt"')
         i_retained = cleanup.index("printf 'retained_attempt_bytes=%s\\n'")
@@ -601,10 +1140,6 @@ class PP10SharedCacheTests(unittest.TestCase):
             self.assertNotIn("retained_attempt_bytes_partial=1", lines)
 
     def test_cleanup_du_failure_records_partial_and_cleanup_failed(self):
-        # Fake du: partial-value arm prints a real (partial) total then
-        # exits nonzero; empty arm prints nothing and exits nonzero.
-        # Neither may mask the failure: partial=1, cleanup_failed=1, and
-        # the real value (when produced) is emitted — never empty.
         cases = [
             (
                 "partial-value",
@@ -639,8 +1174,6 @@ class PP10SharedCacheTests(unittest.TestCase):
                 env.update(W=str(w), PATH=f"{fakebin}:{os.environ['PATH']}")
                 result = self.run_bash(self.cleanup_retained_script(), env)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                # cleanup_failed recorded (printed by the harness after
-                # the extracted capture+appends), partial line appended.
                 self.assertIn("cleanup_failed=1", result.stdout)
                 lines = (w / "out" / "cleanup-readback.txt").read_text().splitlines()
                 self.assertEqual(lines, expected_lines)
@@ -650,7 +1183,6 @@ class PP10SharedCacheTests(unittest.TestCase):
                     if re.fullmatch(r"retained_attempt_bytes=(\d+)", line)
                 ]
                 if label == "partial-value":
-                    # Real value emitted, not a fabricated 1 or empty.
                     self.assertEqual(retained, ["retained_attempt_bytes=4096"])
                 else:
                     self.assertEqual(retained, [])
