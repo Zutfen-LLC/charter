@@ -52,6 +52,14 @@
 #     cleanup failed or is unknown, run exits 1; if the workload exit is
 #     already nonzero it is preserved unchanged and cleanup failure is
 #     visible only in the receipt/stderr, never masking the workload.
+#   SIGINT precondition (run mode): forwarding works only when the
+#   launcher starts with SIGINT not ignored — e.g. from an interactive
+#   shell, a job-control shell, or a supervisor that resets the
+#   disposition. A launcher started as a background job from a
+#   non-interactive shell without job control inherits SIGINT as
+#   ignored, and bash cannot trap a signal ignored on entry, so the
+#   INT trap never fires and the workload runs to natural completion.
+#   SIGTERM handling is unaffected by this precondition.
 #
 # dsn: prints the stored DSN to stdout only. The DSN embeds the per-run
 # password and is secret-bearing: consume it into an environment variable
@@ -354,12 +362,14 @@ do_start() {
   [[ $pg_port =~ ^[0-9]+$ ]] || { echo "could not read back the assigned loopback port for container '$container_name'" >&2; exit 1; }
   dsn="postgres://${pg_user}:${pg_password}@127.0.0.1:${pg_port}/${pg_db}?sslmode=disable"
   write_state_file  # final update with exact container ID, assigned port and DSN
-  local i
-  for i in $(seq 1 60); do
-    if docker exec "$container_id" pg_isready -U "$pg_user" -d "$pg_db" >/dev/null 2>&1; then break; fi
+  local i ready=no
+  for i in $(seq 1 180); do
+    if docker exec "$container_id" pg_isready -U "$pg_user" -d "$pg_db" >/dev/null 2>&1; then ready=yes; break; fi
     sleep 1
   done
-  docker exec "$container_id" pg_isready -U "$pg_user" -d "$pg_db" >/dev/null
+  if [[ $ready != yes ]]; then
+    echo "PostgreSQL container '$container_name' readiness timed out after 180 attempts: pg_isready did not succeed" >&2; exit 1
+  fi
 }
 
 # --- Teardown -----------------------------------------------------------------

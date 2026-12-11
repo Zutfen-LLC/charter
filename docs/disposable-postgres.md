@@ -46,6 +46,15 @@ preserved (see "Exit status" in the script header for the signal and
 cleanup-failure rules), and `<state_dir>/cleanup-receipt.txt` records
 the outcome.
 
+**SIGINT precondition (`run` mode):** SIGINT forwarding requires the
+launcher to start with SIGINT not ignored — for example from an
+interactive shell, a job-control shell, or a supervisor that resets the
+disposition. A launcher started as a background job from a
+non-interactive shell without job control inherits SIGINT as ignored,
+and bash cannot trap a signal ignored on entry, so the INT trap
+silently never fires and the workload runs to natural completion.
+SIGTERM handling is unaffected by this precondition.
+
 ## Manual usage: `start` / `dsn` / `stop`
 
 ```bash

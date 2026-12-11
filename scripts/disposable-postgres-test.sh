@@ -192,6 +192,10 @@ has "assigned port validated numeric" '[[ $pg_port =~ ^[0-9]+$ ]]'
 has "dsn built from read-back port" 'dsn="postgres://${pg_user}:${pg_password}@127.0.0.1:${pg_port}/${pg_db}?sslmode=disable"'
 has "readiness by exact id" 'docker exec "$container_id" pg_isready -U "$pg_user" -d "$pg_db"'
 hasnt "readiness not by planned name" 'docker exec "$container_name" pg_isready'
+has "readiness loop budget 180 attempts" 'seq 1 180'
+hasnt "old readiness loop budget removed" 'seq 1 60'
+has "readiness timeout checks ready flag" 'if [[ $ready != yes ]]; then'
+has "readiness timeout message names container" "readiness timed out after 180 attempts"
 has "start prints state paths only" 'printf '\''state_dir=%s\nstate_file=%s\ncleanup_receipt=%s\n'\'' "$state_dir" "$state_file" "$receipt_file"'
 
 # Teardown: order, created-flag volume guard, absent mapping, receipt.
@@ -224,6 +228,9 @@ has "INT forwarded to workload" 'kill -INT "$workload_pid"'
 has "TERM forwarded to workload" 'kill -TERM "$workload_pid"'
 has "run INT trap handler" 'trap handle_int INT'
 has "run TERM trap handler" 'trap handle_term TERM'
+has "SIGINT precondition documented in header" 'launcher starts with SIGINT not ignored'
+has "SIGINT ignored-on-entry limitation documented" 'bash cannot trap a signal ignored on entry'
+has "SIGTERM unaffected by SIGINT precondition" 'SIGTERM handling is unaffected by this precondition'
 has "start INT trap 130" "trap 'exit 130' INT"
 has "start TERM trap 143" "trap 'exit 143' TERM"
 has "signal during start exits 130" 'else exit 130; fi'
