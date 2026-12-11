@@ -60,7 +60,7 @@ func TestReleaseAuthorityExactPredecessorAndRerun(t *testing.T) {
 	must(db.QueryRow(ctx, `SELECT to_jsonb(a)::text FROM synthetic_inspection_audit a WHERE audit_id=$1`, audit).Scan(&before))
 	applied, err := migrate.Up(ctx, db)
 	must(err)
-	if !slices.Equal(applied, []string{next, "0020_recovery_drain_binding.sql", "0021_governing_authority_reads.sql", "0022_guarded_epoch_writer.sql", "0023_fence_append_pending.sql"}) {
+	if !slices.Equal(applied, []string{next, "0020_recovery_drain_binding.sql", "0021_governing_authority_reads.sql", "0022_guarded_epoch_writer.sql", "0023_fence_append_pending.sql", "0024_records_credentials.sql"}) {
 		t.Fatalf("delta=%v", applied)
 	}
 	var preserved string

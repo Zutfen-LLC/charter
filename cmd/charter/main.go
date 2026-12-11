@@ -76,11 +76,14 @@ func migrateOnly(ctx context.Context, cfg config.Config) error {
 
 // Serving holds the runtime pools after every safety check has passed.
 type Serving struct {
-	Workspace, Evidence, Budget *pgxpool.Pool
-	qualification               qualificationStatement
+	Workspace, Evidence, Budget, Records *pgxpool.Pool
+	qualification                        qualificationStatement
 }
 
 func (s *Serving) Close() {
+	if s.Records != nil {
+		s.Records.Close()
+	}
 	if s.Budget != nil {
 		s.Budget.Close()
 	}
@@ -90,6 +93,34 @@ func (s *Serving) Close() {
 	if s.Evidence != nil {
 		s.Evidence.Close()
 	}
+}
+
+// checkDistinctLogins refuses any pair of configured serving credentials
+// that authenticate as the same PostgreSQL login (RC4-a: workspace,
+// evidence, budget and records logins are pairwise distinct). Only login
+// names are compared; errors never include connection strings.
+func checkDistinctLogins(cfg config.Config) error {
+	type named struct{ what, dsn string }
+	dsns := []named{{"workspace", cfg.DatabaseURL}, {"evidence", cfg.EvidenceDatabaseURL}}
+	if cfg.BudgetDatabaseURL != "" {
+		dsns = append(dsns, named{"budget", cfg.BudgetDatabaseURL})
+	}
+	if cfg.RecordsDatabaseURL != "" {
+		dsns = append(dsns, named{"records", cfg.RecordsDatabaseURL})
+	}
+	logins := map[string]string{}
+	for _, d := range dsns {
+		parsed, err := pgxpool.ParseConfig(d.dsn)
+		if err != nil {
+			return errors.New("cannot parse " + d.what + " database configuration")
+		}
+		login := parsed.ConnConfig.User
+		if prev, dup := logins[login]; dup {
+			return errors.New("the " + prev + " and " + d.what + " logins must be different credentials")
+		}
+		logins[login] = d.what
+	}
+	return nil
 }
 
 // openServing opens the two least-privilege pools and REFUSES to continue on
@@ -106,6 +137,19 @@ func openServing(ctx context.Context, cfg config.Config) (*Serving, error) {
 	}
 	if cfg.DatabaseURL == cfg.EvidenceDatabaseURL {
 		return nil, errors.New("the workspace and evidence logins must be different credentials")
+	}
+	// RC4-a (D-RC4-4): on the standard profile with the authenticated API
+	// enabled there is no records-disabled mode; a missing records login
+	// refuses startup. The synthetic retained lab profile is unchanged
+	// (AC-08): it serves through its own inspection logins, not this pool.
+	recordsRequired := cfg.OIDC.Configured() && cfg.EvidenceBackend != config.EvidenceBackendRetentionS3
+	if recordsRequired && cfg.RecordsDatabaseURL == "" {
+		return nil, errors.New("CHARTER_RECORDS_DATABASE_URL (records login) is required to enable the authenticated API")
+	}
+	if cfg.RecordsDatabaseURL != "" {
+		if err := checkDistinctLogins(cfg); err != nil {
+			return nil, err
+		}
 	}
 	s := &Serving{}
 	var err error
@@ -132,6 +176,17 @@ func openServing(ctx context.Context, cfg config.Config) (*Serving, error) {
 		s.Close()
 		return nil, err
 	}
+	if cfg.RecordsDatabaseURL != "" {
+		if s.Records, err = openPool(ctx, cfg.RecordsDatabaseURL); err != nil {
+			s.Close()
+			return nil, errors.New("cannot configure records database")
+		}
+		w, r := s.Workspace.Config().ConnConfig, s.Records.Config().ConnConfig
+		if w.Host != r.Host || w.Port != r.Port || w.Database != r.Database || w.RuntimeParams["search_path"] != r.RuntimeParams["search_path"] {
+			s.Close()
+			return nil, errors.New("records and workspace credentials must target the same database and schema")
+		}
+	}
 	if cfg.BudgetDatabaseURL != "" {
 		s.Budget, err = openPool(ctx, cfg.BudgetDatabaseURL)
 		if err != nil {
@@ -154,6 +209,12 @@ func openServing(ctx context.Context, cfg config.Config) (*Serving, error) {
 	for _, check := range []func() error{
 		func() error { return evidence.CheckWorkspaceRuntime(ctx, s.Workspace) },
 		func() error { return evidence.CheckEvidenceRuntime(ctx, s.Evidence) },
+		func() error {
+			if s.Records == nil {
+				return nil
+			}
+			return records.CheckRecordsRuntime(ctx, s.Records)
+		},
 		func() error {
 			p, err := migrate.Pending(ctx, s.Workspace)
 			if err != nil {
@@ -210,6 +271,9 @@ func serveWithComposition(ctx context.Context, cfg config.Config, connector *sha
 	var backend evidence.Backend = ev.WithFence(fence)
 	info := server.PostgresEvidenceBackend()
 	depsReady := readinessDeps{pingAll{deps.Workspace, deps.Evidence}}
+	if deps.Records != nil {
+		depsReady = append(depsReady, deps.Records)
+	}
 	deployment := ""
 	if cfg.EvidenceBackend == config.EvidenceBackendRetentionS3 {
 		deployment = cfg.RetentionS3.Deployment
@@ -232,7 +296,16 @@ func serveWithComposition(ctx context.Context, cfg config.Config, connector *sha
 	// authoritative backend for enumeration, and (when the deployment binds a
 	// records-scoped storage credential) native legal holds and versioned
 	// deletes. The guard keeps new matching work under hold protection.
-	recordsService := &records.Service{Store: &records.Store{DB: deps.Workspace}, Backend: backend, Retained: cfg.EvidenceBackend == config.EvidenceBackendRetentionS3, Logf: log.Printf}
+	// RC4-a: every records transition (service, store, recorder guard,
+	// API and export handlers below) runs on the records credential when
+	// one is configured; the workspace pool is only the legacy fallback
+	// for the health-only and synthetic lab compositions, where no
+	// authenticated records route is served.
+	recordsPool := deps.Workspace
+	if deps.Records != nil {
+		recordsPool = deps.Records
+	}
+	recordsService := &records.Service{Store: &records.Store{DB: recordsPool}, Backend: backend, Retained: cfg.EvidenceBackend == config.EvidenceBackendRetentionS3, Logf: log.Printf}
 	if cfg.EvidenceBackend == config.EvidenceBackendRetentionS3 {
 		rec.RecoveryCatalog = recordsService.Store.RecoveryInventory
 		if cfg.RetentionS3.RecordsAccessKey == "" || cfg.RetentionS3.RecordsSecretFile == "" {
@@ -291,7 +364,7 @@ func serveWithComposition(ctx context.Context, cfg config.Config, connector *sha
 		if err != nil {
 			return err
 		}
-		auth := &server.Auth{Verifier: v, Store: &store.Store{DB: deps.Workspace}, Evidence: rec, Budget: ledger.Summary, SharePoint: connector, Records: recordsService}
+		auth := &server.Auth{Verifier: v, Store: &store.Store{DB: deps.Workspace, RecordsDB: deps.Records}, Evidence: rec, Budget: ledger.Summary, SharePoint: connector, Records: recordsService}
 		if retained, ok := backend.(*evidence.RetentionBackend); ok && recordsService.Storage != nil {
 			auth.Exports = &server.RetainedExports{Records: recordsService, Backend: retained}
 		}

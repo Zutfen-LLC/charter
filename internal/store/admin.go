@@ -6,6 +6,7 @@ import (
 	"errors"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Administrative mutations share one protocol (see inTx):
@@ -91,7 +92,7 @@ func (s *Store) GrantRole(ctx context.Context, actor Principal, userID, role str
 	if userID == actor.UserID && (role == RoleRecordsOfficer || role == RoleExportReviewer) {
 		return ErrForbidden
 	}
-	return s.inTx(ctx, actor, func(tx pgx.Tx) error {
+	return s.inTxPool(ctx, s.rolePool(role), actor, func(tx pgx.Tx) error {
 		var exists bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM users WHERE id=$1 AND tenant_id=$2)`, userID, actor.TenantID).Scan(&exists); err != nil {
 			return err
@@ -120,7 +121,7 @@ func (s *Store) RevokeRole(ctx context.Context, actor Principal, userID, role st
 	if !valid || !ValidRole(role) {
 		return ErrNotFound
 	}
-	return s.inTx(ctx, actor, func(tx pgx.Tx) error {
+	return s.inTxPool(ctx, s.rolePool(role), actor, func(tx pgx.Tx) error {
 		if role == RoleTenantAdmin {
 			if err := requireOtherActiveAdmin(ctx, tx, actor.TenantID, userID); err != nil {
 				return err
@@ -187,12 +188,25 @@ func requireOtherActiveAdmin(ctx context.Context, tx pgx.Tx, tenantID, target st
 // inTx runs fn in a transaction under the tenant-scoped lock, after
 // re-verifying (inside that lock) that the actor is still an active
 // tenant_admin. A stale Principal therefore cannot commit anything.
+// rolePool returns the pool for a tenant_roles grant/revoke: records
+// roles on the records credential when one is configured (RC4-a).
+func (s *Store) rolePool(role string) *pgxpool.Pool {
+	if (role == RoleRecordsOfficer || role == RoleExportReviewer) && s.RecordsDB != nil {
+		return s.RecordsDB
+	}
+	return s.DB
+}
+
 func (s *Store) inTx(ctx context.Context, actor Principal, fn func(pgx.Tx) error) error {
+	return s.inTxPool(ctx, s.DB, actor, fn)
+}
+
+func (s *Store) inTxPool(ctx context.Context, pool *pgxpool.Pool, actor Principal, fn func(pgx.Tx) error) error {
 	actor, okp := actor.canon() // callers canonicalize first; refuse here too
 	if !okp {
 		return ErrForbidden
 	}
-	tx, err := s.DB.Begin(ctx)
+	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return err
 	}

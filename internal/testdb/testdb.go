@@ -97,12 +97,13 @@ func Clone(t *testing.T, pool *pgxpool.Pool) *pgxpool.Pool {
 // claim anything about runtime protection must use these, not SET ROLE from an
 // owner connection.
 type Creds struct {
-	WorkspaceRole, EvidenceRole string
-	WorkspaceURL, EvidenceURL   string
+	WorkspaceRole, EvidenceRole, RecordsRole string
+	WorkspaceURL, EvidenceURL, RecordsURL    string
 	// OwnerURL authenticates as the schema owner (a superuser in tests) on the
 	// same schema: the credential the server must refuse to serve with.
 	OwnerURL            string
 	Workspace, Evidence *pgxpool.Pool
+	Records             *pgxpool.Pool
 }
 
 // Runtime creates the two login roles (random names, cluster-wide) for the
@@ -119,14 +120,20 @@ func Runtime(t *testing.T, owner *pgxpool.Pool) Creds {
 	var b [5]byte
 	_, _ = rand.Read(b[:])
 	sfx := hex.EncodeToString(b[:])
-	c := Creds{WorkspaceRole: "charter_rt_ws_" + sfx, EvidenceRole: "charter_rt_ev_" + sfx}
+	c := Creds{WorkspaceRole: "charter_rt_ws_" + sfx, EvidenceRole: "charter_rt_ev_" + sfx, RecordsRole: "charter_rt_rec_" + sfx}
 	pw := "pw-" + sfx
-	for role, member := range map[string]string{c.WorkspaceRole: "charter_workspace_app", c.EvidenceRole: "charter_evidence_app"} {
+	for role, member := range map[string]string{c.WorkspaceRole: "charter_workspace_app", c.EvidenceRole: "charter_evidence_app", c.RecordsRole: "charter_records_app"} {
 		if _, err := owner.Exec(ctx, `CREATE ROLE `+role+` LOGIN PASSWORD '`+pw+`'`); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := owner.Exec(ctx, `GRANT `+member+` TO `+role); err != nil {
+		var grpExists bool
+		if err := owner.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname=$1)`, member).Scan(&grpExists); err != nil {
 			t.Fatal(err)
+		}
+		if grpExists {
+			if _, err := owner.Exec(ctx, `GRANT `+member+` TO `+role); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	mk := func(role string) (string, *pgxpool.Pool) {
@@ -148,10 +155,12 @@ func Runtime(t *testing.T, owner *pgxpool.Pool) Creds {
 	c.OwnerURL = ov.String()
 	c.WorkspaceURL, c.Workspace = mk(c.WorkspaceRole)
 	c.EvidenceURL, c.Evidence = mk(c.EvidenceRole)
+	c.RecordsURL, c.Records = mk(c.RecordsRole)
 	t.Cleanup(func() {
 		c.Workspace.Close()
 		c.Evidence.Close()
-		for _, r := range []string{c.WorkspaceRole, c.EvidenceRole} {
+		c.Records.Close()
+		for _, r := range []string{c.WorkspaceRole, c.EvidenceRole, c.RecordsRole} {
 			_, _ = owner.Exec(context.Background(), `DROP OWNED BY `+r)
 			if _, err := owner.Exec(context.Background(), `DROP ROLE `+r); err != nil {
 				t.Errorf("cleanup of role %s failed: %v", r, err)

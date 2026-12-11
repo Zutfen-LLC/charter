@@ -40,7 +40,7 @@ func TestOpenServingRefusesUnsafeConfigurationAndAcceptsRestrictedLogins(t *test
 	c := testdb.Runtime(t, owner)
 	ownerURL := c.OwnerURL
 	ctx := context.Background()
-	good := config.Config{DatabaseURL: c.WorkspaceURL, EvidenceDatabaseURL: c.EvidenceURL}
+	good := config.Config{DatabaseURL: c.WorkspaceURL, EvidenceDatabaseURL: c.EvidenceURL, RecordsDatabaseURL: c.RecordsURL}
 	s, err := openServing(ctx, good)
 	if err != nil {
 		t.Fatalf("restricted logins rejected: %v", err)

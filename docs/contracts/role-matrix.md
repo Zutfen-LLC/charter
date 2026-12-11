@@ -31,3 +31,4 @@ Rules:
 4. **Operators** can keep the system running and restore it but cannot read content, change holds or approve anything.
 5. Authorization is evaluated by the control plane on every request, using `tenant_id` and `project_id` from the authenticated session, never from client-supplied fields.
 6. Break-glass access, if any, is out of scope for the pilot and must be added as a separately reviewed change.
+7. **Records-credential enforcement (RC4-a):** a `records_officer` / `export_reviewer` grant or revocation is executed on the dedicated records database credential inside the same tenant-locked transaction; the workspace credential cannot create or remove those rows at all (database trigger guard, migration 0024). The rules above (no self-grant, active `tenant_admin` actor, last-admin invariant) are unchanged.

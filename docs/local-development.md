@@ -14,9 +14,9 @@ scripts/dev.sh test
 Starts a throwaway Postgres (tmpfs, nothing persists), runs the gofmt check, `go vet`, Go tests (including migrations against the real DB) and the contract fixtures, then destroys the database. `scripts/dev.sh up|down` start/destroy the DB alone. The DB tests create a uniquely named `charter_test_*` schema and drop only that schema afterwards; tests that exercise runtime credentials also create (and drop) randomly named `charter_rt_*` login roles, so `CHARTER_TEST_DATABASE_URL` must be a disposable database whose user can create roles (a superuser such as the dev stack and CI use). Still prefer a disposable database for `CHARTER_TEST_DATABASE_URL`.
 
 ## Run the server
-The server never serves with the schema owner's credential and never migrates. Bootstrap (migrate as the owner, create the two least-privilege logins) is separate from serving:
+The server never serves with the schema owner's credential and never migrates. Bootstrap (migrate as the owner, create the least-privilege logins) is separate from serving:
 ```bash
-scripts/dev.sh up        # starts Postgres, runs `charter migrate` as the owner, creates charter_ws / charter_ev
+scripts/dev.sh up        # starts Postgres, runs `charter migrate` as the owner, creates charter_ws / charter_ev / charter_rec
 export CHARTER_DATABASE_URL='postgres://charter_ws:charter-ws-dev-only@127.0.0.1:55432/charter?sslmode=disable'
 export CHARTER_EVIDENCE_DATABASE_URL='postgres://charter_ev:charter-ev-dev-only@127.0.0.1:55432/charter?sslmode=disable'
 go run ./cmd/charter serve    # listens on 127.0.0.1:8080
@@ -28,8 +28,9 @@ scripts/dev.sh down
 | `CHARTER_MIGRATE_DATABASE_URL` | `charter migrate` only | schema **owner**; `serve` refuses to start if this is set |
 | `CHARTER_DATABASE_URL` | `serve` | workspace login, member of `charter_workspace_app` (no privilege on evidence tables) |
 | `CHARTER_EVIDENCE_DATABASE_URL` | `serve` | evidence login, member of `charter_evidence_app` (INSERT and SELECT on evidence tables only) |
+| `CHARTER_RECORDS_DATABASE_URL` | `serve` | records login, member of `charter_records_app` (only login that may write records tables and records-role rows; required when the authenticated API is enabled) |
 
-At startup `serve` validates the [restricted runtime credential profile](runtime-protection.md), takes the [ownership and drain fence](fence-ownership.md), and recovers unfinished turns before accepting requests. Authenticated model serving also requires the separately provisioned accounting login; see [C05 setup and the local endpoint protocol](model-routing-and-budget.md). For a shared environment create the logins with `scripts/provision-runtime-roles.sql` (real secrets) after `charter migrate`. `/healthz` is liveness; `/readyz` pings both pools and returns 503 if either is unreachable. A process that loses ownership stops serving rather than reconnecting and continuing. `charter migrate` falls back to `CHARTER_DATABASE_URL` only as a development convenience.
+At startup `serve` validates the [restricted runtime credential profile](runtime-protection.md), takes the [ownership and drain fence](fence-ownership.md), and recovers unfinished turns before accepting requests. Authenticated model serving also requires the separately provisioned accounting login; see [C05 setup and the local endpoint protocol](model-routing-and-budget.md). For a shared environment create the logins with `scripts/provision-runtime-roles.sql` (real secrets) after `charter migrate`. `/healthz` is liveness; `/readyz` pings the serving pools and returns 503 if either is unreachable. A process that loses ownership stops serving rather than reconnecting and continuing. `charter migrate` falls back to `CHARTER_DATABASE_URL` only as a development convenience.
 
 ## Evidence backends
 

@@ -1,4 +1,4 @@
--- Create the two serving LOGIN roles (idempotent). Run as a database
+-- Create the serving LOGIN roles (idempotent). Run as a database
 -- administrator AFTER `charter migrate`, which creates the NOLOGIN roles they
 -- join. Usage:
 --   psql -v ws_user=charter_ws -v ws_password=... -v ev_user=charter_ev -v ev_password=... \
@@ -18,4 +18,10 @@ SELECT format('GRANT charter_evidence_app TO %I', :'ev_user') \gexec
 SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', :'budget_user', :'budget_password')
  WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'budget_user') \gexec
 SELECT format('GRANT charter_budget_app TO %I', :'budget_user') \gexec
+\endif
+
+\if :{?rec_user}
+SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', :'rec_user', :'rec_password')
+ WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'rec_user') \gexec
+SELECT format('GRANT charter_records_app TO %I', :'rec_user') \gexec
 \endif
