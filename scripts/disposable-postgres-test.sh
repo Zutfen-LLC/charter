@@ -16,10 +16,13 @@
 # exact-ID label-verified teardown (container, volume only-if-created,
 # network; no name-only volume removal, no listing/prune removal), the
 # cleanup receipt fields, daemon-down unknown semantics, signal traps
-# with forwarding to the workload, monitor-mode workload spawn (so the
-# workload does not inherit ignored SIGINT), teardown INT/TERM ignore,
-# receipt-write failure signalling, mktemp state-file writes, and
-# workload-exit preservation.
+# with forwarding to the workload process group (guarded by a /proc
+# pgrp==pid check, plain-pid fallback), monitor-mode workload spawn
+# (so the workload does not inherit ignored SIGINT), teardown
+# INT/TERM/HUP/QUIT ignore installed before EXIT untrap in every
+# cleanup path, receipt mktemp+chmod+mv with cleanup_exit forced
+# before the final write, mktemp state-file writes with tmp orphan
+# cleanup on failure, and workload-exit preservation.
 # To demonstrate failure on a defective launcher, point this test at a
 # defective variant in scratch space (see the usage line below).
 #
@@ -52,6 +55,55 @@ ordered() {
     prev=$cur
   done
   ok "$desc"
+}
+# scoped_ordered <desc> <function-start-literal> <pat1> <pat2> [...]:
+# patterns must appear in order in successive lines inside the first
+# function whose opening line contains the start literal (functions end
+# with a bare '}' at column 0 in the launcher). Unlike ordered(), this
+# is not confused by the same literal occurring in other functions.
+scoped_ordered() {
+  local desc=$1 start=$2; shift 2
+  local -a pats=("$@")
+  local idx=0 line= infunc=no
+  while IFS= read -r line || [[ -n $line ]]; do
+    if [[ $infunc == no ]]; then
+      if [[ $line == *"$start"* ]]; then infunc=yes; fi
+      continue
+    fi
+    if [[ $idx -lt ${#pats[@]} && $line == *"${pats[$idx]}"* ]]; then
+      idx=$((idx + 1))
+    fi
+    if [[ $line == '}' ]]; then break; fi
+  done < "$script"
+  if [[ $idx -eq ${#pats[@]} ]]; then ok "$desc"; else bad "$desc (only $idx/${#pats[@]} matched in order inside: $start)"; fi
+}
+# scoped_hasnt <desc> <function-start-literal> <pattern>: pattern must
+# not occur inside the first matching function.
+scoped_hasnt() {
+  local desc=$1 start=$2 pat=$3 line= infunc=no found=no
+  while IFS= read -r line || [[ -n $line ]]; do
+    if [[ $infunc == no ]]; then
+      if [[ $line == *"$start"* ]]; then infunc=yes; fi
+      continue
+    fi
+    if [[ $line == *"$pat"* ]]; then found=yes; fi
+    if [[ $line == '}' ]]; then break; fi
+  done < "$script"
+  if [[ $found == no ]]; then ok "$desc"; else bad "$desc (unexpected inside $start: $pat)"; fi
+}
+# scoped_count <desc> <function-start-literal> <pattern> <expected>:
+# exact occurrence count of pattern inside the first matching function.
+scoped_count() {
+  local desc=$1 start=$2 pat=$3 expected=$4 line= infunc=no count=0
+  while IFS= read -r line || [[ -n $line ]]; do
+    if [[ $infunc == no ]]; then
+      if [[ $line == *"$start"* ]]; then infunc=yes; fi
+      continue
+    fi
+    if [[ $line == *"$pat"* ]]; then count=$((count + 1)); fi
+    if [[ $line == '}' ]]; then break; fi
+  done < "$script"
+  if [[ $count -eq $expected ]]; then ok "$desc"; else bad "$desc (count $count != $expected inside: $start)"; fi
 }
 
 [[ -f $script ]] || { echo "launcher not found: $script" >&2; exit 1; }
@@ -105,6 +157,9 @@ has "state file written 0600" 'chmod 600 "$tmp"'
 has "state file replaced atomically" 'mv -- "$tmp" "$state_file"'
 has "state tmp created via mktemp in state dir" 'tmp=$(mktemp "$state_dir/state.txt.tmp.XXXXXX")'
 hasnt "no predictable state tmp name" 'state_file.tmp.$$'
+scoped_count "state tmp orphan removed on printf/chmod/mv failure" 'write_state_file() {' 'rm -f "$tmp"' 3
+scoped_ordered "state tmp removed before return on mv failure" 'write_state_file() {' \
+  'if ! mv -- "$tmp" "$state_file"; then' 'rm -f "$tmp"' 'return 1'
 has "state file records owner_token" 'owner_token=%s\nlauncher=%s\n'
 has "state file records password key" 'postgres_password=%s\n'
 has "state file records dsn key" 'dsn=%s\n'
@@ -220,16 +275,33 @@ has "cleanup failed state" 'cleanup_status=failed; cleanup_exit=1'
 has "cleanup ok state" 'cleanup_status=ok; cleanup_exit=0'
 has "cleanup stderr preserves original status" 'echo "cleanup: status=$cleanup_status errors=$cleanup_errors (original exit status $receipt_workload_exit preserved)" >&2'
 has "cleanup-receipt.txt field order" 'run_id=%s\nworkload_exit=%s\ncleanup_exit=%s\ncontainer_absent=%s\nvolume_absent=%s\nnetwork_absent=%s\ncleanup_status=%s\n'
-has "exit trap untraps INT/TERM too" 'trap - EXIT INT TERM'
-has "teardown ignores INT and TERM" "trap '' INT TERM"
-ordered "teardown untraps EXIT before ignoring INT/TERM" \
-  'local receipt_workload_exit=$1' '  trap - EXIT' "trap '' INT TERM"
+hasnt "no combined EXIT INT TERM untrap (no default-disposition window)" 'trap - EXIT INT TERM'
+has "teardown ignores INT TERM HUP QUIT" "trap '' INT TERM HUP QUIT"
+ordered "teardown ignore installed before resource teardown" \
+  "trap '' INT TERM HUP QUIT" 'T_KEY=container_container'
+scoped_ordered "do_teardown ignores signals before untrapping EXIT" 'do_teardown() {' \
+  "trap '' INT TERM HUP QUIT" 'trap - EXIT'
+scoped_ordered "cleanup_on_exit ignores signals before untrapping EXIT" 'cleanup_on_exit() {' \
+  "trap '' INT TERM HUP QUIT" 'trap - EXIT'
+scoped_ordered "cmd_run ignores signals before untrapping EXIT" 'cmd_run() {' \
+  "trap '' INT TERM HUP QUIT" 'trap - EXIT'
+has "receipt tmp created via mktemp in state dir" 'receipt_tmp=$(mktemp "$state_dir/cleanup-receipt.txt.tmp.XXXXXX"'
+has "receipt tmp chmodded 600" 'chmod 600 "$receipt_tmp"'
+has "receipt tmp mv-replaced into place" 'mv -- "$receipt_tmp" "$receipt_file"'
+hasnt "receipt never written directly to receipt file" '> "$receipt_file"'
+scoped_ordered "receipt cleanup_exit forced before final write and mv" 'do_teardown() {' \
+  'receipt_tmp=$(mktemp "$state_dir/cleanup-receipt.txt.tmp.XXXXXX"' \
+  'if [[ $receipt_write_failed == yes ]]; then cleanup_exit=1; fi' \
+  'run_id=%s\nworkload_exit=%s\ncleanup_exit=%s\n' \
+  'mv -- "$receipt_tmp" "$receipt_file"'
+scoped_count "receipt tmp orphan removed on write/mv failure" 'do_teardown() {' 'rm -f -- "$receipt_tmp"' 2
 has "receipt write failure flagged" 'receipt_write_failed=yes'
 has "receipt write failure reported on stderr" 'echo "cleanup: failed to write cleanup receipt: $receipt_file" >&2'
 has "receipt chmod failure token kept" 'add_cleanup_error receipt_chmod_failed'
 has "receipt chmod failure reported on stderr" 'echo "cleanup: failed to chmod cleanup receipt: $receipt_file" >&2'
 has "receipt failure forces cleanup_exit nonzero" 'if [[ $receipt_write_failed == yes ]]; then cleanup_exit=1; fi'
-has "teardown signal-ignore documented in header" 'INT/TERM received'
+has "teardown signal-ignore documented in header" 'INT/TERM/HUP/QUIT'
+has "teardown ignore during teardown documented in header" 'received during teardown are ignored'
 has "exit trap preserves original rc" 'exit "$rc"'
 has "stop writes receipt with workload none" 'do_teardown none'
 has "stop exit reflects cleanup_exit" 'exit "$cleanup_exit"'
@@ -243,8 +315,20 @@ ordered "monitor mode wraps workload spawn" \
   '  set -m' '"$@" & workload_pid=$!' '  set +m'
 has "workload SIGINT disposition handled by launcher (header)" 'enables monitor mode (set -m) around the workload'
 has "workload waited with exit capture" 'wait "$workload_pid" || workload_exit=$?'
-has "INT forwarded to workload" 'kill -INT "$workload_pid"'
-has "TERM forwarded to workload" 'kill -TERM "$workload_pid"'
+has "forwarding documented as workload process group" 'to the workload process group'
+has "pgrp read from workload proc stat" '/proc/$workload_pid/stat'
+has "pgrp is proc stat field 5" 'field 5 is pgrp'
+has "group kill requires pgrp == workload pid" '$pgrp == "$workload_pid"'
+has "INT/TERM forwarded to workload process group" 'kill -"$sig" "-$workload_pid"'
+has "fallback to plain pid kill when pgrp check fails" 'kill -"$sig" "$workload_pid"'
+hasnt "INT not forwarded pid-only" 'kill -INT "$workload_pid"'
+hasnt "TERM not forwarded pid-only" 'kill -TERM "$workload_pid"'
+scoped_hasnt "handle_int has no pid-only kill" 'handle_int() {' 'kill -INT "$workload_pid"'
+scoped_hasnt "handle_term has no pid-only kill" 'handle_term() {' 'kill -TERM "$workload_pid"'
+scoped_ordered "pgrp check precedes group kill with pid fallback" 'forward_signal_to_workload() {' \
+  '/proc/$workload_pid/stat' '$pgrp == "$workload_pid"' 'kill -"$sig" "-$workload_pid"' 'kill -"$sig" "$workload_pid"'
+has "forward helper used for INT" 'forward_signal_to_workload INT'
+has "forward helper used for TERM" 'forward_signal_to_workload TERM'
 has "run INT trap handler" 'trap handle_int INT'
 has "run TERM trap handler" 'trap handle_term TERM'
 has "SIGINT precondition documented in header" 'launcher starts with SIGINT not ignored'

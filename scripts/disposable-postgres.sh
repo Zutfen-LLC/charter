@@ -44,9 +44,14 @@
 #   - INT/TERM received before the workload starts: teardown, exit
 #     130/143 respectively.
 #   - INT/TERM received while the workload runs: the signal is forwarded
-#     to the workload child, teardown follows; the exit is the workload
-#     status if it reports a nonzero one, otherwise 130/143 (a signalled
-#     run is never reported as success).
+#     to the workload process group, teardown follows; the exit is the
+#     workload status if it reports a nonzero one, otherwise 130/143 (a
+#     signalled run is never reported as success). With set -m the
+#     workload is a process-group leader (pgid == pid), so forwarding
+#     targets the negative pid (the whole group, including a shell's
+#     foreground child) only after verifying via /proc/<pid>/stat
+#     field 5 that pgrp == pid when /proc exists; if that check cannot
+#     be made or fails, forwarding falls back to the plain pid.
 #   - Cleanup failure: recorded distinctly in cleanup-receipt.txt and on
 #     stderr. If the (possibly signal-normalised) workload exit is 0 and
 #     cleanup failed or is unknown, run exits 1; if the workload exit is
@@ -95,11 +100,16 @@
 # the causing exit for a failed start; "none" for a standalone stop),
 # cleanup_exit, container_absent, volume_absent, network_absent (each
 # yes|no|unknown) and cleanup_status (ok|failed|unknown; unknown wins
-# over failed when the daemon cannot verify absence). INT/TERM received
-# during teardown are ignored so teardown completes and writes its
-# receipt; the state file is retained for a later `stop` retry
-# regardless. If writing the receipt (or its chmod) fails, the failure
-# is printed to stderr and the exit status is forced nonzero.
+# over failed when the daemon cannot verify absence). INT/TERM/HUP/QUIT
+# received during teardown are ignored so teardown completes and writes
+# its receipt; the state file is retained for a later `stop` retry
+# regardless. The receipt is written to a mktemp file in the state dir,
+# chmodded 600, and mv-replaced into place (atomic, and replacing rather
+# than following a pre-planted receipt symlink). If any receipt-write
+# step (mktemp, chmod, write or mv) fails, cleanup_exit is forced to 1
+# before the final content is written, the failure is printed to
+# stderr, and the exit status is forced nonzero, so an on-disk receipt
+# never claims cleanup_exit=0 when a receipt-write step failed.
 #
 # Environment:
 #   CHARTER_DISPOSABLE_PG_RUN_ID  collision-forcing override (see above)
@@ -210,14 +220,25 @@ verify_created() {
 write_state_file() {
   # mktemp (O_EXCL, random name) inside the state dir: never follows a
   # pre-planted symlink. The state dir is created (0700) in do_start
-  # before the first write_state_file call on every path.
-  local tmp
-  tmp=$(mktemp "$state_dir/state.txt.tmp.XXXXXX")
-  printf 'run_id=%s\nowner_token=%s\nlauncher=%s\ncontainer_name=%s\nnetwork_name=%s\nvolume_name=%s\ncontainer_id=%s\nnetwork_id=%s\nvolume_id=%s\nvolume_created=%s\npg_port=%s\ndsn=%s\npostgres_password=%s\nimage=%s\n' \
+  # before the first write_state_file call on every path. On any
+  # printf/chmod/mv failure the mktemp orphan is removed before
+  # returning nonzero; on success the mv consumes it.
+  local tmp=
+  tmp=$(mktemp "$state_dir/state.txt.tmp.XXXXXX") || return 1
+  if ! printf 'run_id=%s\nowner_token=%s\nlauncher=%s\ncontainer_name=%s\nnetwork_name=%s\nvolume_name=%s\ncontainer_id=%s\nnetwork_id=%s\nvolume_id=%s\nvolume_created=%s\npg_port=%s\ndsn=%s\npostgres_password=%s\nimage=%s\n' \
     "$run_id" "$owner_token" "$launcher_label" "$container_name" "$network_name" "$volume_name" \
-    "$container_id" "$network_id" "$volume_id" "$volume_created" "$pg_port" "$dsn" "$pg_password" "$image" > "$tmp"
-  chmod 600 "$tmp"
-  mv -- "$tmp" "$state_file"
+    "$container_id" "$network_id" "$volume_id" "$volume_created" "$pg_port" "$dsn" "$pg_password" "$image" > "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! chmod 600 "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! mv -- "$tmp" "$state_file"; then
+    rm -f "$tmp"
+    return 1
+  fi
 }
 # state_value <key>: prints the value of a key in the state file (first
 # '=' separates key from value; values may themselves contain '=').
@@ -492,16 +513,21 @@ teardown_volume() {
 # do_teardown <workload_exit-for-receipt>: container, then volume, then
 # network; computes *_absent and cleanup_status/cleanup_exit and writes
 # cleanup-receipt.txt. Daemon errors during verification classify as
-# unknown, never absent. The state file is retained. INT/TERM are
-# ignored from entry through receipt writing so a second signal cannot
-# abort teardown with partial residue and no receipt; nothing is
-# restored afterwards because the process is exiting. Always returns
-# 0; the outcome is in cleanup_exit (0 iff cleanup_status=ok and the
-# receipt was written and chmodded successfully).
+# unknown, never absent. The state file is retained. INT/TERM/HUP/QUIT
+# are ignored from entry through receipt writing so a second signal
+# cannot abort teardown with partial residue and no receipt; the ignore
+# is installed before the EXIT trap is removed, so there is no
+# default-disposition window; nothing is restored afterwards because
+# the process is exiting. The receipt is written via mktemp+chmod in
+# the state dir and mv-replaced into place; if mktemp/chmod failed,
+# cleanup_exit is forced to 1 before the final receipt content is
+# written. Always returns 0; the outcome is in cleanup_exit (0 iff
+# cleanup_status=ok and every receipt-write step succeeded).
 do_teardown() {
   local receipt_workload_exit=$1
+  local receipt_tmp=
+  trap '' INT TERM HUP QUIT
   trap - EXIT
-  trap '' INT TERM
   set +e
   cleanup_errors=none
   receipt_write_failed=no
@@ -534,17 +560,40 @@ do_teardown() {
   elif [[ $container_absent == no || $volume_absent == no || $network_absent == no ]]; then
     cleanup_status=failed; cleanup_exit=1
   fi
-  if ! printf 'run_id=%s\nworkload_exit=%s\ncleanup_exit=%s\ncontainer_absent=%s\nvolume_absent=%s\nnetwork_absent=%s\ncleanup_status=%s\n' \
-    "$run_id" "$receipt_workload_exit" "$cleanup_exit" "$container_absent" "$volume_absent" "$network_absent" "$cleanup_status" > "$receipt_file"; then
+  # Receipt via mktemp in the state dir (never follows a pre-planted
+  # receipt symlink; mv below rename-replaces it). mktemp+chmod are
+  # checked and cleanup_exit is forced to 1 BEFORE the final receipt
+  # content is written, so an installed receipt never claims
+  # cleanup_exit=0 after a failed receipt-write step. If the final
+  # write or mv fails, no receipt is installed from this tmp file, the
+  # tmp orphan is removed, and cleanup_exit stays forced to 1.
+  receipt_tmp=$(mktemp "$state_dir/cleanup-receipt.txt.tmp.XXXXXX" 2>/dev/null) || receipt_tmp=
+  if [[ -z $receipt_tmp ]]; then
     receipt_write_failed=yes
     add_cleanup_error receipt_write_failed
     echo "cleanup: failed to write cleanup receipt: $receipt_file" >&2
-  elif ! chmod 600 "$receipt_file" 2>/dev/null; then
+  elif ! chmod 600 "$receipt_tmp" 2>/dev/null; then
     receipt_write_failed=yes
     add_cleanup_error receipt_chmod_failed
     echo "cleanup: failed to chmod cleanup receipt: $receipt_file" >&2
   fi
   if [[ $receipt_write_failed == yes ]]; then cleanup_exit=1; fi
+  if [[ -n $receipt_tmp ]]; then
+    if ! printf 'run_id=%s\nworkload_exit=%s\ncleanup_exit=%s\ncontainer_absent=%s\nvolume_absent=%s\nnetwork_absent=%s\ncleanup_status=%s\n' \
+      "$run_id" "$receipt_workload_exit" "$cleanup_exit" "$container_absent" "$volume_absent" "$network_absent" "$cleanup_status" > "$receipt_tmp"; then
+      receipt_write_failed=yes
+      cleanup_exit=1
+      add_cleanup_error receipt_write_failed
+      echo "cleanup: failed to write cleanup receipt: $receipt_file" >&2
+      rm -f -- "$receipt_tmp"
+    elif ! mv -- "$receipt_tmp" "$receipt_file"; then
+      receipt_write_failed=yes
+      cleanup_exit=1
+      add_cleanup_error receipt_write_failed
+      echo "cleanup: failed to write cleanup receipt: $receipt_file" >&2
+      rm -f -- "$receipt_tmp"
+    fi
+  fi
   if [[ $cleanup_status != ok ]]; then
     echo "cleanup: status=$cleanup_status errors=$cleanup_errors (original exit status $receipt_workload_exit preserved)" >&2
   fi
@@ -556,7 +605,8 @@ do_teardown() {
 # The original exit status is always preserved here.
 cleanup_on_exit() {
   local rc=$?
-  trap - EXIT INT TERM
+  trap '' INT TERM HUP QUIT
+  trap - EXIT
   set +e
   if [[ ${teardown_on_exit:-no} == yes ]]; then
     do_teardown "$rc"
@@ -565,14 +615,37 @@ cleanup_on_exit() {
 }
 # Signal forwarding for run mode. Before the workload exists, a signal
 # aborts startup (130/143 via the EXIT trap teardown). While the workload
-# runs, the signal is forwarded to the workload child and wait resumes.
+# runs, the signal is forwarded to the workload process group and wait
+# resumes. With set -m the workload is a process-group leader, so a
+# shell-wrapped workload's foreground child is in its group; forwarding
+# to the leader pid alone would leave that child running.
+# forward_signal_to_workload <INT|TERM>: group-kill (negative pid) only
+# when the target is verified to be a group leader: /proc/<pid>/stat
+# field 5 is pgrp (field 2 comm is parenthesised and may contain
+# spaces/parens, so strip through the closing ') ' first; the third
+# remaining field is field 5). If /proc is absent or the check cannot
+# be made or pgrp != pid, fall back to the plain pid kill.
+forward_signal_to_workload() {
+  local sig=$1 pgrp= stat_rest= _state= _ppid= _pgrp= _rest=
+  if [[ -r /proc/$workload_pid/stat ]]; then
+    IFS= read -r stat_rest < "/proc/$workload_pid/stat" || stat_rest=
+    stat_rest=${stat_rest##*) }
+    read -r _state _ppid _pgrp _rest <<<"$stat_rest" || true
+    pgrp=$_pgrp
+  fi
+  if [[ -n $pgrp && $pgrp == "$workload_pid" ]]; then
+    kill -"$sig" "-$workload_pid" 2>/dev/null || true
+  else
+    kill -"$sig" "$workload_pid" 2>/dev/null || true
+  fi
+}
 handle_int() {
   signal_received=INT
-  if [[ -n ${workload_pid:-} ]]; then kill -INT "$workload_pid" 2>/dev/null || true; else exit 130; fi
+  if [[ -n ${workload_pid:-} ]]; then forward_signal_to_workload INT; else exit 130; fi
 }
 handle_term() {
   signal_received=TERM
-  if [[ -n ${workload_pid:-} ]]; then kill -TERM "$workload_pid" 2>/dev/null || true; else exit 143; fi
+  if [[ -n ${workload_pid:-} ]]; then forward_signal_to_workload TERM; else exit 143; fi
 }
 
 # --- Subcommands --------------------------------------------------------------
@@ -631,7 +704,8 @@ cmd_run() {
     if [[ -z $signal_received ]]; then break; fi
   done
   workload_pid=
-  trap - EXIT INT TERM
+  trap '' INT TERM HUP QUIT
+  trap - EXIT
   teardown_on_exit=no
   local final_exit=$workload_exit
   if [[ $signal_received == INT && $workload_exit == 0 ]]; then final_exit=130; fi

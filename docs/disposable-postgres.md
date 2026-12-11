@@ -41,7 +41,7 @@ scripts/disposable-postgres.sh run "$state_dir" -- go test ./...
 `run` starts the database, reads the DSN back from the state file and
 exports it as `CHARTER_TEST_DATABASE_URL` for the workload only, runs
 the workload, then tears everything down — including on INT/TERM, which
-are forwarded to the workload child. The workload's exit status is
+are forwarded to the workload process group. The workload's exit status is
 preserved (see "Exit status" in the script header for the signal and
 cleanup-failure rules), and `<state_dir>/cleanup-receipt.txt` records
 the outcome.
@@ -132,12 +132,18 @@ or bulk-removal steps.
 When a foreign pre-existing object under a planned name is correctly
 left untouched, the resulting receipt reports `cleanup_status=failed`
 because the named object is still present; that is a truthful
-fail-closed refusal, not a teardown malfunction. Signals (INT/TERM)
-received during teardown are ignored so teardown completes and writes
-its receipt, and the state file is retained for a later `stop` retry
-regardless. If writing the receipt (or its chmod) fails, the failure
-is printed to stderr and the exit status is forced nonzero, since a
-missing receipt cannot be relied on as the signal.
+fail-closed refusal, not a teardown malfunction. Signals
+(INT/TERM/HUP/QUIT) received during teardown are ignored so teardown
+completes and writes its receipt, and the state file is retained for a
+later `stop` retry regardless. The receipt is written to a mktemp file
+in the state dir, chmodded `0600`, and `mv`-replaced into place
+(atomic, replacing rather than following a pre-planted receipt
+symlink). If any receipt-write step (mktemp, chmod, write or mv)
+fails, `cleanup_exit` is forced to `1` before the final receipt
+content is written, the failure is printed to stderr and the exit
+status is forced nonzero, since a missing receipt cannot be relied on
+as the signal — and an installed receipt never claims
+`cleanup_exit=0` after a failed receipt-write step.
 
 ## Daemon unavailable: uncertainty, never false absence
 
