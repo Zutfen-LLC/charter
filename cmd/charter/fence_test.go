@@ -26,7 +26,7 @@ func TestServeExitsWhenOwnershipSessionTerminates(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- serve(ctx, config.Config{Addr: addr, DatabaseURL: c.WorkspaceURL, EvidenceDatabaseURL: c.EvidenceURL})
+		done <- serve(ctx, config.Config{Addr: addr, DatabaseURL: c.WorkspaceURL, EvidenceDatabaseURL: c.EvidenceURL, RecordsDatabaseURL: c.RecordsURL})
 	}()
 	wait := time.NewTimer(5 * time.Second)
 	defer wait.Stop()

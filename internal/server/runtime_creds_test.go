@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/Zutfen-LLC/charter/internal/evidence"
+	"github.com/Zutfen-LLC/charter/internal/records"
 	"github.com/Zutfen-LLC/charter/internal/store"
 	"github.com/Zutfen-LLC/charter/internal/testdb"
 )
@@ -17,7 +18,7 @@ func runtimeEnv(t *testing.T) (*env, testdb.Creds) {
 	t.Helper()
 	e := newEnv(t)
 	c := testdb.Runtime(t, e.st.DB)
-	e.auth.Store = &store.Store{DB: c.Workspace}
+	e.auth.Store = &store.Store{DB: c.Workspace, RecordsDB: c.Records}
 	e.auth.Evidence = &evidence.Recorder{Backend: evidence.PG{DB: c.Evidence}, Policy: StubPolicy()}
 	e.h = New(c.Workspace, PostgresEvidenceBackend(), WithAuth(e.auth))
 	return e, c
@@ -82,6 +83,9 @@ func TestRuntimeEnvPoolsPassStartupChecks(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := evidence.CheckEvidenceRuntime(context.Background(), c.Evidence); err != nil {
+		t.Fatal(err)
+	}
+	if err := records.CheckRecordsRuntime(context.Background(), c.Records); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -23,13 +23,15 @@ const guardedEpochOrdinaryACL = `(
  SELECT coalesce(jsonb_agg(jsonb_build_array(a.grantor::regrole::text,coalesce(g.rolname,'PUBLIC'),a.privilege_type,a.is_grantable)
  ORDER BY a.grantor,coalesce(g.rolname,'PUBLIC'),a.privilege_type,a.is_grantable),'[]'::jsonb)
  FROM aclexplode(coalesce(relacl,acldefault(CASE WHEN relkind='S' THEN 'S'::"char" ELSE 'r'::"char" END,relowner))) a LEFT JOIN pg_roles g ON g.oid=a.grantee
- WHERE NOT(coalesce(g.rolname,'PUBLIC')='charter_synthetic_recovery' AND NOT a.is_grantable AND (
+ WHERE NOT(coalesce(g.rolname,'PUBLIC')='charter_records_app' OR (coalesce(g.rolname,'PUBLIC')='charter_synthetic_recovery' AND NOT a.is_grantable AND (
   (relname='audit_log' AND a.privilege_type='INSERT') OR
-  (relname='audit_log_id_seq' AND a.privilege_type='USAGE')))
+  (relname='audit_log_id_seq' AND a.privilege_type='USAGE'))))
 )`
 
 // Normalize only the three explicitly authorized recovery ACL additions;
 // every other relation/column/principal/privilege/grant option remains pinned.
+// RC4-a (0024) records-credential grants/relations are excluded here and
+// pinned by TestRC4ARecordsCredentialMigration instead.
 func guardedEpochPreservationSnapshot(t *testing.T, q interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }) string {
@@ -40,16 +42,16 @@ func guardedEpochPreservationSnapshot(t *testing.T, q interface {
  (SELECT jsonb_agg(to_jsonb(a) ORDER BY id) FROM audit_log a),
  (SELECT jsonb_agg(to_jsonb(m) ORDER BY version) FROM schema_migrations m WHERE version<'0022_guarded_epoch_writer.sql'),
  (SELECT jsonb_agg(jsonb_build_array(relname,`+guardedEpochOrdinaryACL+`) ORDER BY relname)
-  FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relkind IN ('r','S','v') AND relname<>'synthetic_fence_pending'),
+  FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relkind IN ('r','S','v') AND relname<>'synthetic_fence_pending' AND relname NOT IN ('retention_policies','matter_hold_epochs','holds','hold_custodians','retention_items','tenant_protection','hold_version_claims','disposal_plans','scoped_exports')),
  (SELECT jsonb_agg(jsonb_build_array(c.relname,n.attname,(
    SELECT coalesce(jsonb_agg(jsonb_build_array(a.grantor::regrole::text,coalesce(g.rolname,'PUBLIC'),a.privilege_type,a.is_grantable)
     ORDER BY a.grantor,coalesce(g.rolname,'PUBLIC'),a.privilege_type,a.is_grantable),'[]'::jsonb)
    FROM aclexplode(n.attacl) a LEFT JOIN pg_roles g ON g.oid=a.grantee
-   WHERE NOT(c.relname='users' AND n.attname='disabled_at' AND coalesce(g.rolname,'PUBLIC')='charter_synthetic_recovery'
-    AND a.privilege_type='UPDATE' AND NOT a.is_grantable)
+   WHERE NOT(coalesce(g.rolname,'PUBLIC')='charter_records_app' OR (c.relname='users' AND n.attname='disabled_at' AND coalesce(g.rolname,'PUBLIC')='charter_synthetic_recovery'
+    AND a.privilege_type='UPDATE' AND NOT a.is_grantable))
   )) ORDER BY c.relname,n.attnum)
   FROM pg_attribute n JOIN pg_class c ON c.oid=n.attrelid
-  WHERE c.relnamespace=current_schema()::regnamespace AND c.relkind IN ('r','v') AND n.attnum>0 AND NOT n.attisdropped AND c.relname<>'synthetic_fence_pending')
+  WHERE c.relnamespace=current_schema()::regnamespace AND c.relkind IN ('r','v') AND n.attnum>0 AND NOT n.attisdropped AND c.relname<>'synthetic_fence_pending' AND c.relname NOT IN ('retention_policies','matter_hold_epochs','holds','hold_custodians','retention_items','tenant_protection','hold_version_claims','disposal_plans','scoped_exports'))
  )::text`).Scan(&raw)
 	if err != nil {
 		t.Fatal(err)
@@ -180,7 +182,7 @@ func TestGuardedEpochWriterExactPredecessorAndRerun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(applied, []string{next, "0023_fence_append_pending.sql"}) {
+	if !slices.Equal(applied, []string{next, "0023_fence_append_pending.sql", "0024_records_credentials.sql"}) {
 		t.Fatalf("migration delta=%v", applied)
 	}
 	if guardedEpochPreservationSnapshot(t, db) != preservationBefore {

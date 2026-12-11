@@ -97,15 +97,16 @@ func Clone(t *testing.T, pool *pgxpool.Pool) *pgxpool.Pool {
 // claim anything about runtime protection must use these, not SET ROLE from an
 // owner connection.
 type Creds struct {
-	WorkspaceRole, EvidenceRole string
-	WorkspaceURL, EvidenceURL   string
+	WorkspaceRole, EvidenceRole, RecordsRole string
+	WorkspaceURL, EvidenceURL, RecordsURL    string
 	// OwnerURL authenticates as the schema owner (a superuser in tests) on the
 	// same schema: the credential the server must refuse to serve with.
 	OwnerURL            string
 	Workspace, Evidence *pgxpool.Pool
+	Records             *pgxpool.Pool
 }
 
-// Runtime creates the two login roles (random names, cluster-wide) for the
+// Runtime creates the three login roles (random names, cluster-wide) for the
 // schema behind owner, connects as them, and drops everything on cleanup.
 func Runtime(t *testing.T, owner *pgxpool.Pool) Creds {
 	t.Helper()
@@ -119,11 +120,55 @@ func Runtime(t *testing.T, owner *pgxpool.Pool) Creds {
 	var b [5]byte
 	_, _ = rand.Read(b[:])
 	sfx := hex.EncodeToString(b[:])
-	c := Creds{WorkspaceRole: "charter_rt_ws_" + sfx, EvidenceRole: "charter_rt_ev_" + sfx}
+	c := Creds{WorkspaceRole: "charter_rt_ws_" + sfx, EvidenceRole: "charter_rt_ev_" + sfx, RecordsRole: "charter_rt_rec_" + sfx}
 	pw := "pw-" + sfx
-	for role, member := range map[string]string{c.WorkspaceRole: "charter_workspace_app", c.EvidenceRole: "charter_evidence_app"} {
+	groups := map[string]string{c.WorkspaceRole: "charter_workspace_app", c.EvidenceRole: "charter_evidence_app", c.RecordsRole: "charter_records_app"}
+	// Preflight every serving group BEFORE creating any login, and register
+	// cleanup before the loop: a fatal below must not leak roles created
+	// earlier in the loop (their passwords are derivable from the role
+	// names). Only the records group may be absent: it is created by
+	// migration 0024, and predecessor-only schemas (exact-0023 upgrade
+	// tests) legitimately lack it. Any other missing group means the schema
+	// is not migrated far enough for Runtime; fail loudly instead of
+	// returning a login with no membership (RC4-a correction,
+	// TestRuntimeGroupGuards). Existence is snapshotted here and reused in
+	// the loop (groups cannot vanish mid-test in practice).
+	created := []string{}
+	t.Cleanup(func() {
+		if c.Workspace != nil {
+			c.Workspace.Close()
+		}
+		if c.Evidence != nil {
+			c.Evidence.Close()
+		}
+		if c.Records != nil {
+			c.Records.Close()
+		}
+		for _, r := range created {
+			_, _ = owner.Exec(context.Background(), `DROP OWNED BY `+r)
+			if _, err := owner.Exec(context.Background(), `DROP ROLE `+r); err != nil {
+				t.Errorf("cleanup of role %s failed: %v", r, err)
+			}
+		}
+	})
+	grpExists := map[string]bool{}
+	for _, member := range []string{"charter_workspace_app", "charter_evidence_app", "charter_records_app"} {
+		var exists bool
+		if err := owner.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname=$1)`, member).Scan(&exists); err != nil {
+			t.Fatal(err)
+		}
+		grpExists[member] = exists
+		if !exists && !missingGroupTolerated(member) {
+			t.Fatalf("serving group %s does not exist: schema is not migrated far enough for testdb.Runtime", member)
+		}
+	}
+	for role, member := range groups {
 		if _, err := owner.Exec(ctx, `CREATE ROLE `+role+` LOGIN PASSWORD '`+pw+`'`); err != nil {
 			t.Fatal(err)
+		}
+		created = append(created, role)
+		if !grpExists[member] {
+			continue // records group on a predecessor-only schema (preflight above)
 		}
 		if _, err := owner.Exec(ctx, `GRANT `+member+` TO `+role); err != nil {
 			t.Fatal(err)
@@ -148,15 +193,17 @@ func Runtime(t *testing.T, owner *pgxpool.Pool) Creds {
 	c.OwnerURL = ov.String()
 	c.WorkspaceURL, c.Workspace = mk(c.WorkspaceRole)
 	c.EvidenceURL, c.Evidence = mk(c.EvidenceRole)
-	t.Cleanup(func() {
-		c.Workspace.Close()
-		c.Evidence.Close()
-		for _, r := range []string{c.WorkspaceRole, c.EvidenceRole} {
-			_, _ = owner.Exec(context.Background(), `DROP OWNED BY `+r)
-			if _, err := owner.Exec(context.Background(), `DROP ROLE `+r); err != nil {
-				t.Errorf("cleanup of role %s failed: %v", r, err)
-			}
-		}
-	})
+	c.RecordsURL, c.Records = mk(c.RecordsRole)
 	return c
+}
+
+// missingGroupTolerated reports whether Runtime may skip adding a login to
+// a serving group that does not exist in this cluster. Only the records
+// group (created by migration 0024) qualifies; workspace and evidence
+// groups (0005/0003) must exist before Runtime is usable. Kept pure so the
+// decision is unit-testable: the groups are cluster-wide, so their absence
+// cannot be staged against a shared test cluster (predecessor schemas on
+// the same cluster still see groups created by other schemas).
+func missingGroupTolerated(group string) bool {
+	return group == "charter_records_app"
 }

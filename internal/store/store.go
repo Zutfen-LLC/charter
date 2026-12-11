@@ -59,7 +59,17 @@ func (p Principal) canon() (Principal, bool) {
 	return p, true
 }
 
-type Store struct{ DB *pgxpool.Pool }
+type Store struct {
+	DB *pgxpool.Pool
+	// RecordsDB, when set, is the only pool used to grant or revoke
+	// records_officer / export_reviewer rows (RC4-a, D-RC4-2): those
+	// writes run in one transaction on the records credential, under the
+	// same tenant lock and active-admin re-verification. Production
+	// composition with the authenticated API always sets it; a nil
+	// RecordsDB keeps the legacy single-pool path for owner-run fixtures,
+	// where the database guard trigger still backstops a workspace login.
+	RecordsDB *pgxpool.Pool
+}
 
 // Resolve maps a validated (issuer, idp tenant, subject) to an active user.
 // Unknown identities and disabled users are refused; nothing is auto-created.

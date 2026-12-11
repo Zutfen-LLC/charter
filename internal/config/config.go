@@ -60,11 +60,14 @@ type Config struct {
 	DatabaseURL         string
 	EvidenceDatabaseURL string
 	BudgetDatabaseURL   string
-	LocalModelURL       string
-	MigrateDatabaseURL  string
-	EvidenceBackend     string
-	RetentionS3         RetentionS3
-	OIDC                OIDC
+	// RecordsDatabaseURL is the RECORDS serving credential (role member of
+	// charter_records_app): the only login that may write records state.
+	RecordsDatabaseURL string
+	LocalModelURL      string
+	MigrateDatabaseURL string
+	EvidenceBackend    string
+	RetentionS3        RetentionS3
+	OIDC               OIDC
 }
 
 func Load() Config {
@@ -73,6 +76,7 @@ func Load() Config {
 		DatabaseURL:         os.Getenv("CHARTER_DATABASE_URL"),
 		EvidenceDatabaseURL: os.Getenv("CHARTER_EVIDENCE_DATABASE_URL"),
 		BudgetDatabaseURL:   os.Getenv("CHARTER_BUDGET_DATABASE_URL"),
+		RecordsDatabaseURL:  os.Getenv("CHARTER_RECORDS_DATABASE_URL"),
 		LocalModelURL:       os.Getenv("CHARTER_LOCAL_MODEL_URL"),
 		MigrateDatabaseURL:  os.Getenv("CHARTER_MIGRATE_DATABASE_URL"),
 		EvidenceBackend:     get("CHARTER_EVIDENCE_BACKEND", EvidenceBackendPostgresAppend),

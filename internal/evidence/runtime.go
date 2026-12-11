@@ -2,11 +2,13 @@ package evidence
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -113,6 +115,16 @@ func CheckBudgetRuntime(ctx context.Context, db *pgxpool.Pool) error {
 }
 
 func checkRuntime(ctx context.Context, pool *pgxpool.Pool, kind, group string) error {
+	// The records-role probe runs before the read-only snapshot transaction
+	// so a single-connection pool cannot deadlock against it (RC4-a F3).
+	var probeGuarded bool
+	if kind == "workspace" {
+		guarded, perr := workspaceRecordsRoleGuarded(ctx, pool)
+		if perr != nil {
+			return fmt.Errorf("%s credential: %w", kind, perr)
+		}
+		probeGuarded = guarded
+	}
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return fmt.Errorf("%s credential: %w", kind, err)
@@ -185,6 +197,46 @@ func checkRuntime(ctx context.Context, pool *pgxpool.Pool, kind, group string) e
 		if !ok {
 			p = append(p, "role cannot read workspace tables")
 		}
+		// RC4-a: the workspace login must not write records state (its
+		// SELECT is kept, D-RC4-3) and must not create or remove
+		// records_officer / export_reviewer rows (D-RC4-2).
+		for _, t := range recordsTables {
+			recPrivs := []string{"INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"}
+			if version >= 170000 {
+				recPrivs = append(recPrivs, "MAINTAIN")
+			}
+			for _, priv := range recPrivs {
+				ok, err := hasPriv(ctx, tx, t, priv, true)
+				if err != nil {
+					return fmt.Errorf("%s credential: %w", kind, err)
+				}
+				if ok {
+					p = append(p, "role holds "+priv+" on records table "+t)
+				}
+			}
+		}
+		var guardOK bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM pg_catalog.pg_trigger t
+			JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+			JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+			JOIN pg_catalog.pg_proc f ON f.oid = t.tgfoid
+			WHERE n.nspname = pg_catalog.current_schema() AND c.relname = 'tenant_roles'
+			AND t.tgname = 'tenant_roles_records_guard' AND NOT t.tgisinternal
+			AND t.tgenabled = 'O'
+			AND (t.tgtype & 1) <> 0 AND (t.tgtype & 2) <> 0
+			AND (t.tgtype & 4) <> 0 AND (t.tgtype & 8) <> 0 AND (t.tgtype & 16) <> 0
+			AND NOT f.prosecdef)`).Scan(&guardOK); err != nil {
+			return fmt.Errorf("%s credential: %w", kind, err)
+		}
+		if !guardOK {
+			p = append(p, "tenant_roles records-role guard trigger is missing, disabled, mis-typed or security-definer")
+		}
+	}
+	if kind == "workspace" {
+		if !probeGuarded {
+			p = append(p, "role can write records roles in tenant_roles (records-role guard not enforced)")
+		}
 	}
 	if err := unsafe(kind, user, p); err != nil {
 		return err
@@ -193,6 +245,45 @@ func checkRuntime(ctx context.Context, pool *pgxpool.Pool, kind, group string) e
 		return fmt.Errorf("%s credential: %w", kind, err)
 	}
 	return nil
+}
+
+// recordsTables are the nine lifecycle tables only the records credential
+// may write (RC4-a, migration 0024).
+var recordsTables = []string{
+	"retention_policies", "matter_hold_epochs", "holds", "hold_custodians",
+	"retention_items", "tenant_protection", "hold_version_claims",
+	"disposal_plans", "scoped_exports",
+}
+
+// workspaceRecordsRoleGuarded probes, in a transaction that is always
+// rolled back, whether this login is prevented from inserting a
+// records_officer row into tenant_roles. A permission-denied outcome
+// (42501, from the guard trigger or from missing INSERT privilege) means
+// guarded; a foreign-key outcome or success means the row would have been
+// writable but for its bogus keys, so the guard is not enforced. The probe
+// row carries random ids and never commits.
+func workspaceRecordsRoleGuarded(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return false, err
+	}
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	uuid := fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+	_, err = tx.Exec(ctx, `INSERT INTO tenant_roles(tenant_id, user_id, role) VALUES ($1,$2,'records_officer')`, uuid, uuid)
+	if err == nil {
+		return false, nil
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "42501" {
+		return true, nil
+	}
+	return false, nil
 }
 
 func unsafe(kind, user string, problems []string) error {
