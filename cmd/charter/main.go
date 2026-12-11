@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
 	"time"
 
@@ -66,11 +67,26 @@ func migrateOnly(ctx context.Context, cfg config.Config) error {
 		return err
 	}
 	defer pool.Close()
+	// Upgrade order is enforced here, not remembered: a migration that needs
+	// out-of-band steps is applied to an existing database only once the
+	// operator acknowledges it by name (UPGRADING.md).
+	gated, err := migrate.GatedPending(ctx, pool)
+	if err != nil {
+		return err
+	}
+	if err := migrate.CheckAcknowledged(gated, cfg.MigrateAck); err != nil {
+		return err
+	}
 	applied, err := migrate.Up(ctx, pool)
 	if err != nil {
 		return err
 	}
 	log.Printf("migrations applied: %v", applied)
+	for _, name := range applied {
+		if next, ok := migrate.OperatorGated[name]; ok && slices.Contains(gated, name) {
+			log.Printf("NEXT STEPS for %s (UPGRADING.md): %s", name, next)
+		}
+	}
 	return nil
 }
 

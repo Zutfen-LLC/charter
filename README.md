@@ -120,7 +120,7 @@ cd charter
 scripts/dev.sh test
 ```
 
-The development test command provisions a disposable PostgreSQL instance, runs formatting, Go and Python contract checks, and tears down the database. For server bootstrap, restricted runtime credentials and health/readiness checks, follow [Local development](docs/local-development.md). The executable exposes `charter migrate` and `charter serve`; a healthy development server is not proof of native retention qualification.
+The development test command provisions a disposable PostgreSQL instance, runs formatting, Go and Python contract checks, and tears down the database. For server bootstrap, restricted runtime credentials and health/readiness checks, follow [Local development](docs/local-development.md). To move an existing database to a newer revision, follow [UPGRADING.md](UPGRADING.md). The executable exposes `charter migrate` and `charter serve`; a healthy development server is not proof of native retention qualification.
 
 To reproduce the integrated retained-evidence pilot from a clean, pinned checkout, follow the [C09 reproduction guide](docs/c09-pilot-reproduction.md). It identifies the pinned lab tools/images, fresh evidence-directory requirements and the distinction between integrated execution receipts and the full independent acceptance decision. Ordinary development tests do not substitute for the native-storage pilot.
 

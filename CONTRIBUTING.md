@@ -6,6 +6,8 @@ Use the issue number to scope each change. Branch from current `main` and open a
 
 The repository maintainer ([`ezutfen`](https://github.com/ezutfen)) owns review and decides whether to accept and merge a contribution. Others can review and recommend changes; a review recommendation or green CI is not acceptance. Leave the PR open for the maintainer when the issue requires a review stop. Accepting a contribution is separate from approving a release; see [release readiness](docs/release-readiness.md).
 
+If a migration needs operator steps on an existing database (new roles, grants or required configuration), register it and document the order as described in [UPGRADING.md](UPGRADING.md#adding-a-migration-that-needs-operator-steps); `charter migrate` then enforces the order.
+
 For changes to identity, routing, retention, or export, state the trust boundaries and include a negative-path test. Keep credentials, private endpoints, actual client or matter information, and non-synthetic evidence out of commits, issues, and CI artifacts. Report suspected vulnerabilities privately as described in [the security policy](SECURITY.md). Do not post credentials or vulnerability details in public.
 
 ## Document sources and verification
