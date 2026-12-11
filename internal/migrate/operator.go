@@ -20,6 +20,9 @@ var OperatorGated = map[string]string{
 		"(scripts/provision-runtime-roles.sql with rec_user/rec_password), set " +
 		"CHARTER_RECORDS_DATABASE_URL, then deploy the new binary. Until the new " +
 		"binary is running, records writes from the old binary fail with permission denied.",
+	"0025_privileged_identity_guard.sql": "deploy the new binary. Until it runs, " +
+		"tenant_admin grants and revokes from the old binary fail with permission denied. " +
+		"Users, identities and tenants are now provisioned with the schema-owner credential.",
 }
 
 // GatedPending returns the operator-gated migrations that Up would apply to

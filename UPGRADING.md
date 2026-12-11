@@ -32,6 +32,16 @@ Added by RC4-a ([#83](https://github.com/Zutfen-LLC/charter/pull/83), part of [#
 
 Between steps 1 and 3 the old binary keeps serving, but its records writes fail with permission denied. Keep that window short or use a maintenance window. Rollback SQL and the lab-profile exemption are in [runtime protection](docs/runtime-protection.md#upgrade-from-a-pre-0024-database).
 
+### 0025_privileged_identity_guard
+
+Added by I84 ([#84](https://github.com/Zutfen-LLC/charter/issues/84), follow-up of RC4-a ([#33](https://github.com/Zutfen-LLC/charter/issues/33) / [#83](https://github.com/Zutfen-LLC/charter/pull/83))). Closes the indirect routes from the workspace credential to records authority: `tenant_admin` rows join the privileged-role guard, and the workspace login loses writes on `tenants`, `users` and `identities` (keeping only `UPDATE (disabled_at)` on users and lock-enabling `UPDATE (name)` on tenants). No new login is provisioned.
+
+1. `CHARTER_MIGRATE_ACK=0025_privileged_identity_guard charter migrate`. A database still before 0024 applies both migrations in one run and needs both names: `CHARTER_MIGRATE_ACK=0024_records_credentials,0025_privileged_identity_guard charter migrate` (in that case complete the 0024 steps above as well).
+2. Deploy the new binary. Until it runs, `tenant_admin` grants and revokes from the old binary fail with permission denied (the old binary runs them on the workspace login, which the widened guard trigger now refuses); `operator` grants/revokes and user disabling through the old binary keep working. Keep the window short or use a maintenance window.
+3. Provisioning changes: tenants, users, identities and a tenant's first `tenant_admin` are now provisioned out of band with the schema-owner credential. Exact SQL is in [runtime protection](docs/runtime-protection.md#privileged-identity-guard-i84).
+
+Rollback SQL (re-grants, drop trigger, restore the 0024 guard function) is in [runtime protection](docs/runtime-protection.md#rollback-to-a-pre-i84-binary); it is documentation only, not a migration.
+
 ## Adding a migration that needs operator steps
 
 If a migration changes grants, roles, required configuration or anything an older running binary depends on:

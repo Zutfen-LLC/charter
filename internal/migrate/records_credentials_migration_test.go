@@ -101,7 +101,10 @@ func TestRC4ARecordsCredentialMigration(t *testing.T) {
 
 	applied, err = migrate.Up(ctx, pool)
 	must(err)
-	if len(applied) != 1 || applied[0] != rc4aNext {
+	// I84: from the 0023 predecessor, Up now applies 0024 and 0025 in one
+	// run; the nine-table ACL delta below is still exactly 0024's (0025
+	// touches only tenants/users/identities/tenant_roles).
+	if len(applied) != 2 || applied[0] != rc4aNext || applied[1] != "0025_privileged_identity_guard.sql" {
 		t.Fatalf("unexpected migration delta: %v", applied)
 	}
 	if snapshot() != before {
@@ -122,12 +125,17 @@ func TestRC4ARecordsCredentialMigration(t *testing.T) {
 	if p, err := migrate.Pending(ctx, pool); err != nil || len(p) != 0 {
 		t.Fatalf("pending after 0024: %v %v", p, err)
 	}
-	// Re-executing the migration file itself (the documented rollback
-	// recovery path) is also a no-op.
+	// Re-executing the migration files themselves (the documented rollback
+	// recovery path) is also a no-op, in chain order: 0024 then 0025 (I84).
 	sql0024, err := migrations.FS.ReadFile(rc4aNext)
 	must(err)
 	if _, err := pool.Exec(ctx, string(sql0024)); err != nil {
 		t.Fatalf("manual 0024 re-execution: %v", err)
+	}
+	sql0025, err := migrations.FS.ReadFile("0025_privileged_identity_guard.sql")
+	must(err)
+	if _, err := pool.Exec(ctx, string(sql0025)); err != nil {
+		t.Fatalf("manual 0025 re-execution: %v", err)
 	}
 	assertRC4ACatalog(t, ctx, pool)
 }

@@ -86,7 +86,7 @@ func TestSyntheticFenceAppendPendingMigration(t *testing.T) {
 
 	applied, err := migrate.Up(ctx, pool)
 	must(err)
-	if len(applied) != 2 || applied[0] != fencePendingNext || applied[1] != rc4aNext {
+	if len(applied) != 3 || applied[0] != fencePendingNext || applied[1] != rc4aNext || applied[2] != "0025_privileged_identity_guard.sql" {
 		t.Fatalf("unexpected migration delta: %v", applied)
 	}
 	if got := snapshot(); got != before {
