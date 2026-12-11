@@ -128,8 +128,11 @@ DECLARE
     table_owner text;
 BEGIN
     SELECT rolsuper INTO is_super FROM pg_catalog.pg_roles WHERE rolname = current_user;
+    -- TG_RELID is the real table even if the caller shadows the name with a
+    -- pg_temp table; an unqualified 'tenant_roles'::regclass would resolve
+    -- through the caller's search_path and exempt the temp table's owner.
     SELECT pg_catalog.pg_get_userbyid(c.relowner) INTO table_owner
-        FROM pg_catalog.pg_class c WHERE c.oid = 'tenant_roles'::regclass;
+        FROM pg_catalog.pg_class c WHERE c.oid = TG_RELID;
     IF COALESCE(is_super, false) OR current_user::text = table_owner THEN
         IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
         RETURN NEW;

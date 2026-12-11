@@ -136,6 +136,44 @@ func TestRC4AWorkspaceCannotWriteRecordsRoles(t *testing.T) {
 	if err := owner.QueryRow(ctx, `SELECT count(*) FROM tenant_roles WHERE tenant_id=$1 AND user_id=$2 AND role='records_officer'`, tenant, target).Scan(&still); err != nil || still != 1 {
 		t.Errorf("records_officer row after workspace delete attempt: count=%d err=%v, want 1", still, err)
 	}
+	// UPDATE retargets and the remaining records-role edges are denied too:
+	// ordinary->records, records->ordinary, reviewer delete, and an
+	// ON CONFLICT DO NOTHING insert (BEFORE INSERT triggers still fire).
+	if _, err := owner.Exec(ctx, `INSERT INTO tenant_roles(tenant_id, user_id, role) VALUES ($1,$2,'operator'),($1,$2,'export_reviewer')`, tenant, target); err != nil {
+		t.Fatal(err)
+	}
+	for name, q := range map[string]string{
+		"update operator to records_officer": `UPDATE tenant_roles SET role='records_officer' WHERE tenant_id=$1 AND user_id=$2 AND role='operator'`,
+		"update records_officer to operator": `UPDATE tenant_roles SET role='operator' WHERE tenant_id=$1 AND user_id=$2 AND role='records_officer'`,
+		"delete export_reviewer row":         `DELETE FROM tenant_roles WHERE tenant_id=$1 AND user_id=$2 AND role='export_reviewer'`,
+		"insert records_officer on conflict": `INSERT INTO tenant_roles(tenant_id, user_id, role) VALUES ($1,$2,'records_officer') ON CONFLICT DO NOTHING`,
+	} {
+		if _, err := c.Workspace.Exec(ctx, q, tenant, target); rc4aCode(err) != "42501" {
+			t.Errorf("workspace %s: err=%v code=%s, want 42501", name, err, rc4aCode(err))
+		}
+	}
+	// pg_temp shadowing must not exempt the caller from the guard: the
+	// trigger resolves its table via TG_RELID, never the caller's path.
+	schema := owner.Config().ConnConfig.RuntimeParams["search_path"]
+	conn, err := c.Workspace.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, `CREATE TEMP TABLE tenant_roles(tenant_id uuid, user_id uuid, role text, granted_by uuid, granted_at timestamptz DEFAULT now())`); err != nil {
+		t.Fatal(err)
+	}
+	qualified := `"` + schema + `".tenant_roles`
+	if _, err := conn.Exec(ctx, `INSERT INTO `+qualified+`(tenant_id, user_id, role) VALUES ($1,$2,'records_officer')`, tenant, user); rc4aCode(err) != "42501" {
+		t.Errorf("pg_temp-shadowed insert records_officer: err=%v code=%s, want 42501", err, rc4aCode(err))
+	}
+	if _, err := conn.Exec(ctx, `DELETE FROM `+qualified+` WHERE tenant_id=$1 AND user_id=$2 AND role='records_officer'`, tenant, target); rc4aCode(err) != "42501" {
+		t.Errorf("pg_temp-shadowed delete records_officer: err=%v code=%s, want 42501", err, rc4aCode(err))
+	}
+	// Positive control: updating an ordinary row's granted_by still works.
+	if _, err := c.Workspace.Exec(ctx, `UPDATE tenant_roles SET granted_by=$3 WHERE tenant_id=$1 AND user_id=$2 AND role='operator'`, tenant, target, user); err != nil {
+		t.Errorf("workspace UPDATE granted_by on ordinary row: %v", err)
+	}
 	// Positive control: ordinary roles still work through the workspace login.
 	for _, role := range []string{"tenant_admin", "operator"} {
 		if _, err := c.Workspace.Exec(ctx, `INSERT INTO tenant_roles(tenant_id, user_id, role) VALUES ($1,$2,$3)`, tenant, user, role); err != nil {
@@ -177,6 +215,29 @@ func TestRC4ACheckRecordsRuntime(t *testing.T) {
 	}
 	if _, err := owner.Exec(ctx, `REVOKE charter_workspace_app FROM `+c.RecordsRole); err != nil {
 		t.Fatal(err)
+	}
+	// Reachable SECURITY DEFINER code is refused.
+	if _, err := owner.Exec(ctx, `GRANT EXECUTE ON FUNCTION evidence_budget_reserve(uuid,uuid,uuid,text,text,text,text,text,bigint,bigint) TO `+c.RecordsRole); err != nil {
+		t.Fatal(err)
+	}
+	if err := records.CheckRecordsRuntime(ctx, c.Records); err == nil {
+		t.Fatal("records login with SECURITY DEFINER execution accepted")
+	}
+	if _, err := owner.Exec(ctx, `REVOKE EXECUTE ON FUNCTION evidence_budget_reserve(uuid,uuid,uuid,text,text,text,text,text,bigint,bigint) FROM `+c.RecordsRole); err != nil {
+		t.Fatal(err)
+	}
+	// A disabled guard trigger is refused.
+	if _, err := owner.Exec(ctx, `ALTER TABLE tenant_roles DISABLE TRIGGER tenant_roles_records_guard`); err != nil {
+		t.Fatal(err)
+	}
+	if err := records.CheckRecordsRuntime(ctx, c.Records); err == nil {
+		t.Fatal("records login with disabled guard trigger accepted")
+	}
+	if _, err := owner.Exec(ctx, `ALTER TABLE tenant_roles ENABLE TRIGGER tenant_roles_records_guard`); err != nil {
+		t.Fatal(err)
+	}
+	if err := records.CheckRecordsRuntime(ctx, c.Records); err != nil {
+		t.Fatalf("records login rejected after re-enable: %v", err)
 	}
 	// The workspace login is not a records login.
 	if err := records.CheckRecordsRuntime(ctx, c.Workspace); err == nil {

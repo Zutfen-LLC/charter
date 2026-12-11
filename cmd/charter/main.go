@@ -140,8 +140,9 @@ func openServing(ctx context.Context, cfg config.Config) (*Serving, error) {
 	}
 	// RC4-a (D-RC4-4): on the standard profile with the authenticated API
 	// enabled there is no records-disabled mode; a missing records login
-	// refuses startup. The synthetic retained lab profile is unchanged
-	// (AC-08): it serves through its own inspection logins, not this pool.
+	// refuses startup. The synthetic retained lab profile is explicitly
+	// exempt (AC-08): loopback synthetic IdP on a disposable database,
+	// served through its own inspection logins, not this pool.
 	recordsRequired := cfg.OIDC.Configured() && cfg.EvidenceBackend != config.EvidenceBackendRetentionS3
 	if recordsRequired && cfg.RecordsDatabaseURL == "" {
 		return nil, errors.New("CHARTER_RECORDS_DATABASE_URL (records login) is required to enable the authenticated API")
@@ -298,9 +299,12 @@ func serveWithComposition(ctx context.Context, cfg config.Config, connector *sha
 	// deletes. The guard keeps new matching work under hold protection.
 	// RC4-a: every records transition (service, store, recorder guard,
 	// API and export handlers below) runs on the records credential when
-	// one is configured; the workspace pool is only the legacy fallback
-	// for the health-only and synthetic lab compositions, where no
-	// authenticated records route is served.
+	// one is configured. The workspace-pool fallback exists only for the
+	// health-only composition (no Auth installed) and the synthetic
+	// retained lab profile (AC-08 exemption: loopback synthetic IdP,
+	// disposable database, its own inspection logins); on a migrated
+	// standard database the ACLs and guard trigger still deny workspace
+	// records writes, so those fallbacks fail closed rather than bypass.
 	recordsPool := deps.Workspace
 	if deps.Records != nil {
 		recordsPool = deps.Records

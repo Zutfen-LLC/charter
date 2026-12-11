@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -152,6 +153,16 @@ func recordsRuntimeProblems(ctx context.Context, tx pgx.Tx, expected string) ([]
 	if groupLogin || direct != 1 || badDirect != 0 {
 		p = append(p, "records login must hold exactly one non-admin INHERIT membership in "+recordsGroup)
 	}
+	var gSuper, gCreateRole, gCreateDB, gReplication, gBypassRLS bool
+	if err := tx.QueryRow(ctx, `SELECT rolsuper, rolcreaterole, rolcreatedb, rolreplication, rolbypassrls
+		FROM pg_catalog.pg_roles WHERE rolname = $1`, recordsGroup).Scan(&gSuper, &gCreateRole, &gCreateDB, &gReplication, &gBypassRLS); err != nil {
+		return nil, fmt.Errorf("required application role %s: %w", recordsGroup, err)
+	}
+	for name, on := range map[string]bool{"SUPERUSER": gSuper, "CREATEROLE": gCreateRole, "CREATEDB": gCreateDB, "REPLICATION": gReplication, "BYPASSRLS": gBypassRLS} {
+		if on {
+			p = append(p, "records group has "+name)
+		}
+	}
 	var schemaCreate, dbCreate, schemaUsage bool
 	if err := tx.QueryRow(ctx, `SELECT has_schema_privilege(current_user, current_schema(), 'CREATE'),
 		has_schema_privilege(current_user, current_schema(), 'USAGE'),
@@ -172,13 +183,47 @@ func recordsRuntimeProblems(ctx context.Context, tx pgx.Tx, expected string) ([]
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (
 		SELECT 1 FROM pg_catalog.pg_trigger t
 		JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 		JOIN pg_catalog.pg_proc f ON f.oid = t.tgfoid
-		WHERE c.relname = 'tenant_roles' AND t.tgname = 'tenant_roles_records_guard'
-		AND NOT t.tgisinternal AND NOT f.prosecdef)`).Scan(&guardOK); err != nil {
+		WHERE n.nspname = pg_catalog.current_schema() AND c.relname = 'tenant_roles'
+		AND t.tgname = 'tenant_roles_records_guard' AND NOT t.tgisinternal
+		AND t.tgenabled = 'O'
+		AND (t.tgtype & 1) <> 0 AND (t.tgtype & 2) <> 0
+		AND (t.tgtype & 4) <> 0 AND (t.tgtype & 8) <> 0 AND (t.tgtype & 16) <> 0
+		AND NOT f.prosecdef)`).Scan(&guardOK); err != nil {
 		return nil, err
 	}
 	if !guardOK {
-		p = append(p, "tenant_roles records-role guard trigger is missing or is not invoker")
+		p = append(p, "tenant_roles records-role guard trigger is missing, disabled, mis-typed or security-definer")
+	}
+	// No SECURITY DEFINER function may be reachable by this login, and no
+	// indirect access (views, foreign tables, rule-backed relations,
+	// SECURITY DEFINER code, or CREATE) in any other schema - the
+	// runtimeTopology precedent in internal/evidence. Bare USAGE and
+	// plain-table grants in sibling schemas are not flagged: the shared
+	// leaf groups legitimately accumulate those across coexisting test
+	// schemas (one serving schema in production), and the exact sweep
+	// below covers the schema this login is bound to.
+	var foreign bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM pg_catalog.pg_namespace n
+		WHERE n.nspname <> pg_catalog.current_schema() AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
+		AND (has_schema_privilege(current_user, n.oid, 'CREATE')
+			OR (has_schema_privilege(current_user, n.oid, 'USAGE')
+				AND EXISTS (SELECT 1 FROM pg_catalog.pg_class c
+					WHERE c.relnamespace = n.oid
+					AND (c.relkind IN ('v','m','f')
+						OR (c.relkind IN ('r','p') AND EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite rw WHERE rw.ev_class = c.oid)))
+					AND (has_table_privilege(current_user, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+						OR has_any_column_privilege(current_user, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES')))))
+		OR EXISTS (SELECT 1 FROM pg_catalog.pg_proc f JOIN pg_catalog.pg_namespace n ON n.oid = f.pronamespace
+			WHERE f.prosecdef AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_'
+			AND has_schema_privilege(current_user, n.oid, 'USAGE')
+			AND has_function_privilege(current_user, f.oid, 'EXECUTE')))`).Scan(&foreign); err != nil {
+		return nil, err
+	}
+	if foreign {
+		p = append(p, "records login has access outside the serving schema or can execute SECURITY DEFINER code")
 	}
 	// Exact ACL on every relation in the serving schema.
 	rows, err := tx.Query(ctx, `SELECT c.relname, pg_catalog.pg_get_userbyid(c.relowner)
@@ -201,6 +246,24 @@ func recordsRuntimeProblems(ctx context.Context, tx pgx.Tx, expected string) ([]
 		return nil, err
 	}
 	rows.Close()
+	var serverVersion int
+	if err := tx.QueryRow(ctx, `SELECT pg_catalog.current_setting('server_version_num')::int`).Scan(&serverVersion); err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	for _, rel := range relations {
+		seen[rel[0]] = true
+	}
+	documentedNames := make([]string, 0, len(recordsDocumentedACL))
+	for name := range recordsDocumentedACL {
+		documentedNames = append(documentedNames, name)
+	}
+	slices.Sort(documentedNames)
+	for _, name := range documentedNames {
+		if !seen[name] {
+			p = append(p, "documented records relation "+name+" is missing (is the database migrated?)")
+		}
+	}
 	for _, rel := range relations {
 		name, owner := rel[0], rel[1]
 		var isOwner, isOwnerMember bool
@@ -218,7 +281,11 @@ func recordsRuntimeProblems(ctx context.Context, tx pgx.Tx, expected string) ([]
 		}
 		doc, documented := recordsDocumentedACL[name]
 		qualified := pgx.Identifier{name}.Sanitize()
-		for _, priv := range []string{"SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"} {
+		privList := []string{"SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"}
+		if serverVersion >= 170000 {
+			privList = append(privList, "MAINTAIN")
+		}
+		for _, priv := range privList {
 			var tablePriv, anyCol bool
 			if err := tx.QueryRow(ctx, `SELECT has_table_privilege(current_user, $1, $2),
 				CASE WHEN $2 IN ('SELECT','INSERT','UPDATE','REFERENCES')
@@ -290,7 +357,7 @@ func recordsRuntimeProblems(ctx context.Context, tx pgx.Tx, expected string) ([]
 						p = append(p, "records login holds DELETE WITH GRANT OPTION on "+name)
 					}
 				}
-			default: // TRUNCATE, REFERENCES, TRIGGER
+			default: // TRUNCATE, REFERENCES, TRIGGER, MAINTAIN (PG17+)
 				if tablePriv || anyCol {
 					p = append(p, "records login holds "+priv+" on "+name)
 				}
@@ -324,6 +391,13 @@ func recordsRuntimeProblems(ctx context.Context, tx pgx.Tx, expected string) ([]
 		if err := tx.QueryRow(ctx, `SELECT has_sequence_privilege(current_user, $1, 'USAGE'),
 			has_sequence_privilege(current_user, $1, 'SELECT, UPDATE')`, qualified).Scan(&usage, &selUpd); err != nil {
 			return nil, err
+		}
+		var usageGrant bool
+		if err := tx.QueryRow(ctx, `SELECT has_sequence_privilege(current_user, $1, 'USAGE WITH GRANT OPTION')`, qualified).Scan(&usageGrant); err != nil {
+			return nil, err
+		}
+		if usageGrant {
+			seqProblems++
 		}
 		if s == "audit_log_id_seq" {
 			if !usage || selUpd {

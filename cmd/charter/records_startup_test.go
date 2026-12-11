@@ -81,6 +81,10 @@ func TestOpenServingRecordsCredentialBoundary(t *testing.T) {
 			func(cfg *config.Config) { cfg.RecordsDatabaseURL = cfg.EvidenceDatabaseURL }, "different"},
 		"records login equals budget login": {
 			func(cfg *config.Config) { cfg.RecordsDatabaseURL = cfg.BudgetDatabaseURL }, "different"},
+		"records login equals workspace login (different password)": {
+			func(cfg *config.Config) {
+				cfg.RecordsDatabaseURL = strings.Replace(cfg.DatabaseURL, ":pw-", ":other-pw-", 1)
+			}, "different"},
 	} {
 		cfg := good
 		tc.mutate(&cfg)

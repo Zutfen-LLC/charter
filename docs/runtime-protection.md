@@ -10,7 +10,7 @@ Every records transition — holds, retention, disposal, scoped exports, the rec
 
 Records-role rows in `tenant_roles` are guarded by the base-table trigger `tenant_roles_records_guard` (migration 0024): only a member of `charter_records_app` (or the schema owner / superuser administering the schema) may create, remove or retarget a `records_officer` or `export_reviewer` row (D-RC4-2). Ordinary roles (`tenant_admin`, `operator`) and project membership are unaffected and still run on the workspace credential. The application rules are unchanged and run inside the same transaction on the records credential: no self-grant of a records role, an active `tenant_admin` actor re-verified under the tenant lock, and the last-active-admin invariant.
 
-With the authenticated API enabled on the standard profile, a missing or unsafe records login (`CHARTER_RECORDS_DATABASE_URL` unset, aliased to another serving login, or failing its checks) refuses startup. There is no records-disabled mode (D-RC4-4); error messages name roles and privileges only, never passwords or connection strings.
+With the authenticated API enabled on the standard profile, a missing or unsafe records login (`CHARTER_RECORDS_DATABASE_URL` unset, aliased to another serving login, or failing its checks) refuses startup. There is no records-disabled mode (D-RC4-4); error messages name roles and privileges only, never passwords or connection strings. The synthetic retained lab profile and the no-auth health-only composition are the only fallbacks (see Upgrade), and both fail closed at the ACL layer on a migrated database.
 
 ## Upgrade from a pre-0024 database
 
@@ -18,7 +18,7 @@ With the authenticated API enabled on the standard profile, a missing or unsafe 
 2. Provision the records login with `scripts/provision-runtime-roles.sql` (`rec_user` / `rec_password`, or your own login name) and set `CHARTER_RECORDS_DATABASE_URL`.
 3. Deploy the new binary.
 
-Between step 1 and step 3 the old binary's records writes fail closed with permission denied (its startup workspace check also fails), so keep the window short or use a maintenance window. The synthetic retained lab profile is unchanged by this upgrade and does not use the records login.
+Between step 1 and step 3 the old binary starts normally (its startup checks predate this boundary) but its records writes fail closed with permission denied, so keep the window short or use a maintenance window. The synthetic retained lab profile is explicitly exempt from the records-login requirement: it is confined to a loopback synthetic IdP on a disposable database and serves through its own inspection logins; on a migrated database its fallback records writes are likewise denied by the ACLs below.
 
 ## Rollback to a pre-RC4-a binary
 

@@ -115,6 +115,14 @@ func TestRC4ARecordsCredentialMigration(t *testing.T) {
 	if p, err := migrate.Pending(ctx, pool); err != nil || len(p) != 0 {
 		t.Fatalf("pending after 0024: %v %v", p, err)
 	}
+	// Re-executing the migration file itself (the documented rollback
+	// recovery path) is also a no-op.
+	sql0024, err := migrations.FS.ReadFile(rc4aNext)
+	must(err)
+	if _, err := pool.Exec(ctx, string(sql0024)); err != nil {
+		t.Fatalf("manual 0024 re-execution: %v", err)
+	}
+	assertRC4ACatalog(t, ctx, pool)
 }
 
 func assertRC4ACatalog(t *testing.T, ctx context.Context, db *pgxpool.Pool) {

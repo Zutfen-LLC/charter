@@ -106,7 +106,7 @@ type Creds struct {
 	Records             *pgxpool.Pool
 }
 
-// Runtime creates the two login roles (random names, cluster-wide) for the
+// Runtime creates the three login roles (random names, cluster-wide) for the
 // schema behind owner, connects as them, and drops everything on cleanup.
 func Runtime(t *testing.T, owner *pgxpool.Pool) Creds {
 	t.Helper()

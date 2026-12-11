@@ -115,6 +115,16 @@ func CheckBudgetRuntime(ctx context.Context, db *pgxpool.Pool) error {
 }
 
 func checkRuntime(ctx context.Context, pool *pgxpool.Pool, kind, group string) error {
+	// The records-role probe runs before the read-only snapshot transaction
+	// so a single-connection pool cannot deadlock against it (RC4-a F3).
+	var probeGuarded bool
+	if kind == "workspace" {
+		guarded, perr := workspaceRecordsRoleGuarded(ctx, pool)
+		if perr != nil {
+			return fmt.Errorf("%s credential: %w", kind, perr)
+		}
+		probeGuarded = guarded
+	}
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return fmt.Errorf("%s credential: %w", kind, err)
@@ -191,7 +201,11 @@ func checkRuntime(ctx context.Context, pool *pgxpool.Pool, kind, group string) e
 		// SELECT is kept, D-RC4-3) and must not create or remove
 		// records_officer / export_reviewer rows (D-RC4-2).
 		for _, t := range recordsTables {
-			for _, priv := range []string{"INSERT", "UPDATE", "DELETE", "TRUNCATE"} {
+			recPrivs := []string{"INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"}
+			if version >= 170000 {
+				recPrivs = append(recPrivs, "MAINTAIN")
+			}
+			for _, priv := range recPrivs {
 				ok, err := hasPriv(ctx, tx, t, priv, true)
 				if err != nil {
 					return fmt.Errorf("%s credential: %w", kind, err)
@@ -201,13 +215,26 @@ func checkRuntime(ctx context.Context, pool *pgxpool.Pool, kind, group string) e
 				}
 			}
 		}
+		var guardOK bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM pg_catalog.pg_trigger t
+			JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+			JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+			JOIN pg_catalog.pg_proc f ON f.oid = t.tgfoid
+			WHERE n.nspname = pg_catalog.current_schema() AND c.relname = 'tenant_roles'
+			AND t.tgname = 'tenant_roles_records_guard' AND NOT t.tgisinternal
+			AND t.tgenabled = 'O'
+			AND (t.tgtype & 1) <> 0 AND (t.tgtype & 2) <> 0
+			AND (t.tgtype & 4) <> 0 AND (t.tgtype & 8) <> 0 AND (t.tgtype & 16) <> 0
+			AND NOT f.prosecdef)`).Scan(&guardOK); err != nil {
+			return fmt.Errorf("%s credential: %w", kind, err)
+		}
+		if !guardOK {
+			p = append(p, "tenant_roles records-role guard trigger is missing, disabled, mis-typed or security-definer")
+		}
 	}
 	if kind == "workspace" {
-		guarded, perr := workspaceRecordsRoleGuarded(ctx, pool)
-		if perr != nil {
-			return fmt.Errorf("%s credential: %w", kind, perr)
-		}
-		if !guarded {
+		if !probeGuarded {
 			p = append(p, "role can write records roles in tenant_roles (records-role guard not enforced)")
 		}
 	}
