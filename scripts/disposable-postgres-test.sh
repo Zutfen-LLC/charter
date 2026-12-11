@@ -16,7 +16,10 @@
 # exact-ID label-verified teardown (container, volume only-if-created,
 # network; no name-only volume removal, no listing/prune removal), the
 # cleanup receipt fields, daemon-down unknown semantics, signal traps
-# with forwarding to the workload, and workload-exit preservation.
+# with forwarding to the workload, monitor-mode workload spawn (so the
+# workload does not inherit ignored SIGINT), teardown INT/TERM ignore,
+# receipt-write failure signalling, mktemp state-file writes, and
+# workload-exit preservation.
 # To demonstrate failure on a defective launcher, point this test at a
 # defective variant in scratch space (see the usage line below).
 #
@@ -100,6 +103,8 @@ has "preexisting flags initialised" 'container_preexisting=no; network_preexisti
 has "volume created flag initialised" 'volume_created=no'
 has "state file written 0600" 'chmod 600 "$tmp"'
 has "state file replaced atomically" 'mv -- "$tmp" "$state_file"'
+has "state tmp created via mktemp in state dir" 'tmp=$(mktemp "$state_dir/state.txt.tmp.XXXXXX")'
+hasnt "no predictable state tmp name" 'state_file.tmp.$$'
 has "state file records owner_token" 'owner_token=%s\nlauncher=%s\n'
 has "state file records password key" 'postgres_password=%s\n'
 has "state file records dsn key" 'dsn=%s\n'
@@ -190,6 +195,7 @@ has "volume id set only from inspect" 'volume_id=$INSP_ID'
 has "assigned port read back from inspect" '{{(index (index .NetworkSettings.Ports "5432/tcp") 0).HostPort}}'
 has "assigned port validated numeric" '[[ $pg_port =~ ^[0-9]+$ ]]'
 has "dsn built from read-back port" 'dsn="postgres://${pg_user}:${pg_password}@127.0.0.1:${pg_port}/${pg_db}?sslmode=disable"'
+hasnt "dsn password is never the masked placeholder" ':***@127.0.0.1'
 has "readiness by exact id" 'docker exec "$container_id" pg_isready -U "$pg_user" -d "$pg_db"'
 hasnt "readiness not by planned name" 'docker exec "$container_name" pg_isready'
 has "readiness loop budget 180 attempts" 'seq 1 180'
@@ -215,6 +221,15 @@ has "cleanup ok state" 'cleanup_status=ok; cleanup_exit=0'
 has "cleanup stderr preserves original status" 'echo "cleanup: status=$cleanup_status errors=$cleanup_errors (original exit status $receipt_workload_exit preserved)" >&2'
 has "cleanup-receipt.txt field order" 'run_id=%s\nworkload_exit=%s\ncleanup_exit=%s\ncontainer_absent=%s\nvolume_absent=%s\nnetwork_absent=%s\ncleanup_status=%s\n'
 has "exit trap untraps INT/TERM too" 'trap - EXIT INT TERM'
+has "teardown ignores INT and TERM" "trap '' INT TERM"
+ordered "teardown untraps EXIT before ignoring INT/TERM" \
+  'local receipt_workload_exit=$1' '  trap - EXIT' "trap '' INT TERM"
+has "receipt write failure flagged" 'receipt_write_failed=yes'
+has "receipt write failure reported on stderr" 'echo "cleanup: failed to write cleanup receipt: $receipt_file" >&2'
+has "receipt chmod failure token kept" 'add_cleanup_error receipt_chmod_failed'
+has "receipt chmod failure reported on stderr" 'echo "cleanup: failed to chmod cleanup receipt: $receipt_file" >&2'
+has "receipt failure forces cleanup_exit nonzero" 'if [[ $receipt_write_failed == yes ]]; then cleanup_exit=1; fi'
+has "teardown signal-ignore documented in header" 'INT/TERM received'
 has "exit trap preserves original rc" 'exit "$rc"'
 has "stop writes receipt with workload none" 'do_teardown none'
 has "stop exit reflects cleanup_exit" 'exit "$cleanup_exit"'
@@ -223,12 +238,17 @@ has "stop exit reflects cleanup_exit" 'exit "$cleanup_exit"'
 has "state_value reads state file" 'state_value() {'
 has "workload env injected from state file dsn" 'export CHARTER_TEST_DATABASE_URL="$(state_value dsn)"'
 has "workload spawned in background" '"$@" & workload_pid=$!'
+has "monitor mode enabled around workload spawn" '  set -m'
+ordered "monitor mode wraps workload spawn" \
+  '  set -m' '"$@" & workload_pid=$!' '  set +m'
+has "workload SIGINT disposition handled by launcher (header)" 'enables monitor mode (set -m) around the workload'
 has "workload waited with exit capture" 'wait "$workload_pid" || workload_exit=$?'
 has "INT forwarded to workload" 'kill -INT "$workload_pid"'
 has "TERM forwarded to workload" 'kill -TERM "$workload_pid"'
 has "run INT trap handler" 'trap handle_int INT'
 has "run TERM trap handler" 'trap handle_term TERM'
 has "SIGINT precondition documented in header" 'launcher starts with SIGINT not ignored'
+has "SIGINT precondition covers start and run modes" 'SIGINT precondition (start and run modes)'
 has "SIGINT ignored-on-entry limitation documented" 'bash cannot trap a signal ignored on entry'
 has "SIGTERM unaffected by SIGINT precondition" 'SIGTERM handling is unaffected by this precondition'
 has "start INT trap 130" "trap 'exit 130' INT"
@@ -238,6 +258,8 @@ has "signal during start exits 143" 'else exit 143; fi'
 has "INT normalises zero workload to 130" 'if [[ $signal_received == INT && $workload_exit == 0 ]]; then final_exit=130; fi'
 has "TERM normalises zero workload to 143" 'if [[ $signal_received == TERM && $workload_exit == 0 ]]; then final_exit=143; fi'
 has "cleanup failure distinct nonzero only when workload clean" 'if [[ $final_exit == 0 && $cleanup_exit != 0 ]]; then final_exit=1; fi'
+has "run receipt failure forces nonzero final exit" 'if [[ $final_exit == 0 && $receipt_write_failed == yes ]]; then final_exit=1; fi'
+has "stop receipt failure forces nonzero exit" 'if [[ $receipt_write_failed == yes ]]; then exit 1; fi'
 has "run exits with final workload status" 'exit "$final_exit"'
 has "run teardown recorded with final exit" 'do_teardown "$final_exit"'
 

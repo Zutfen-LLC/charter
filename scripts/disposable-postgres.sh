@@ -52,13 +52,18 @@
 #     cleanup failed or is unknown, run exits 1; if the workload exit is
 #     already nonzero it is preserved unchanged and cleanup failure is
 #     visible only in the receipt/stderr, never masking the workload.
-#   SIGINT precondition (run mode): forwarding works only when the
-#   launcher starts with SIGINT not ignored — e.g. from an interactive
-#   shell, a job-control shell, or a supervisor that resets the
-#   disposition. A launcher started as a background job from a
-#   non-interactive shell without job control inherits SIGINT as
-#   ignored, and bash cannot trap a signal ignored on entry, so the
-#   INT trap never fires and the workload runs to natural completion.
+#   SIGINT precondition (start and run modes): handling works only
+#   when the launcher starts with SIGINT not ignored — e.g. from an
+#   interactive shell, a job-control shell, or a supervisor that
+#   resets the disposition. A launcher started as a
+#   background job from a non-interactive shell without job control
+#   inherits SIGINT as ignored, and
+#   bash cannot trap a signal ignored on entry, so the INT trap never
+#   fires (in run mode the workload then runs to natural completion).
+#   The workload side is handled by the launcher:
+#   it enables monitor mode (set -m) around the workload spawn so the
+#   workload starts with default SIGINT/SIGQUIT dispositions instead
+#   of the ignored dispositions a plain async spawn would inherit.
 #   SIGTERM handling is unaffected by this precondition.
 #
 # dsn: prints the stored DSN to stdout only. The DSN embeds the per-run
@@ -90,7 +95,11 @@
 # the causing exit for a failed start; "none" for a standalone stop),
 # cleanup_exit, container_absent, volume_absent, network_absent (each
 # yes|no|unknown) and cleanup_status (ok|failed|unknown; unknown wins
-# over failed when the daemon cannot verify absence).
+# over failed when the daemon cannot verify absence). INT/TERM received
+# during teardown are ignored so teardown completes and writes its
+# receipt; the state file is retained for a later `stop` retry
+# regardless. If writing the receipt (or its chmod) fails, the failure
+# is printed to stderr and the exit status is forced nonzero.
 #
 # Environment:
 #   CHARTER_DISPOSABLE_PG_RUN_ID  collision-forcing override (see above)
@@ -134,6 +143,7 @@ teardown_on_exit=no
 mode=
 workload_pid=
 signal_received=
+receipt_write_failed=no
 cleanup_exit=1
 container_status=not_created
 volume_status=not_created
@@ -198,7 +208,11 @@ verify_created() {
 # volume created flag, the assigned port and the DSN are recorded as soon
 # as they are known.
 write_state_file() {
-  local tmp="$state_file.tmp.$$"
+  # mktemp (O_EXCL, random name) inside the state dir: never follows a
+  # pre-planted symlink. The state dir is created (0700) in do_start
+  # before the first write_state_file call on every path.
+  local tmp
+  tmp=$(mktemp "$state_dir/state.txt.tmp.XXXXXX")
   printf 'run_id=%s\nowner_token=%s\nlauncher=%s\ncontainer_name=%s\nnetwork_name=%s\nvolume_name=%s\ncontainer_id=%s\nnetwork_id=%s\nvolume_id=%s\nvolume_created=%s\npg_port=%s\ndsn=%s\npostgres_password=%s\nimage=%s\n' \
     "$run_id" "$owner_token" "$launcher_label" "$container_name" "$network_name" "$volume_name" \
     "$container_id" "$network_id" "$volume_id" "$volume_created" "$pg_port" "$dsn" "$pg_password" "$image" > "$tmp"
@@ -478,13 +492,19 @@ teardown_volume() {
 # do_teardown <workload_exit-for-receipt>: container, then volume, then
 # network; computes *_absent and cleanup_status/cleanup_exit and writes
 # cleanup-receipt.txt. Daemon errors during verification classify as
-# unknown, never absent. The state file is retained. Always returns 0;
-# the outcome is in cleanup_exit (0 iff cleanup_status=ok).
+# unknown, never absent. The state file is retained. INT/TERM are
+# ignored from entry through receipt writing so a second signal cannot
+# abort teardown with partial residue and no receipt; nothing is
+# restored afterwards because the process is exiting. Always returns
+# 0; the outcome is in cleanup_exit (0 iff cleanup_status=ok and the
+# receipt was written and chmodded successfully).
 do_teardown() {
   local receipt_workload_exit=$1
-  trap - EXIT INT TERM
+  trap - EXIT
+  trap '' INT TERM
   set +e
   cleanup_errors=none
+  receipt_write_failed=no
   T_KEY=container_container T_KIND=container T_NAME=$container_name T_CAPTURED=$container_id \
     T_ATTEMPTED=$container_attempted T_PREEXISTING=$container_preexisting teardown_resource
   container_status=$T_STATUS
@@ -514,9 +534,17 @@ do_teardown() {
   elif [[ $container_absent == no || $volume_absent == no || $network_absent == no ]]; then
     cleanup_status=failed; cleanup_exit=1
   fi
-  printf 'run_id=%s\nworkload_exit=%s\ncleanup_exit=%s\ncontainer_absent=%s\nvolume_absent=%s\nnetwork_absent=%s\ncleanup_status=%s\n' \
-    "$run_id" "$receipt_workload_exit" "$cleanup_exit" "$container_absent" "$volume_absent" "$network_absent" "$cleanup_status" > "$receipt_file"
-  chmod 600 "$receipt_file" 2>/dev/null || add_cleanup_error receipt_chmod_failed
+  if ! printf 'run_id=%s\nworkload_exit=%s\ncleanup_exit=%s\ncontainer_absent=%s\nvolume_absent=%s\nnetwork_absent=%s\ncleanup_status=%s\n' \
+    "$run_id" "$receipt_workload_exit" "$cleanup_exit" "$container_absent" "$volume_absent" "$network_absent" "$cleanup_status" > "$receipt_file"; then
+    receipt_write_failed=yes
+    add_cleanup_error receipt_write_failed
+    echo "cleanup: failed to write cleanup receipt: $receipt_file" >&2
+  elif ! chmod 600 "$receipt_file" 2>/dev/null; then
+    receipt_write_failed=yes
+    add_cleanup_error receipt_chmod_failed
+    echo "cleanup: failed to chmod cleanup receipt: $receipt_file" >&2
+  fi
+  if [[ $receipt_write_failed == yes ]]; then cleanup_exit=1; fi
   if [[ $cleanup_status != ok ]]; then
     echo "cleanup: status=$cleanup_status errors=$cleanup_errors (original exit status $receipt_workload_exit preserved)" >&2
   fi
@@ -564,6 +592,7 @@ cmd_stop() {
   load_state_file || exit 2
   set +e
   do_teardown none
+  if [[ $receipt_write_failed == yes ]]; then exit 1; fi
   exit "$cleanup_exit"
 }
 cmd_dsn() {
@@ -588,7 +617,13 @@ cmd_run() {
   # workload's environment only; it is never printed here.
   export CHARTER_TEST_DATABASE_URL="$(state_value dsn)"
   [[ -n $CHARTER_TEST_DATABASE_URL ]] || { echo "no DSN recorded in state file after start" >&2; exit 1; }
+  # Monitor mode around the spawn only: without job control bash would
+  # start the async workload with SIGINT/SIGQUIT ignored, making the
+  # forwarded INT a no-op. With set -m the workload starts with
+  # default dispositions; the launcher's own traps are unchanged.
+  set -m
   "$@" & workload_pid=$!
+  set +m
   local workload_exit=0
   while kill -0 "$workload_pid" 2>/dev/null; do
     workload_exit=0
@@ -604,6 +639,7 @@ cmd_run() {
   set +e
   do_teardown "$final_exit"
   if [[ $final_exit == 0 && $cleanup_exit != 0 ]]; then final_exit=1; fi
+  if [[ $final_exit == 0 && $receipt_write_failed == yes ]]; then final_exit=1; fi
   exit "$final_exit"
 }
 

@@ -46,14 +46,20 @@ preserved (see "Exit status" in the script header for the signal and
 cleanup-failure rules), and `<state_dir>/cleanup-receipt.txt` records
 the outcome.
 
-**SIGINT precondition (`run` mode):** SIGINT forwarding requires the
-launcher to start with SIGINT not ignored — for example from an
-interactive shell, a job-control shell, or a supervisor that resets the
-disposition. A launcher started as a background job from a
-non-interactive shell without job control inherits SIGINT as ignored,
-and bash cannot trap a signal ignored on entry, so the INT trap
-silently never fires and the workload runs to natural completion.
-SIGTERM handling is unaffected by this precondition.
+**SIGINT precondition (start and run modes):** the launcher-side
+handling requires the launcher to start with SIGINT not ignored — for
+example from an interactive shell, a job-control shell, or a supervisor
+that resets the disposition. A launcher started as a background job
+from a non-interactive shell without job control inherits SIGINT as
+ignored, and bash cannot trap a signal ignored on entry, so the INT
+trap silently never fires (in `run` mode the workload then runs to
+natural completion). The workload side is handled by the launcher: it
+enables monitor mode (`set -m`) around the workload spawn so the
+workload starts with default SIGINT/SIGQUIT dispositions instead of
+the ignored dispositions a plain async spawn would inherit, which is
+what makes forwarding an INT to the launcher terminate a workload that
+installs no handler of its own. SIGTERM handling is unaffected by this
+precondition.
 
 ## Manual usage: `start` / `dsn` / `stop`
 
@@ -122,6 +128,16 @@ labels match — creating a volume by an existing name silently adopts
 it, so the flag is set only after label verification at create time),
 then network (exact ID/labels). There are no pattern, filter, listing
 or bulk-removal steps.
+
+When a foreign pre-existing object under a planned name is correctly
+left untouched, the resulting receipt reports `cleanup_status=failed`
+because the named object is still present; that is a truthful
+fail-closed refusal, not a teardown malfunction. Signals (INT/TERM)
+received during teardown are ignored so teardown completes and writes
+its receipt, and the state file is retained for a later `stop` retry
+regardless. If writing the receipt (or its chmod) fails, the failure
+is printed to stderr and the exit status is forced nonzero, since a
+missing receipt cannot be relied on as the signal.
 
 ## Daemon unavailable: uncertainty, never false absence
 
