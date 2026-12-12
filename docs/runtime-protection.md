@@ -40,7 +40,7 @@ With the authenticated API enabled on the standard profile, a missing or unsafe 
 
 The general procedure and the acknowledgement that enforces this order are in [UPGRADING.md](../UPGRADING.md#0024_records_credentials).
 
-1. Run `CHARTER_MIGRATE_ACK=0024_records_credentials,0025_privileged_identity_guard charter migrate` (applies 0024: creates `charter_records_app`, grants the records ACL, revokes workspace records writes, installs the `tenant_roles` guard; and 0025: widens that guard to `tenant_admin`, revokes workspace identity writes, installs the re-enable guard — see [UPGRADING.md](../UPGRADING.md#0025_privileged_identity_guard)). On a database already at 0024, acknowledge 0025 alone.
+1. Run `CHARTER_MIGRATE_ACK=0024_records_credentials,0025_privileged_identity_guard,0026_inspection_grants charter migrate` (applies 0024: creates `charter_records_app`, grants the records ACL, revokes workspace records writes, installs the `tenant_roles` guard; 0025: widens that guard to `tenant_admin`, revokes workspace identity writes, installs the re-enable guard — see [UPGRADING.md](../UPGRADING.md#0025_privileged_identity_guard); and 0026: adds the evidence inspection grant tables and grants them to `charter_records_app` — see [UPGRADING.md](../UPGRADING.md#0026_inspection_grants)). On a database already at 0024, acknowledge 0025 (and 0026 when applying it) alone.
 2. Provision the records login with `scripts/provision-runtime-roles.sql` (`rec_user` / `rec_password`, or your own login name) and set `CHARTER_RECORDS_DATABASE_URL`.
 3. Deploy the new binary.
 
@@ -109,3 +109,26 @@ GRANT SELECT, INSERT, UPDATE ON scoped_exports TO charter_workspace_app;
 `charter_records_app` and its grants may remain; older binaries ignore them. Re-upgrading is `charter migrate` again (0024 is already recorded; to re-apply its effects after a rollback, apply the migration file manually or record it fresh — simplest is to restore from backup or re-run the grants/revokes in `migrations/0024_records_credentials.sql`).
 
 This is a startup configuration check, not a defense against a trusted PostgreSQL administrator changing privileges or binaries during service. Restart and recheck before using changed credential, ACL, schema, or group configurations. PostgreSQL append-only permissions and trigger guards are not a retention/WORM boundary for an owner or administrator.
+
+## Inspection-grant tables (GL-a, migration 0026)
+
+Migration 0026 adds `tenant_protected_profile`, `matter_inspection_policies`,
+`matter_appointments`, `inspection_requests`, `inspection_grants` and
+`inspection_decisions`, plus `users.authority_generation` (default 0,
+incremented by a plain invoker trigger on the disable transition). The
+records login (`charter_records_app`) holds exactly: `SELECT` on the
+profile/policy/appointment tables; `SELECT` plus column-level `INSERT` on
+requests, grants and decisions (only the columns the service writes);
+`UPDATE (revoked_at, revoked_by)` on grants and nothing else. It holds no
+write on policies or appointments (schema-owner provisioning only) and no
+`DELETE`/`TRUNCATE` anywhere in the set. The workspace login holds **no
+privilege at all** on the six tables. No other role gains anything; there
+are no new logins, views, foreign tables, rules or SECURITY DEFINER
+functions. Append-only guard triggers on policies/appointments/requests/
+grants/decisions (and the users generation trigger) are plain invoker
+functions with `search_path = pg_catalog, pg_temp`.
+`CheckRecordsRuntime` enforces the exact records ACL and refuses any
+missing/disabled/SECURITY DEFINER/unpinned 0026 trigger;
+`CheckWorkspaceRuntime` refuses any workspace privilege on the six tables.
+Provisioning and profile rollback SQL are in
+[pp10-inspection-grants.md](pp10-inspection-grants.md).

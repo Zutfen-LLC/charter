@@ -50,6 +50,15 @@ type StoreHooks struct {
 	AtEpochLock func(stage, tenantID, matterID string)
 	// AtItemLock fires just after a retention item row is locked.
 	AtItemLock func(stage, tenantID, turnID string)
+	// InspectionStageHook fires inside GL-a inspection/content transactions
+	// at named stages ("use_after_decision_insert", "revoke_after_lock",
+	// "legacy_after_decision_insert") while the tenant fence is held.
+	// Test-only synchronization for forced interleavings; nil in production.
+	InspectionStageHook func(stage string)
+	// InspectionDecisionFault, when set and returning an error for an
+	// operation, simulates a decision-append failure: the transaction rolls
+	// back and no bytes or grant are released. Test-only; nil in production.
+	InspectionDecisionFault func(operation string) error
 }
 
 // Store is the PostgreSQL lifecycle store. All mutations follow the

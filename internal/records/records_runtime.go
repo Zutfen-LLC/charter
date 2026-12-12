@@ -101,6 +101,16 @@ var recordsDocumentedACL = map[string]recordsTableACL{
 		insert: []string{"tenant_id", "user_id", "role", "granted_by"},
 		del:    true,
 	},
+	// GL-a (0026): protected-profile reads and append-only grant ledger.
+	// SELECT on the profile/policy/appointment tables; column INSERT on
+	// requests/grants/decisions; UPDATE(revoked_at, revoked_by) only on
+	// grants. No other writes (policies/appointments are owner-provisioned).
+	"tenant_protected_profile":   {},
+	"matter_inspection_policies": {},
+	"matter_appointments":        {},
+	"inspection_requests":        {insert: []string{"tenant_id", "project_id", "matter_id", "sponsor_id", "reviewer_id", "turn_ids", "purpose", "lifetime_seconds", "intent_digest", "sponsor_appointment_id", "reviewer_appointment_id", "sponsor_authority_generation", "reviewer_authority_generation", "policy_id"}},
+	"inspection_grants":          {insert: []string{"request_id", "approver_id", "approver_appointment_id", "approver_authority_generation", "approved_at", "expires_at"}, update: []string{"revoked_at", "revoked_by"}},
+	"inspection_decisions":       {insert: []string{"tenant_id", "actor_id", "project_id", "matter_id", "operation", "outcome", "reason_class", "request_id", "grant_id", "turn_id", "object_sha"}},
 	"audit_log": {
 		insert: []string{"tenant_id", "actor_id", "action", "detail"},
 	},
@@ -195,6 +205,60 @@ func recordsRuntimeProblems(ctx context.Context, tx pgx.Tx, expected string) ([]
 	}
 	if !guardOK {
 		p = append(p, "tenant_roles records-role guard trigger is missing, disabled, mis-typed or security-definer")
+	}
+	// GL-a (0026): the inspection ledger guards and the users
+	// authority-generation trigger must be installed as plain invoker
+	// triggers with pinned search_path.
+	for _, tc := range []struct {
+		table, trigger string
+		row            bool // FOR EACH ROW
+		before         bool
+	}{
+		{"matter_inspection_policies", "matter_inspection_policies_guard", true, true},
+		{"matter_appointments", "matter_appointments_guard", true, true},
+		{"inspection_requests", "inspection_requests_guard", true, true},
+		{"inspection_grants", "inspection_grants_guard", true, true},
+		{"inspection_decisions", "inspection_decisions_guard", true, true},
+		{"inspection_decisions", "inspection_decisions_truncate_guard", false, true},
+		{"users", "users_authority_generation_guard", true, true},
+	} {
+		// tgtype bits: ROW=1, BEFORE=2, INSERT=4, DELETE=8, UPDATE=16,
+		// TRUNCATE=32 (statement), INSTEAD=64 forbidden everywhere.
+		var required, forbidden int
+		if tc.row {
+			required |= 1
+		}
+		if tc.before {
+			required |= 2
+		}
+		if tc.trigger == "users_authority_generation_guard" {
+			required |= 16
+			forbidden |= 4 | 8 | 32
+		} else if tc.trigger == "inspection_decisions_truncate_guard" {
+			required |= 32
+			forbidden |= 1 | 4 | 8 | 16
+		} else {
+			required |= 8 | 16
+			forbidden |= 4 | 32
+		}
+		forbidden |= 64
+		var okTrig bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM pg_catalog.pg_trigger t
+			JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+			JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+			JOIN pg_catalog.pg_proc f ON f.oid = t.tgfoid
+			WHERE n.nspname = pg_catalog.current_schema() AND c.relname = $1
+			AND t.tgname = $2 AND NOT t.tgisinternal AND t.tgenabled = 'O'
+			AND (t.tgtype & $3) = $3 AND (t.tgtype & $4) = 0
+			AND NOT f.prosecdef AND f.proname = $2
+			AND EXISTS (SELECT 1 FROM pg_catalog.unnest(COALESCE(f.proconfig, '{}'::text[])) pc
+				WHERE pc = 'search_path=pg_catalog, pg_temp'))`, tc.table, tc.trigger, required, forbidden).Scan(&okTrig); err != nil {
+			return nil, err
+		}
+		if !okTrig {
+			p = append(p, "inspection guard trigger "+tc.trigger+" on "+tc.table+" is missing, disabled, mis-typed, security-definer, or lacks the pinned search_path")
+		}
 	}
 	// No SECURITY DEFINER function may be reachable by this login, and no
 	// indirect access (views, foreign tables, rule-backed relations,

@@ -38,11 +38,11 @@ func guardedEpochPreservationSnapshot(t *testing.T, q interface {
 	t.Helper()
 	var raw string
 	err := q.QueryRow(context.Background(), `SELECT jsonb_build_array(
- (SELECT jsonb_agg(to_jsonb(u) ORDER BY id) FROM users u),
+ (SELECT jsonb_agg(to_jsonb(u)-'authority_generation' ORDER BY id) FROM users u),
  (SELECT jsonb_agg(to_jsonb(a) ORDER BY id) FROM audit_log a),
  (SELECT jsonb_agg(to_jsonb(m) ORDER BY version) FROM schema_migrations m WHERE version<'0022_guarded_epoch_writer.sql'),
  (SELECT jsonb_agg(jsonb_build_array(relname,`+guardedEpochOrdinaryACL+`) ORDER BY relname)
-  FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relkind IN ('r','S','v') AND relname<>'synthetic_fence_pending' AND relname NOT IN ('retention_policies','matter_hold_epochs','holds','hold_custodians','retention_items','tenant_protection','hold_version_claims','disposal_plans','scoped_exports')),
+  FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relkind IN ('r','S','v') AND relname<>'synthetic_fence_pending' AND relname NOT IN ('retention_policies','matter_hold_epochs','holds','hold_custodians','retention_items','tenant_protection','hold_version_claims','disposal_plans','scoped_exports','tenant_protected_profile','matter_inspection_policies','matter_appointments','inspection_requests','inspection_grants','inspection_decisions')),
  (SELECT jsonb_agg(jsonb_build_array(c.relname,n.attname,(
    SELECT coalesce(jsonb_agg(jsonb_build_array(a.grantor::regrole::text,coalesce(g.rolname,'PUBLIC'),a.privilege_type,a.is_grantable)
     ORDER BY a.grantor,coalesce(g.rolname,'PUBLIC'),a.privilege_type,a.is_grantable),'[]'::jsonb)
@@ -51,7 +51,7 @@ func guardedEpochPreservationSnapshot(t *testing.T, q interface {
     AND a.privilege_type='UPDATE' AND NOT a.is_grantable))
   )) ORDER BY c.relname,n.attnum)
   FROM pg_attribute n JOIN pg_class c ON c.oid=n.attrelid
-  WHERE c.relnamespace=current_schema()::regnamespace AND c.relkind IN ('r','v') AND n.attnum>0 AND NOT n.attisdropped AND c.relname<>'synthetic_fence_pending' AND c.relname NOT IN ('retention_policies','matter_hold_epochs','holds','hold_custodians','retention_items','tenant_protection','hold_version_claims','disposal_plans','scoped_exports'))
+  WHERE c.relnamespace=current_schema()::regnamespace AND c.relkind IN ('r','v') AND n.attnum>0 AND NOT (c.relname='users' AND n.attname='authority_generation') AND NOT n.attisdropped AND c.relname<>'synthetic_fence_pending' AND c.relname NOT IN ('retention_policies','matter_hold_epochs','holds','hold_custodians','retention_items','tenant_protection','hold_version_claims','disposal_plans','scoped_exports','tenant_protected_profile','matter_inspection_policies','matter_appointments','inspection_requests','inspection_grants','inspection_decisions'))
  )::text`).Scan(&raw)
 	if err != nil {
 		t.Fatal(err)
@@ -182,7 +182,7 @@ func TestGuardedEpochWriterExactPredecessorAndRerun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(applied, []string{next, "0023_fence_append_pending.sql", "0024_records_credentials.sql", "0025_privileged_identity_guard.sql"}) {
+	if !slices.Equal(applied, []string{next, "0023_fence_append_pending.sql", "0024_records_credentials.sql", "0025_privileged_identity_guard.sql", "0026_inspection_grants.sql"}) {
 		t.Fatalf("migration delta=%v", applied)
 	}
 	if guardedEpochPreservationSnapshot(t, db) != preservationBefore {

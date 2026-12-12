@@ -75,7 +75,7 @@ func TestSyntheticFenceAppendPendingMigration(t *testing.T) {
 		t.Helper()
 		var raw string
 		must(pool.QueryRow(ctx, `SELECT jsonb_build_array(
-   (SELECT to_jsonb(u)-'protected_membership_epoch' FROM users u WHERE tenant_id=$1),
+   (SELECT to_jsonb(u)-'protected_membership_epoch'-'authority_generation' FROM users u WHERE tenant_id=$1),
    (SELECT jsonb_agg(to_jsonb(p)-'deployment_id' ORDER BY id) FROM projects p),
    (SELECT jsonb_agg(to_jsonb(a) ORDER BY id) FROM synthetic_recovery_audit a WHERE tenant_id=$1),
    (SELECT jsonb_agg(version ORDER BY version) FROM schema_migrations WHERE version<$2)
@@ -86,7 +86,7 @@ func TestSyntheticFenceAppendPendingMigration(t *testing.T) {
 
 	applied, err := migrate.Up(ctx, pool)
 	must(err)
-	if len(applied) != 3 || applied[0] != fencePendingNext || applied[1] != rc4aNext || applied[2] != "0025_privileged_identity_guard.sql" {
+	if len(applied) != 4 || applied[0] != fencePendingNext || applied[1] != rc4aNext || applied[2] != "0025_privileged_identity_guard.sql" || applied[3] != "0026_inspection_grants.sql" {
 		t.Fatalf("unexpected migration delta: %v", applied)
 	}
 	if got := snapshot(); got != before {

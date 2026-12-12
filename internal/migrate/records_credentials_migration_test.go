@@ -90,7 +90,7 @@ func TestRC4ARecordsCredentialMigration(t *testing.T) {
 		var raw string
 		must(pool.QueryRow(ctx, `SELECT jsonb_build_array(
 			(SELECT jsonb_agg(to_jsonb(r) ORDER BY id) FROM tenants r),
-			(SELECT jsonb_agg(to_jsonb(r) ORDER BY id) FROM users r),
+			(SELECT jsonb_agg(to_jsonb(r)-'authority_generation' ORDER BY id) FROM users r),
 			(SELECT jsonb_agg(to_jsonb(r) ORDER BY user_id) FROM tenant_roles r),
 			(SELECT jsonb_agg(version ORDER BY version) FROM schema_migrations WHERE version < $1)
 		)::text`, rc4aNext).Scan(&raw))
@@ -104,7 +104,7 @@ func TestRC4ARecordsCredentialMigration(t *testing.T) {
 	// I84: from the 0023 predecessor, Up now applies 0024 and 0025 in one
 	// run; the nine-table ACL delta below is still exactly 0024's (0025
 	// touches only tenants/users/identities/tenant_roles).
-	if len(applied) != 2 || applied[0] != rc4aNext || applied[1] != "0025_privileged_identity_guard.sql" {
+	if len(applied) != 3 || applied[0] != rc4aNext || applied[1] != "0025_privileged_identity_guard.sql" || applied[2] != "0026_inspection_grants.sql" {
 		t.Fatalf("unexpected migration delta: %v", applied)
 	}
 	if snapshot() != before {

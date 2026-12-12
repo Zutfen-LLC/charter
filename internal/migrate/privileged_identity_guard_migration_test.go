@@ -101,7 +101,7 @@ func TestI84PrivilegedIdentityGuardMigration(t *testing.T) {
 		var raw string
 		must(pool.QueryRow(ctx, `SELECT jsonb_build_array(
 			(SELECT jsonb_agg(to_jsonb(r) ORDER BY id) FROM tenants r),
-			(SELECT jsonb_agg(to_jsonb(r) ORDER BY id) FROM users r),
+			(SELECT jsonb_agg(to_jsonb(r)-'authority_generation' ORDER BY id) FROM users r),
 			(SELECT jsonb_agg(to_jsonb(r) ORDER BY user_id) FROM tenant_roles r),
 			(SELECT jsonb_agg(version ORDER BY version) FROM schema_migrations WHERE version < $1)
 		)::text`, i84Next).Scan(&raw))
@@ -112,7 +112,7 @@ func TestI84PrivilegedIdentityGuardMigration(t *testing.T) {
 
 	applied, err = migrate.Up(ctx, pool)
 	must(err)
-	if len(applied) != 1 || applied[0] != i84Next {
+	if len(applied) != 2 || applied[0] != i84Next || applied[1] != "0026_inspection_grants.sql" {
 		t.Fatalf("unexpected migration delta: %v", applied)
 	}
 	if snapshot() != before {
@@ -135,37 +135,42 @@ func TestI84PrivilegedIdentityGuardMigration(t *testing.T) {
 	}
 	assertI84Catalog(t, ctx, pool)
 
-	// AC-01 combined ack at 0023: GatedPending names both gated migrations;
+	// AC-01 combined ack at 0023: GatedPending names every gated migration
+	// not yet applied (0024, 0025, and 0026 since GL-a gated it too);
 	// CheckAcknowledged (the refusal `charter migrate` enforces) refuses
-	// without the ack naming both, and passes with it; Up then applies both.
+	// without the ack naming each missing one, and passes with all of
+	// them; Up then applies all three.
 	at0023 := testdb.Unmigrated(t)
 	if n := installBelow(t, ctx, at0023, "0024_records_credentials.sql"); n != 23 {
 		t.Fatalf("exact 0023 predecessor requires 23 migrations, got %d", n)
 	}
 	gated, err := migrate.GatedPending(ctx, at0023)
 	must(err)
-	if len(gated) != 2 || gated[0] != "0024_records_credentials.sql" || gated[1] != i84Next {
-		t.Fatalf("GatedPending at 0023: got %v, want [0024 0025]", gated)
+	if len(gated) != 3 || gated[0] != "0024_records_credentials.sql" || gated[1] != i84Next || gated[2] != "0026_inspection_grants.sql" {
+		t.Fatalf("GatedPending at 0023: got %v, want [0024 0025 0026]", gated)
 	}
 	for _, ack := range []string{""} {
 		err := migrate.CheckAcknowledged(gated, ack)
-		if err == nil || !strings.Contains(err.Error(), "0024_records_credentials") || !strings.Contains(err.Error(), "0025_privileged_identity_guard") {
-			t.Fatalf("ack %q: want refusal naming both migrations, got %v", ack, err)
+		if err == nil || !strings.Contains(err.Error(), "0024_records_credentials") || !strings.Contains(err.Error(), "0025_privileged_identity_guard") || !strings.Contains(err.Error(), "0026_inspection_grants") {
+			t.Fatalf("ack %q: want refusal naming all three migrations, got %v", ack, err)
 		}
 	}
-	// Partial acknowledgements refuse naming the still-missing migration.
+	// Partial acknowledgements refuse naming a still-missing migration.
 	if err := migrate.CheckAcknowledged(gated, "0024_records_credentials"); err == nil || !strings.Contains(err.Error(), "0025_privileged_identity_guard") {
 		t.Fatalf("ack 0024 only: want refusal naming 0025, got %v", err)
 	}
 	if err := migrate.CheckAcknowledged(gated, "0025_privileged_identity_guard"); err == nil || !strings.Contains(err.Error(), "0024_records_credentials") {
 		t.Fatalf("ack 0025 only: want refusal naming 0024, got %v", err)
 	}
-	if err := migrate.CheckAcknowledged(gated, "0024_records_credentials,0025_privileged_identity_guard"); err != nil {
+	if err := migrate.CheckAcknowledged(gated, "0024_records_credentials,0025_privileged_identity_guard"); err == nil || !strings.Contains(err.Error(), "0026_inspection_grants") {
+		t.Fatalf("ack 0024+0025 only: want refusal naming 0026, got %v", err)
+	}
+	if err := migrate.CheckAcknowledged(gated, "0024_records_credentials,0025_privileged_identity_guard,0026_inspection_grants"); err != nil {
 		t.Fatalf("combined ack refused: %v", err)
 	}
 	applied, err = migrate.Up(ctx, at0023)
 	must(err)
-	if len(applied) != 2 || applied[0] != "0024_records_credentials.sql" || applied[1] != i84Next {
+	if len(applied) != 3 || applied[0] != "0024_records_credentials.sql" || applied[1] != i84Next || applied[2] != "0026_inspection_grants.sql" {
 		t.Fatalf("applied at 0023 with combined ack: %v", applied)
 	}
 	assertI84Catalog(t, ctx, at0023)

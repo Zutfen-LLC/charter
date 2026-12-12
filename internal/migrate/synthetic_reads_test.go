@@ -67,20 +67,20 @@ func TestSyntheticProtectedReadsExactPredecessor(t *testing.T) {
 		t.Helper()
 		var raw string
 		must(pool.QueryRow(ctx, `SELECT jsonb_build_array(
-   (SELECT to_jsonb(u) FROM users u WHERE id=$1),
+   (SELECT to_jsonb(u)-'authority_generation' FROM users u WHERE id=$1),
    (SELECT to_jsonb(p) FROM projects p WHERE id=$2),
    (SELECT to_jsonb(m) FROM project_members m WHERE project_id=$2 AND user_id=$1),
    (SELECT to_jsonb(a)-'authority_position'-'authority_digest' FROM synthetic_inspection_audit a WHERE actor_id=$1),
    (SELECT to_jsonb(d) FROM synthetic_membership_documents d WHERE project_id=$2),
    (SELECT jsonb_agg(to_jsonb(m) ORDER BY version) FROM schema_migrations m WHERE version<$3),
-   (SELECT jsonb_agg(jsonb_build_array(relname,`+continuityOrdinaryACL+`) ORDER BY relname) FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname NOT LIKE 'synthetic_%' AND relname NOT IN ('users','projects','tenants','instance','retention_policies','matter_hold_epochs','holds','hold_custodians','retention_items','tenant_protection','hold_version_claims','disposal_plans','scoped_exports'))
+   (SELECT jsonb_agg(jsonb_build_array(relname,`+continuityOrdinaryACL+`) ORDER BY relname) FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname NOT LIKE 'synthetic_%' AND relname NOT IN ('users','projects','tenants','instance','retention_policies','matter_hold_epochs','holds','hold_custodians','retention_items','tenant_protection','hold_version_claims','disposal_plans','scoped_exports','tenant_protected_profile','matter_inspection_policies','matter_appointments','inspection_requests','inspection_grants','inspection_decisions') AND relname NOT LIKE 'tenant_protected_profile%' AND relname NOT LIKE 'matter_inspection_policies%' AND relname NOT LIKE 'matter_appointments%' AND relname NOT LIKE 'inspection_requests%' AND relname NOT LIKE 'inspection_grants%' AND relname NOT LIKE 'inspection_decisions%')
    )::text`, user, project, next).Scan(&raw))
 		return raw
 	}
 	before := snapshot()
 	applied, err := migrate.Up(ctx, pool)
 	must(err)
-	if !slices.Equal(applied, []string{next, "0018_authority_continuity.sql", "0019_release_authority_binding.sql", "0020_recovery_drain_binding.sql", "0021_governing_authority_reads.sql", "0022_guarded_epoch_writer.sql", "0023_fence_append_pending.sql", "0024_records_credentials.sql", "0025_privileged_identity_guard.sql"}) {
+	if !slices.Equal(applied, []string{next, "0018_authority_continuity.sql", "0019_release_authority_binding.sql", "0020_recovery_drain_binding.sql", "0021_governing_authority_reads.sql", "0022_guarded_epoch_writer.sql", "0023_fence_append_pending.sql", "0024_records_credentials.sql", "0025_privileged_identity_guard.sql", "0026_inspection_grants.sql"}) {
 		t.Fatalf("unexpected migration delta: %v", applied)
 	}
 	if got := snapshot(); got != before {

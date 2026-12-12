@@ -42,6 +42,17 @@ Added by I84 ([#84](https://github.com/Zutfen-LLC/charter/issues/84), follow-up 
 
 Rollback SQL (re-grants, drop trigger, restore the 0024 guard function) is in [runtime protection](docs/runtime-protection.md#rollback-to-a-pre-i84-binary); it is documentation only, not a migration.
 
+### 0026_inspection_grants
+
+Added by GL-a ([#33](https://github.com/Zutfen-LLC/charter/issues/33), part 1: evidence inspection grants). Adds `tenant_protected_profile`, `matter_inspection_policies`, `matter_appointments`, `inspection_requests`, `inspection_grants` and `inspection_decisions`, plus `users.authority_generation`. Grants on the new tables go only to `charter_records_app`; the workspace login receives nothing. The protected profile stays off until a schema owner inserts a profile row; see [evidence inspection grants](docs/pp10-inspection-grants.md) for provisioning and the rollback that turns the profile off.
+
+This migration is operator-gated because an older binary refuses to serve on a migrated database by design: its exact-ACL startup audit expects no records-login privilege on relations outside its documented set, and 0026 grants `charter_records_app` privileges on the six new tables. The refusal is fail-closed and names the problem; there is no window where the old binary silently serves with different authority. (The old migrator does tolerate the applied 0026 row, but do not rely on it.)
+
+1. `CHARTER_MIGRATE_ACK=0026_inspection_grants charter migrate`. A database still before 0024 applies 0024, 0025 and 0026 in one run and needs all three names: `CHARTER_MIGRATE_ACK=0024_records_credentials,0025_privileged_identity_guard,0026_inspection_grants charter migrate` (in that case complete the 0024 and 0025 steps above as well). A database already at 0025 acknowledges 0026 alone.
+2. Deploy the new binary immediately, before returning the service to use. Keep the migrate-to-deploy gap short or use a maintenance window: until the new binary runs, an older binary will not start against the migrated database.
+
+A fresh database (no applied migrations) is never gated.
+
 ## Adding a migration that needs operator steps
 
 If a migration changes grants, roles, required configuration or anything an older running binary depends on:
