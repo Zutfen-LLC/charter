@@ -396,8 +396,12 @@ and scope change is also fixed).
   deadline; the drill's disposal-eligible controls are admitted through the
   records-write transport with short explicit retention (documented in the
   drill and the qualification report).
-- `pending` holds fence disposal but records-officer content access requires
-  a matching hold in any active state; see the role matrix for content scope.
+- `pending` and `failed` holds fence disposal immediately but never
+  authorize content: every content release (legacy or inspection grant)
+  requires a matching **effective** hold, and objects must be referenced
+  by the turn's events (GL-a hardening, D-GL-4; see
+  [pp10-inspection-grants.md](pp10-inspection-grants.md) and the role
+  matrix for content scope).
 
 ### Plan-backed hold coverage classification
 

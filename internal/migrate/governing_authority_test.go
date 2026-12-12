@@ -95,7 +95,7 @@ func TestGoverningAuthorityExactPredecessorAndRerun(t *testing.T) {
 		// All legacy data/ledger and every relation ACL are preserved. Only the
 		// precisely enumerated guarded metadata SELECT grants may be added.
 		must(db.QueryRow(ctx, `SELECT jsonb_build_array(
-   (SELECT jsonb_agg(to_jsonb(r) ORDER BY id) FROM users r),
+   (SELECT jsonb_agg(to_jsonb(r)-'authority_generation' ORDER BY id) FROM users r),
    (SELECT jsonb_agg(to_jsonb(r) ORDER BY id) FROM projects r),
    (SELECT jsonb_agg(to_jsonb(r) ORDER BY audit_id) FROM synthetic_inspection_audit r),
    (SELECT jsonb_agg(to_jsonb(r) ORDER BY id) FROM synthetic_recovery_audit r),
@@ -109,14 +109,14 @@ func TestGoverningAuthorityExactPredecessorAndRerun(t *testing.T) {
       (a.privilege_type='SELECT' AND c.relname IN ('synthetic_preserve_duties','synthetic_inspection_policy_revisions','synthetic_inspection_requests','synthetic_membership_policies','synthetic_membership_requests','synthetic_membership_grants','synthetic_read_policies','synthetic_read_requests','synthetic_read_grants','synthetic_grant_invalidations','tenant_roles')) OR
       (c.relname='audit_log' AND a.privilege_type='INSERT') OR
       (c.relname='audit_log_id_seq' AND a.privilege_type='USAGE'))))
-   )) ORDER BY c.relname) FROM pg_class c WHERE c.relnamespace=current_schema()::regnamespace AND c.relkind IN ('r','S','v') AND c.relname<>'synthetic_fence_pending' AND c.relname NOT IN ('retention_policies','matter_hold_epochs','holds','hold_custodians','retention_items','tenant_protection','hold_version_claims','disposal_plans','scoped_exports'))
+   )) ORDER BY c.relname) FROM pg_class c WHERE c.relnamespace=current_schema()::regnamespace AND c.relkind IN ('r','S','v') AND c.relname<>'synthetic_fence_pending' AND c.relname NOT IN ('retention_policies','matter_hold_epochs','holds','hold_custodians','retention_items','tenant_protection','hold_version_claims','disposal_plans','scoped_exports','tenant_protected_profile','matter_inspection_policies','matter_appointments','inspection_requests','inspection_grants','inspection_decisions'))
   )::text`, next).Scan(&result))
 		return result
 	}
 	before := snapshot()
 	applied, err := migrate.Up(ctx, db)
 	must(err)
-	if !slices.Equal(applied, []string{next, "0022_guarded_epoch_writer.sql", "0023_fence_append_pending.sql", "0024_records_credentials.sql", "0025_privileged_identity_guard.sql"}) {
+	if !slices.Equal(applied, []string{next, "0022_guarded_epoch_writer.sql", "0023_fence_append_pending.sql", "0024_records_credentials.sql", "0025_privileged_identity_guard.sql", "0026_inspection_grants.sql"}) {
 		t.Fatalf("successor delta=%v", applied)
 	}
 	if snapshot() != before {

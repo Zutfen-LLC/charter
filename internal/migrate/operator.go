@@ -23,6 +23,10 @@ var OperatorGated = map[string]string{
 	"0025_privileged_identity_guard.sql": "deploy the new binary. Until it runs, " +
 		"tenant_admin grants and revokes from the old binary fail with permission denied. " +
 		"Users, identities and tenants are now provisioned with the schema-owner credential.",
+	"0026_inspection_grants.sql": "deploy the new binary immediately. Until it runs, " +
+		"an older binary refuses to serve on the migrated database: its exact-ACL " +
+		"startup audit rejects the 0026 grants to charter_records_app. Keep the " +
+		"migrate-to-deploy gap short (maintenance window).",
 }
 
 // GatedPending returns the operator-gated migrations that Up would apply to

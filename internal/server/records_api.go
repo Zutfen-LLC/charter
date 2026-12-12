@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/Zutfen-LLC/charter/internal/evidence"
 	"github.com/Zutfen-LLC/charter/internal/records"
 	"github.com/Zutfen-LLC/charter/internal/store"
 	"github.com/jackc/pgx/v5"
@@ -264,49 +265,54 @@ func (a *Auth) itemDetail(w http.ResponseWriter, r *http.Request, p store.Princi
 	deny(w, http.StatusNotFound, "not found")
 }
 
-// itemEvents returns the evidence event log of a HELD item for records
-// officers only: non-held matters get metadata only, tombstoned and disposed
-// items are unreadable, and hold administration never widens any other
-// role's access.
+// itemEvents returns the evidence event log of an item covered by an
+// EFFECTIVE hold for records officers in a non-protected tenant. In a
+// protected tenant the legacy route refuses like an unauthorized grant
+// (404 + deny decision). GL-a hardening (D-GL-4): only effective holds
+// release content (pending/failed fence disposal but never authorize a
+// read), and the allow decision commits before any bytes are loaded.
 func (a *Auth) itemEvents(w http.ResponseWriter, r *http.Request, p store.Principal) {
-	held, it, err := a.Records.ItemHeld(r.Context(), p, r.PathValue("turn"))
-	if err != nil {
-		a.fail(w, err)
-		return
-	}
-	if !held || it.State == records.ItemPurging || it.State == records.ItemDisposed {
-		deny(w, http.StatusForbidden, "evidence content requires a held item")
-		return
-	}
+	noStore(w)
 	if a.Evidence == nil || a.Evidence.Backend == nil {
 		deny(w, http.StatusServiceUnavailable, "unavailable")
 		return
 	}
+	it, err := a.Records.AuthorizeLegacyContent(r.Context(), p, r.PathValue("turn"), "legacy_events", "", nil)
+	if err != nil {
+		a.inspectionFail(w, err)
+		return
+	}
 	events, err := a.Evidence.Backend.Load(r.Context(), p.TenantID, it.TurnID)
 	if err != nil {
-		a.fail(w, err)
+		a.inspectionFail(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"events": events})
 }
 
 func (a *Auth) itemObject(w http.ResponseWriter, r *http.Request, p store.Principal) {
-	held, it, err := a.Records.ItemHeld(r.Context(), p, r.PathValue("turn"))
-	if err != nil {
-		a.fail(w, err)
-		return
-	}
-	if !held || it.State == records.ItemPurging || it.State == records.ItemDisposed {
-		deny(w, http.StatusForbidden, "evidence content requires a held item")
-		return
-	}
+	noStore(w)
 	if a.Evidence == nil || a.Evidence.Backend == nil {
 		deny(w, http.StatusServiceUnavailable, "unavailable")
 		return
 	}
-	data, err := a.Evidence.Backend.Object(r.Context(), p.TenantID, "sha256:"+pathTail(r.PathValue("sha")))
+	sha := normalizeObjectSHA(r.PathValue("sha"))
+	// Object bytes are released only when the turn's events reference the
+	// object (D-GL-4). Events are loaded (never sent) to compute the
+	// reference set before the decision transaction runs.
+	var referenced []string
+	if evs, err := a.Evidence.Backend.Load(r.Context(), p.TenantID, r.PathValue("turn")); err == nil {
+		referenced = evidence.ReferencedObjectSHAs(evs)
+	}
+	it, err := a.Records.AuthorizeLegacyContent(r.Context(), p, r.PathValue("turn"), "legacy_object", sha, referenced)
 	if err != nil {
-		a.fail(w, err)
+		a.inspectionFail(w, err)
+		return
+	}
+	_ = it
+	data, err := a.Evidence.Backend.Object(r.Context(), p.TenantID, sha)
+	if err != nil {
+		a.inspectionFail(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")

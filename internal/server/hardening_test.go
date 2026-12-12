@@ -176,6 +176,9 @@ var expectedRoutes = []string{
 	"GET /v1/retention/items/{turn}", "GET /v1/retention/items/{turn}/events",
 	"GET /v1/retention/items/{turn}/objects/{sha}",
 	"POST /v1/retention/items/{turn}/purge", "POST /v1/retention/items/{turn}/purge/finish",
+	"POST /v1/inspection/requests", "POST /v1/inspection/requests/{id}/approve",
+	"POST /v1/inspection/grants/{id}/revoke",
+	"GET /v1/inspection/grants/{id}/events/{turn}", "GET /v1/inspection/grants/{id}/objects/{turn}/{sha}",
 }
 
 func TestRouteTableMatchesIndependentExpectation(t *testing.T) {

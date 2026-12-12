@@ -648,6 +648,17 @@ func allRefs(events []Event) []vref {
 	return out
 }
 
+// ReferencedObjectSHAs lists every object hash ("sha256:<hex>") referenced
+// by the given events. It is the exported form of objectRefs, used by the
+// records content gates to bind an object read to its turn's events.
+func ReferencedObjectSHAs(events []Event) []string {
+	var out []string
+	for _, e := range events {
+		out = append(out, objectRefs(e)...)
+	}
+	return out
+}
+
 func sealedLen(events []Event, sha string) (int64, bool) {
 	for _, e := range events {
 		if l, ok := payload(e)["objects"].([]any); ok {

@@ -215,6 +215,23 @@ func checkRuntime(ctx context.Context, pool *pgxpool.Pool, kind, group string) e
 				}
 			}
 		}
+		// GL-a (0026): the workspace login must hold NO privilege at all on
+		// the inspection-grant tables (not even SELECT).
+		for _, t := range inspectionTables {
+			inspPrivs := []string{"SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"}
+			if version >= 170000 {
+				inspPrivs = append(inspPrivs, "MAINTAIN")
+			}
+			for _, priv := range inspPrivs {
+				ok, err := hasPriv(ctx, tx, t, priv, true)
+				if err != nil {
+					return fmt.Errorf("%s credential: %w", kind, err)
+				}
+				if ok {
+					p = append(p, "role holds "+priv+" on inspection table "+t)
+				}
+			}
+		}
 		var guardOK bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (
 			SELECT 1 FROM pg_catalog.pg_trigger t
@@ -350,6 +367,13 @@ var recordsTables = []string{
 	"retention_policies", "matter_hold_epochs", "holds", "hold_custodians",
 	"retention_items", "tenant_protection", "hold_version_claims",
 	"disposal_plans", "scoped_exports",
+}
+
+// inspectionTables are the GL-a (0026) tables the workspace login must not
+// touch at all (the records login owns them; see records_runtime.go).
+var inspectionTables = []string{
+	"tenant_protected_profile", "matter_inspection_policies", "matter_appointments",
+	"inspection_requests", "inspection_grants", "inspection_decisions",
 }
 
 // workspaceRecordsRoleGuarded probes, in transactions that are always

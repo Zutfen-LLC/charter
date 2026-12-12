@@ -111,6 +111,14 @@ func WithAuth(a *Auth) Option {
 		a.route(mux, "GET /v1/retention/items/{turn}/objects/{sha}", a.role(store.RoleRecordsOfficer, g(a.itemObject)))
 		a.route(mux, "POST /v1/retention/items/{turn}/purge", a.role(store.RoleRecordsOfficer, g(a.purgeBegin)))
 		a.route(mux, "POST /v1/retention/items/{turn}/purge/finish", a.role(store.RoleRecordsOfficer, g(a.purgeFinish)))
+		// GL-a protected-profile inspection grants (records service enforces
+		// sponsor/owner/reviewer appointments; no role wrapper so a named
+		// reviewer without the records_officer role can use a live grant).
+		a.route(mux, "POST /v1/inspection/requests", g(a.createInspectionRequest))
+		a.route(mux, "POST /v1/inspection/requests/{id}/approve", g(a.approveInspection))
+		a.route(mux, "POST /v1/inspection/grants/{id}/revoke", g(a.revokeInspection))
+		a.route(mux, "GET /v1/inspection/grants/{id}/events/{turn}", g(a.useInspectionEvents))
+		a.route(mux, "GET /v1/inspection/grants/{id}/objects/{turn}/{sha}", g(a.useInspectionObject))
 		x := a.exportRoute
 		a.route(mux, "POST /v1/exports", x(store.RoleRecordsOfficer, "request", a.requestExport))
 		a.route(mux, "POST /v1/exports/{id}/approve", x(store.RoleExportReviewer, "approve", a.approveExport))
@@ -220,12 +228,20 @@ func notImplemented(w http.ResponseWriter, _ *http.Request, _ store.Principal) {
 	deny(w, http.StatusNotImplemented, "not implemented in this slice")
 }
 
-func (a *Auth) me(w http.ResponseWriter, _ *http.Request, p store.Principal) {
+func (a *Auth) me(w http.ResponseWriter, r *http.Request, p store.Principal) {
 	roles := []string{}
 	for r := range p.Roles {
 		roles = append(roles, r)
 	}
-	writeJSON(w, 200, map[string]any{"user_id": p.UserID, "tenant_id": p.TenantID, "roles": roles})
+	protectedTenant := false
+	if a.Records != nil {
+		if v, err := a.Records.TenantProtected(r.Context(), p.TenantID); err == nil {
+			protectedTenant = v
+		} else {
+			a.Logf("me: protected profile lookup: %v", err)
+		}
+	}
+	writeJSON(w, 200, map[string]any{"user_id": p.UserID, "tenant_id": p.TenantID, "roles": roles, "protected_tenant": protectedTenant})
 }
 
 func (a *Auth) listProjects(w http.ResponseWriter, r *http.Request, p store.Principal) {
