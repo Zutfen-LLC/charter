@@ -37,7 +37,6 @@ var (
 	// ErrProtectedProfile: legacy content route in a protected tenant.
 	// HTTP 404, same refusal as an unauthorized grant.
 	ErrProtectedProfile = errors.New("records: tenant requires an inspection grant")
-	errDecisionDeny     = errors.New("records: decision deny recorded")
 )
 
 // MaxInspectionTurns bounds one inspection request's turn selection.
